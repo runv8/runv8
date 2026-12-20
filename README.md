@@ -177,5 +177,5 @@ It needs the same toolchains and `RUSTY_V8_ARCHIVE` as the build.
 
 ## License
 
-Copyright 2026 The runv8 Authors. Apache-2.0 (see [`LICENSE`](LICENSE)); the third-party software in the binaries is listed in
+Copyright 2026 Musashi Imai and the runv8 contributors. Apache-2.0 (see [`LICENSE`](LICENSE)); the third-party software in the binaries is listed in
 [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES), which `tools/third-party-notices.py` generates.
