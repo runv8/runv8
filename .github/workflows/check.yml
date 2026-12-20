@@ -1,0 +1,86 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The rusty_v8 archive the Host links, from the official release of the version
+  # host/Cargo.toml pins (v8 = "=152.2.0"). The hash is that of the .gz asset;
+  # change both when the pin changes.
+  RUSTY_V8_VERSION: 152.2.0
+  RUSTY_V8_GZ_SHA256: b6683e9afcb77fbd8cb2c3acf45d34d52029ab216b332522c95179c12f0fed3c
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # Actions are pinned to commits (the comment names the release), and the checkout keeps
+      # no token in the work tree for the steps after it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      # host/rust-toolchain.toml names the Rust version, the minimal profile and clippy.
+      - name: Rust toolchain
+        working-directory: host
+        run: |
+          rustup toolchain install --no-self-update
+          cargo --version
+          cargo clippy --version
+          # make check runs from the repository root, where host/rust-toolchain.toml does not
+          # apply: pass the same version to the steps after this one.
+          echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
+
+      - name: rusty_v8 archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: v8
+        with:
+          path: ${{ runner.temp }}/rusty_v8
+          key: rusty-v8-${{ env.RUSTY_V8_VERSION }}-${{ env.RUSTY_V8_GZ_SHA256 }}
+
+      - name: Fetch the rusty_v8 archive
+        if: steps.v8.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/rusty_v8"
+          curl --fail --silent --show-error --location --retry 3 \
+            -o "$RUNNER_TEMP/rusty_v8/librusty_v8.a.gz" \
+            "https://github.com/denoland/rusty_v8/releases/download/v${RUSTY_V8_VERSION}/librusty_v8_release_x86_64-unknown-linux-gnu.a.gz"
+
+      - name: Unpack the rusty_v8 archive
+        run: |
+          cd "$RUNNER_TEMP/rusty_v8"
+          echo "$RUSTY_V8_GZ_SHA256  librusty_v8.a.gz" | sha256sum --check
+          gzip --decompress --stdout librusty_v8.a.gz > librusty_v8.a
+          echo "RUSTY_V8_ARCHIVE=$RUNNER_TEMP/rusty_v8/librusty_v8.a" >> "$GITHUB_ENV"
+
+      # The V8 rows of THIRD_PARTY_NOTICES are a table written by hand; this tests it against the
+      # symbols of the archive that gets linked (a few seconds).
+      - name: THIRD_PARTY_NOTICES against the archive
+        run: python3 -I tools/third-party-notices.py --check-archive "$RUSTY_V8_ARCHIVE"
+
+      - name: Cargo cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            host/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('host/Cargo.lock', 'host/rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: make check
+        run: make check

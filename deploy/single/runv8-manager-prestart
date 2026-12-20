@@ -1,0 +1,14 @@
+#!/bin/sh
+# Prepares what runv8-manager checks at startup: its private runtime directory and the
+# cgroup subtree it runs Hosts in (memory must be delegated to that subtree).
+set -eu
+S=/sys/fs/cgroup/system.slice/runv8-manager.service
+install -d -m 0700 -o root -g root /run/runv8
+# The Manager reads its policy only from below its runtime directory.
+install -m 0600 /etc/runv8/policy.json /run/runv8/policy.json
+# containerd creates these on first use; the Manager needs them to exist when it starts.
+install -d -m 0711 /run/k3s/containerd/io.containerd.runtime.v2.task
+install -d -m 0700 /run/k3s/containerd/io.containerd.grpc.v1.cri
+mkdir -p "$S/supervisor"
+echo +memory >"$S/cgroup.subtree_control"
+echo +memory >"$S/supervisor/cgroup.subtree_control"

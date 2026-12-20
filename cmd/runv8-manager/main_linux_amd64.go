@@ -1,0 +1,551 @@
+//go:build linux && amd64
+
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/coreos/go-systemd/v22/daemon"
+	"github.com/runv8/runv8/internal/api"
+	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/dedicatedjournal"
+	"github.com/runv8/runv8/internal/diaglog"
+	"github.com/runv8/runv8/internal/hostpool"
+	"github.com/runv8/runv8/internal/launchsvc"
+	"github.com/runv8/runv8/internal/manager"
+	"github.com/runv8/runv8/internal/placement"
+	"github.com/runv8/runv8/internal/podcgroup"
+	"github.com/runv8/runv8/internal/podfront"
+	"github.com/runv8/runv8/internal/privatedir"
+	"github.com/runv8/runv8/internal/rolerun"
+	"github.com/runv8/runv8/internal/supervisor"
+	"github.com/runv8/runv8/internal/taskservice"
+	"golang.org/x/sys/unix"
+)
+
+func main() {
+	// --check-policy=FILE only says whether the policy file would be accepted (install.sh asks it
+	// before it changes anything). It comes before every step of a start (arguments, log, writer
+	// lock, runtime directory) and takes no other argument.
+	if path, requested, err := checkPolicyArgument(os.Args[1:]); requested {
+		if err == nil {
+			err = checkPolicyFile(path)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "runv8-manager: --check-policy: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	diaglog.CatchSIGPIPE()
+	logs := &managerLog{stage: "args"}
+	err := runManager(os.Args[1:], logs)
+	logs.exit(err)
+	if err != nil {
+		os.Exit(1)
+	}
+}
+
+// fileHold is the hold of a publication lock, a descriptor that Release closes.
+type fileHold struct{ file *os.File }
+
+func (h fileHold) Release() { _ = h.file.Close() }
+
+// runManager runs the Manager and then its end-of-process cleanup. The cleanup
+// stops the server and the Manager, which take their locks; it runs only after
+// runManagerSteps returns, so a panic in a step, which may hold one of them,
+// ends the process with its own stack instead of waiting on the lock.
+func runManager(args []string, logs *managerLog) error {
+	lifetimeCtx, cancelLifetime := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer cancelLifetime()
+	startupCtx, cancelStartup := context.WithTimeout(lifetimeCtx, supervisor.MaxStartupTimeout)
+	defer cancelStartup()
+	cleanup := managerRunCleanup{}
+	cleanup.stopService = cancelLifetime
+	options, argErr := parseArgs(args)
+	runErr := runManagerSteps(args, logs, options, argErr, lifetimeCtx, startupCtx, cancelStartup, &cleanup)
+	startupErr := runErr
+	if argErr != nil {
+		// Readiness descriptor cleanup can add its own failure to runErr.
+		startupErr = argErr
+	}
+	logs.startupFailed(startupErr)
+	return cleanup.finish(runErr)
+}
+
+func runManagerSteps(args []string, logs *managerLog, options managerOptions, argErr error, lifetimeCtx, startupCtx context.Context, cancelStartup context.CancelFunc, cleanup *managerRunCleanup) error {
+	var readiness *managerReadinessFD
+	if argErr != nil {
+		if managerReadinessRequested(args) {
+			readiness, claimErr := claimManagerReadinessFD(3)
+			if readiness != nil {
+				claimErr = errors.Join(claimErr, readiness.Close())
+			}
+			return errors.Join(argErr, claimErr)
+		}
+		return argErr
+	}
+	if err := logs.open(options); err != nil {
+		return err
+	}
+	if options.managerReady {
+		var err error
+		readiness, err = claimManagerReadinessFD(3)
+		if err != nil {
+			logs.stage = "not_ready"
+			return err
+		}
+		cleanup.readiness = readiness
+	}
+	logs.stage = "writer_lock"
+	writerLock, err := acquireManagerRuntimeWriterLock(startupCtx, options.runtimeDir)
+	if err != nil {
+		return fmt.Errorf("acquire manager runtime writer lock: %w", err)
+	}
+	cleanup.closeWriterLock = writerLock.Close
+	logs.stage = "policy_file"
+	// A Gateway reads no policy: the placement Manager decides and hands it the result.
+	var policy managerPolicy
+	if !options.gateway {
+		if policy, err = readPolicyFile(options.runtimeDir, options.policyFile); err != nil {
+			return err
+		}
+	}
+	// recovery is the periodic pass over the dedicated journal (the first one
+	// runs at start); it stays nil (and start is then a no-op) in every mode
+	// that does not open a journal.
+	var recovery *dedicatedjournal.Sweeper
+	ready := func() error {
+		if err := startupBudgetError(startupCtx, time.Now); err != nil {
+			return fmt.Errorf("manager exceeded its startup budget before serving: %w", err)
+		}
+		if err := lifetimeCtx.Err(); err != nil {
+			return err
+		}
+		if options.managerReady {
+			if readiness == nil {
+				return errors.New("manager readiness descriptor ownership was lost")
+			}
+			if err := readiness.WriteAndClose(); err != nil {
+				return err
+			}
+		}
+		if options.gateway || options.placement {
+			if _, err := daemon.SdNotify(false, daemon.SdNotifyReady); err != nil {
+				return fmt.Errorf("notify readiness: %w", err)
+			}
+		}
+		cancelStartup()
+		logs.ready()
+		recovery.Start()
+		return nil
+	}
+	if options.placement {
+		return runPlacement(lifetimeCtx, startupCtx, options, policy, writerLock, cleanup, logs, ready)
+	}
+	var leases *placement.GatewayLeases
+	var placementRoot, assignmentsDir string
+	// A Gateway only ever runs what the placement Manager handed it, so it must be started with
+	// the directory where that hand-over is recorded; without it nothing could stop it from
+	// taking a Pod on its own.
+	root := os.Getenv("RUNV8_GATEWAY_PLACEMENT_DIR")
+	if err := checkGatewayPlacementRoot(options, root); err != nil {
+		return err
+	}
+	if options.gateway {
+		placementRoot = root
+		assignmentsDir = filepath.Join(root, "assignments")
+		fd, err := privatedir.Open(assignmentsDir, root)
+		if err != nil {
+			return fmt.Errorf("open gateway assignments directory: %w", err)
+		}
+		if err := unix.Close(fd); err != nil {
+			return fmt.Errorf("close gateway assignments directory: %w", err)
+		}
+		invocation := os.Getenv("INVOCATION_ID")
+		if !validManagerBootID(invocation) || invocation == "00000000000000000000000000000000" {
+			return errors.New("gateway placement requires a valid systemd INVOCATION_ID")
+		}
+		leases = placement.NewGatewayLeases(assignmentsDir, root)
+	}
+	logs.stage = "start_empty"
+	var startupErr error
+	if options.gateway {
+		startupErr = startGateway(options, writerLock)
+	} else {
+		startupErr = startEmpty(options, writerLock)
+	}
+	if err := startupErr; err != nil {
+		return err
+	}
+	logs.stage = "boot_id"
+	bootID, err := newManagerBootID()
+	if options.gateway {
+		if invocation := os.Getenv("INVOCATION_ID"); len(invocation) == 32 && validManagerBootID(invocation) {
+			if raw, decodeErr := hex.DecodeString(invocation); decodeErr == nil && hex.EncodeToString(raw) == invocation && invocation != "00000000000000000000000000000000" {
+				bootID, err = invocation, nil
+			}
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("create manager boot ID: %w", err)
+	}
+	// The Manager that runs Hosts itself keeps a dedicated journal: the single
+	// Manager and the Manager of --dedicated. The placement Manager runs no
+	// Hosts, and a Gateway starts from a fresh runtime directory (it refuses any
+	// existing entry), so there is nothing for either to recover and a journal
+	// would only break that rule. An unavailable journal never stops the single
+	// Manager: it is logged, it takes no dedicated Pod, and the shared path is
+	// unaffected. The Manager of --dedicated exists for those Pods alone.
+	var journal *dedicatedjournal.Journal
+	if !options.gateway {
+		if journal = openDedicatedJournal(options, writerLock, bootID); journal != nil {
+			cleanup.closeDedicatedJournal = journal.Close
+		} else if options.dedicated {
+			// With no journal this Manager would take no Pod at all, so it does
+			// not start (systemd restarts it).
+			return errors.New("the dedicated Manager needs its dedicated journal")
+		}
+	}
+	// dumpManager and dumpSupervisor are set once each exists.
+	var dumpManager atomic.Pointer[manager.Manager]
+	// directIPC is the IPC server in-process task services register with, bound once it exists.
+	var directIPC atomic.Pointer[manager.IPCServer]
+	// The supervisor keeps its records itself; the dump shows them once the
+	// supervisor exists.
+	var dumpSupervisor atomic.Pointer[supervisor.Supervisor]
+	// dumpOwner is the control socket's owner, set once it exists.
+	var dumpOwner atomic.Pointer[managerControlSocketOwner]
+	// One dump is one moment: the Manager's lock, the pool's, its socket pin
+	// lock, the Registry's, the control socket owner's and the supervisor's
+	// table lock are taken one inside the other and held until all is read.
+	dump := func() (map[string][]byte, []string, bool) {
+		rest := func(out map[string][]byte) {
+			processes := func() {
+				if processes := dumpSupervisor.Load(); processes != nil {
+					for name, data := range processes.DumpRecords() {
+						out[name] = data
+					}
+				}
+			}
+			owner := dumpOwner.Load()
+			if owner == nil {
+				processes()
+				return
+			}
+			if bound, ok := owner.dumpRecord(processes); ok {
+				if data, err := json.Marshal(bound); err == nil {
+					out[managerSocketOwnerRecordKind+"."+managerSocketOwnerRecordID+".json"] = data
+				}
+			}
+		}
+		if managed := dumpManager.Load(); managed != nil {
+			out, blockers := managed.Dump(rest)
+			return out, blockers, true
+		}
+		out := make(map[string][]byte)
+		rest(out)
+		// The Manager may have been published while the rest was taken; then
+		// its records belong in this moment too, so take the dump again.
+		if managed := dumpManager.Load(); managed != nil {
+			out, blockers := managed.Dump(rest)
+			return out, blockers, true
+		}
+		return out, nil, false
+	}
+	dumpOnSignal(options.runtimeDir, dump)
+	logs.stage = "bundle_filesystems"
+	if err := probeBundleFilesystems(options); err != nil {
+		return err
+	}
+	logs.stage = "pod_cgroup_init"
+	podCgroups, err := podcgroup.New(startupCtx, options.cgroupDriver, options.cgroupRoot)
+	if err != nil {
+		return fmt.Errorf("initialize Pod cgroups: %w", err)
+	}
+	cleanup.closePodCgroups = podCgroups.Close
+
+	supervisorConfig := supervisor.Config{
+		ManagerBootID: bootID,
+		CgroupSubtree: options.supervisorCgroup,
+		RuntimeDir:    options.runtimeDir,
+		Executables: map[supervisor.Role]string{
+			supervisor.RoleHost: options.hostExecutable,
+		},
+		WorkingDirectoryRoots: workingDirectoryRoots(options),
+		HostMemoryMaxBytes:    options.hostMemoryMaxBytes,
+		Diag:                  logs.writer,
+		ChildStderr:           logs.file,
+		DedicatedJournal:      journal,
+	}
+	logs.stage = "supervisor_init"
+	processes, err := supervisor.New(supervisorConfig)
+	if err != nil {
+		var executableErr *supervisor.ExecutableConfigError
+		if errors.As(err, &executableErr) {
+			err = &managerOptionError{"--" + string(executableErr.Role) + "-executable", err}
+		}
+		return fmt.Errorf("initialize process supervisor: %w", err)
+	}
+	cleanup.closeSupervisor = processes.Close
+	dumpSupervisor.Store(processes)
+	if journal != nil {
+		// Its first pass runs once the Manager serves: what an earlier Manager
+		// left (a Host still running in its Pod's cgroup) is ended and resolved.
+		recovery = dedicatedjournal.NewSweeper(journal, processes.DedicatedObserver(), processes.DedicatedKiller(), os.Stderr, dedicatedjournal.DefaultSweepInterval)
+		cleanup.beginJournalRecovery = recovery.Begin
+		cleanup.waitJournalRecovery = recovery.Wait
+	}
+	limits := budgetLimits(options)
+	hostPoolConfig := hostpool.HostPoolConfig{
+		RuntimeDir:         options.runtimeDir,
+		HostExecutable:     options.hostExecutable,
+		HostUser:           options.hostUser,
+		DedicatedHostUser:  options.dedicatedHostUser,
+		ManagerBootID:      bootID,
+		HostMemoryMaxBytes: options.hostMemoryMaxBytes,
+		StartupTimeout:     options.hostStartupBudget,
+		WorkerCount:        options.workerCount,
+		MaxTasksPerHost:    limits.MaxTasksPerHost,
+		Diag:               logs.writer,
+		Correlate:          manager.CorrelateHostCall,
+	}
+	logs.stage = "hostpool_init"
+	hosts, err := hostpool.NewHostPool(hostPoolConfig, processes)
+	if err != nil {
+		return fmt.Errorf("initialize host pool: %w", err)
+	}
+	logs.stage = "front_init"
+	// TaskServices and Fronts run inside the Manager as runs of one table.
+	runs, err := rolerun.New(bootID, logs.writer)
+	if err != nil {
+		return fmt.Errorf("initialize role runner: %w", err)
+	}
+	cleanup.beginRunnerClose = runs.BeginShutdown
+	cleanup.waitRunner = runs.WaitStopped
+	registryDeps := podfront.RegistryDependencies{Runs: runs, LifetimeContext: lifetimeCtx}
+	if leases != nil {
+		registryDeps.ListenPodHTTP = func(sandboxID, _ string, want podfront.NetNSIdentity) (net.Listener, error) {
+			return podfront.ActivatePodHTTP(leases.TakeHTTP(sandboxID), want)
+		}
+	}
+	sandboxes, err := podfront.NewRegistry(podfront.RegistryConfig{
+		ManagerBootID:  bootID,
+		StartupTimeout: supervisor.MaxStartupTimeout,
+	}, registryDeps)
+	if err != nil {
+		return fmt.Errorf("initialize front registry: %w", err)
+	}
+	cleanup.beginRegistryClose = sandboxes.BeginShutdown
+	cleanup.waitRegistry = sandboxes.WaitStopped
+	managerConfig := manager.Config{
+		BootID:                bootID,
+		GroupBy:               policy.groupBy,
+		BundleRoots:           options.bundleRoots,
+		DeadDeleteTimeout:     options.deadDeleteTimeout,
+		AbandonedSandboxAfter: options.abandonedSandboxAfter,
+		HostMemoryMaxBytes:    options.hostMemoryMaxBytes,
+		Limits:                limits,
+		RuntimeDir:            options.runtimeDir,
+		ManagerSocket:         options.managerSocket,
+		StartupTimeout:        supervisor.MaxStartupTimeout,
+		Handlers:              bootstrapHandlers(options, journal != nil),
+		Diag:                  logs.writer,
+	}
+	managerDependencies := manager.Dependencies{
+		PodCgroups: podCgroups,
+		Hosts:      hosts,
+		Sandboxes:  sandboxes,
+		Supervisor: processes,
+		Runs:       runs,
+		TaskServices: taskServiceStarter{
+			runs: runs, registrar: directTaskServiceRegistrar{server: &directIPC}, runtimeDir: options.runtimeDir,
+			stdioRoots: options.stdioRoots, rootfsRoots: options.rootfsRoots, publicationRoot: placementRoot, gatewayLeases: leases,
+		},
+	}
+	if leases != nil {
+		managerConfig.TaskServiceRuntimeDir = placementRoot
+		managerDependencies.GatewayAssignments = leases
+		managerDependencies.PublishGatewayTaskServiceDirectory = leases.PublishTaskServiceDirectory
+		managerDependencies.LockGatewayTaskDirectoryAuthority = func(sandboxID string) (manager.Hold, error) {
+			hold, err := leases.LockTaskServiceDirectoryAuthority(sandboxID)
+			if err != nil {
+				return nil, err
+			}
+			return hold, nil
+		}
+		managerDependencies.AcquireGatewayPublicationLock = func(ctx context.Context, sandboxID string) (manager.Hold, error) {
+			lock, err := placement.AcquireSandboxPublicationLock(ctx, assignmentsDir, placementRoot, sandboxID)
+			if err != nil {
+				return nil, err
+			}
+			return fileHold{lock}, nil
+		}
+		managerDependencies.ReleaseGatewayAssignment = leases.Retire
+		managerDependencies.ConfirmGatewayDelete = func(sandboxID, taskID, bundleDir string, identity api.BundleIdentity, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, error) {
+			key := placement.TaskClaimKey{SandboxID: sandboxID, TaskID: taskID, BundleDir: bundleDir, Bundle: bundle.Identity{
+				Directory:    bundle.FileIdentity(identity.Directory),
+				Config:       bundle.FileIdentity(identity.Config),
+				ConfigSHA256: identity.ConfigSHA256,
+			}}
+			stored, err := leases.ConfirmTaskDelete(sandboxID, key, placement.TaskDeleteResult{PID: uint32(answer.SandboxPID), ExitCode: uint32(answer.Exit.Code), ExitedAt: answer.Exit.ExitedAt})
+			if err != nil {
+				return answer, err
+			}
+			answer.Exit.Code, answer.Exit.ExitedAt, answer.SandboxPID = int32(stored.ExitCode), stored.ExitedAt, int(stored.PID)
+			return answer, nil
+		}
+	}
+	logs.stage = "recovery"
+	managed, err := manager.NewManagerWithStartupContext(startupCtx, managerConfig, managerDependencies)
+	if err != nil {
+		return fmt.Errorf("recover manager state: %w", err)
+	}
+	dumpManager.Store(managed)
+	cleanup.beginManagerClose = managed.BeginClose
+	cleanup.waitManagerClose = waitForManagerClose(managed.Close)
+	logs.stage = "socket_owner"
+	socketOwner, err := newManagerControlSocketOwner(writerLock, options.runtimeDir, options.managerSocket, bootID)
+	if err != nil {
+		return fmt.Errorf("initialize manager socket owner: %w", err)
+	}
+	dumpOwner.Store(socketOwner)
+	cleanup.closeOwner = socketOwner.Close
+	if err := socketOwner.Reconcile(startupCtx); err != nil {
+		return fmt.Errorf("reconcile manager control socket ownership: %w", err)
+	}
+	logs.stage = "ipc_bind"
+	server, err := manager.NewIPCServerWithOptions(startupCtx, managed, manager.IPCServerOptions{
+		SocketOwner:        managerControlSocketIPCAdapter{owner: socketOwner},
+		DeferSocketCleanup: true,
+	})
+	if server != nil {
+		cleanup.logs = logs
+		cleanup.stopServer = server.Stop
+		cleanup.waitServer = server.WaitStopped
+		cleanup.cleanupOwnedSocket = server.CleanupOwnedSocket
+	}
+	if err != nil {
+		return fmt.Errorf("bind manager IPC server: %w", err)
+	}
+	directIPC.Store(server)
+	if leases != nil {
+		record, ok := socketOwner.dumpRecord(func() {})
+		if !ok {
+			return errors.New("manager control socket ownership record is unavailable")
+		}
+		identity := managerControlSocketIdentity{Path: record.SocketPath, Device: record.SocketDevice, Inode: record.SocketInode}
+		logs.stage = "activation_bind"
+		activations, err := placement.ListenGatewayActivations(lifetimeCtx, filepath.Join(options.runtimeDir, "activation.sock"), assignmentsDir, placementRoot, privateManagerSocketControl, 32, supervisor.MaxStartupTimeout, gatewayActivationHandler(lifetimeCtx, bootID, identity, leases, server))
+		if err != nil {
+			return fmt.Errorf("bind gateway activation listener: %w", err)
+		}
+		cleanup.stopServer = func() error {
+			return errors.Join(activations.Close(), server.Stop())
+		}
+		cleanup.waitServer = func(ctx context.Context) error {
+			return errors.Join(activations.WaitStopped(ctx), server.WaitStopped(ctx))
+		}
+	}
+	logs.stage = "serve"
+	return server.ServeWithReady(lifetimeCtx, ready)
+}
+
+func newManagerBootID() (string, error) {
+	var value [16]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(value[:]), nil
+}
+
+// managerControlSocketIPCAdapter bridges the CLI's inode record to the
+// manager RPC package's transport-owned identity type.
+type managerControlSocketIPCAdapter struct {
+	owner *managerControlSocketOwner
+}
+
+func (adapter managerControlSocketIPCAdapter) Listen(ctx context.Context, socketPath string) (*net.UnixListener, launchsvc.SocketIdentity, error) {
+	if adapter.owner == nil {
+		return nil, launchsvc.SocketIdentity{}, errors.New("manager control socket owner is unavailable")
+	}
+	listener, identity, err := adapter.owner.Listen(ctx, socketPath)
+	return listener, launchsvc.SocketIdentity{Path: identity.Path, Device: identity.Device, Inode: identity.Inode}, err
+}
+
+func (adapter managerControlSocketIPCAdapter) CleanupOwned(ctx context.Context, identity launchsvc.SocketIdentity) error {
+	if adapter.owner == nil {
+		return errors.New("manager control socket owner is unavailable")
+	}
+	return adapter.owner.CleanupOwned(ctx, managerControlSocketIdentity{Path: identity.Path, Device: identity.Device, Inode: identity.Inode})
+}
+
+// workingDirectoryRoots are the supervisor's allowed working-directory roots
+// per role: a Host works in its executable's directory.
+func workingDirectoryRoots(options managerOptions) map[supervisor.Role][]string {
+	return map[supervisor.Role][]string{
+		supervisor.RoleHost: {filepath.Dir(options.hostExecutable)},
+	}
+}
+
+// Probe each configured bundle root before process recovery or READY. Each
+// config read also checks its own filesystem, including nested mounts.
+func probeBundleFilesystems(options managerOptions) error {
+	for _, root := range append([]string{options.runtimeDir}, options.bundleRoots...) {
+		if err := bundle.ProbeBirthTime(root); err != nil {
+			return fmt.Errorf("bundle filesystem %q: %w", root, err)
+		}
+	}
+	return nil
+}
+
+// directTaskServiceRegistrar registers TaskServices with the IPC server. Before the
+// server exists a TaskService is refused as unavailable.
+type directTaskServiceRegistrar struct {
+	server *atomic.Pointer[manager.IPCServer]
+}
+
+func (r directTaskServiceRegistrar) RegisterOwner(ctx context.Context, sandboxID string, run rolerun.Identity) (taskservice.ManagerClient, api.OwnerRegistration, error) {
+	server := r.server.Load()
+	if server == nil {
+		return nil, api.OwnerRegistration{}, errManagerNotServing
+	}
+	owner, registration, err := server.RegisterDirectOwner(ctx, sandboxID, run)
+	if err != nil {
+		return nil, api.OwnerRegistration{}, err
+	}
+	return owner, registration, nil
+}
+
+// taskServiceStarter starts a sandbox's TaskService as a run, with the
+// Manager's own trusted roots.
+type taskServiceStarter struct {
+	runs            *rolerun.Runner
+	registrar       directTaskServiceRegistrar
+	runtimeDir      string
+	stdioRoots      []string
+	rootfsRoots     []string
+	publicationRoot string
+	gatewayLeases   *placement.GatewayLeases
+}
+
+func (s taskServiceStarter) StartTaskService(ctx context.Context, start manager.TaskServiceStart) (*rolerun.Handle, error) {
+	return taskservice.StartTaskService(ctx, taskservice.TaskServiceConfig{
+		Runner: s.runs, Registrar: s.registrar, SandboxID: start.SandboxID, BundleDir: start.BundleDir,
+		RuntimeDir: s.runtimeDir, SocketRuntimeDir: start.SocketRuntimeDir, PublicationRoot: s.publicationRoot, GatewayLeases: s.gatewayLeases, Debug: start.Debug, Dedicated: start.Dedicated, StdioRoots: s.stdioRoots, RootfsRoots: s.rootfsRoots,
+	})
+}
+
+var errManagerNotServing = fmt.Errorf("manager IPC server is not serving: %w", syscall.ECONNREFUSED)

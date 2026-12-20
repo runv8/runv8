@@ -1,0 +1,16 @@
+#!/bin/sh
+# Prepares what the dedicated Manager checks at startup: its private runtime directory (the
+# journal inside it stays across restarts) and the cgroup subtree it starts its own processes
+# in (memory must be delegated to that subtree).
+set -eu
+S=/sys/fs/cgroup/system.slice/runv8-dedicated.service
+# The directory's name is short on purpose: a task socket's path (<dir>/task-services/<64 characters>/task.sock)
+# must stay under the 108 bytes of a socket address.
+install -d -m 0700 -o root -g root /run/runv8-ded
+# The Manager reads its policy only from below its runtime directory.
+install -m 0600 -o root -g root /etc/runv8/policy.json /run/runv8-ded/policy.json
+install -d -m 0711 /run/k3s/containerd/io.containerd.runtime.v2.task
+install -d -m 0700 /run/k3s/containerd/io.containerd.grpc.v1.cri
+mkdir -p "$S/supervisor"
+echo +memory >"$S/cgroup.subtree_control"
+echo +memory >"$S/supervisor/cgroup.subtree_control"

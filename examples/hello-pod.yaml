@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: runv8-hello
+spec:
+  runtimeClassName: runv8-shared
+  containers:
+  - name: app
+    image: runv8-hello:1
+    imagePullPolicy: Never

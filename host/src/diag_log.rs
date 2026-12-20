@@ -1,0 +1,879 @@
+//! Only the diagnostic thread touches the Host's log sink.
+
+use super::diag_exit::{self, Exit};
+use crate::TaskKey;
+use crate::wire::Method;
+use std::fmt::Write as _;
+use std::io::Write;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
+};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+const CAPACITY: usize = 64;
+const RESERVED: usize = 16;
+const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+const CLOSE_BOUND: Duration = Duration::from_millis(100);
+
+pub(super) enum Event {
+    Start,
+    Ready,
+    Stop,
+    ConfigRefused,
+    Exit(Exit),
+    WorkerPanic(mpsc::Sender<()>),
+    HeapLimitReached,
+    Connection(ConnectionEvent),
+    Isolate(IsolateEvent),
+    Wire {
+        direction: WireDirection,
+        method: Method,
+        request: String,
+        bytes: usize,
+    },
+    Forget {
+        request: String,
+        ok: bool,
+    },
+    Invoke {
+        kind: InvokeEvent,
+        task: String,
+        create_seq: u64,
+        request: Arc<str>,
+    },
+    Dropped,
+    HostSummary,
+    Summary,
+}
+
+#[derive(Default)]
+pub(super) struct HostCounters {
+    queue_depth: AtomicU64,
+    queue_high_water: AtomicU64,
+    invoke_queued: AtomicU64,
+    invoke_rejected: AtomicU64,
+    completed: AtomicU64,
+    exception: AtomicU64,
+    syntax_error: AtomicU64,
+    limit: AtomicU64,
+    timed_out: AtomicU64,
+    killed: AtomicU64,
+    isolates_live: AtomicU64,
+    stats_answers: AtomicU64,
+    /// Set once the Host serves: from then on host.summary is reported.
+    serving: AtomicBool,
+}
+
+impl HostCounters {
+    pub(super) fn enqueue(&self) {
+        self.invoke_queued.fetch_add(1, Ordering::Relaxed);
+        let depth = self.queue_depth.fetch_add(1, Ordering::Relaxed) + 1;
+        self.queue_high_water.fetch_max(depth, Ordering::Relaxed);
+    }
+
+    pub(super) fn dequeue(&self, count: usize) {
+        if count != 0 {
+            self.queue_depth.fetch_sub(count as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn record_invoke(&self, event: InvokeEvent) {
+        let counter = match event {
+            InvokeEvent::QueueFull(_) => &self.invoke_rejected,
+            InvokeEvent::Completed { class, .. } => match class {
+                CompletedInvoke::Ok => &self.completed,
+                CompletedInvoke::Exception | CompletedInvoke::InvalidJson => &self.exception,
+                CompletedInvoke::SyntaxError => &self.syntax_error,
+                CompletedInvoke::Limit => &self.limit,
+            },
+            InvokeEvent::TimedOut { .. } => &self.timed_out,
+            InvokeEvent::Killed { .. } => &self.killed,
+            InvokeEvent::Entered | InvokeEvent::WatchdogClaimed | InvokeEvent::KillClaimed => {
+                return;
+            }
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn append(&self, line: &mut String, dropped: Dropped) {
+        let depth = self.queue_depth.load(Ordering::Relaxed);
+        let high_water = self.queue_high_water.load(Ordering::Relaxed).max(depth);
+        line.push_str(r#","scope":"host""#);
+        for (key, count) in [
+            ("queue_depth", depth),
+            ("queue_high_water", high_water),
+            ("invoke_queued", self.invoke_queued.load(Ordering::Relaxed)),
+            (
+                "invoke_rejected",
+                self.invoke_rejected.load(Ordering::Relaxed),
+            ),
+            ("completed", self.completed.load(Ordering::Relaxed)),
+            ("exception", self.exception.load(Ordering::Relaxed)),
+            ("syntax_error", self.syntax_error.load(Ordering::Relaxed)),
+            ("limit", self.limit.load(Ordering::Relaxed)),
+            ("timed_out", self.timed_out.load(Ordering::Relaxed)),
+            ("killed", self.killed.load(Ordering::Relaxed)),
+            ("isolates_live", self.isolates_live.load(Ordering::Relaxed)),
+            ("stats_answers", self.stats_answers.load(Ordering::Relaxed)),
+            ("dropped_rate", dropped.rate),
+            ("dropped_queue", dropped.queue),
+            ("dropped_write", dropped.write),
+        ] {
+            write!(line, r#","{key}":{count}"#).unwrap();
+        }
+    }
+}
+
+pub(super) enum ConnectionEvent {
+    Closed,
+    Lost(&'static str),
+    Violation(&'static str),
+}
+
+pub(super) enum IsolateEvent {
+    Created,
+    Destroyed,
+}
+
+pub(super) enum WireDirection {
+    Request,
+    Response,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum InvokeEvent {
+    QueueFull(usize),
+    Entered,
+    WatchdogClaimed,
+    KillClaimed,
+    Completed {
+        class: CompletedInvoke,
+        duration_us: u64,
+    },
+    TimedOut {
+        claimant: TimeoutClaimant,
+        duration_us: u64,
+    },
+    Killed {
+        duration_us: u64,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CompletedInvoke {
+    Ok,
+    Exception,
+    InvalidJson,
+    SyntaxError,
+    Limit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TimeoutClaimant {
+    Finish,
+    Watchdog,
+    Terminate,
+}
+
+#[derive(Clone)]
+pub(super) struct Invocation {
+    emitter: Emitter,
+    request: Arc<str>,
+}
+
+impl Invocation {
+    pub(super) fn emit(&self, key: &TaskKey, kind: InvokeEvent) {
+        self.emitter.counters.record_invoke(kind);
+        if kind.identity().0 == Level::Debug && !self.emitter.debug {
+            return;
+        }
+        self.emitter.emit(Event::Invoke {
+            kind,
+            task: key.task_id.clone(),
+            create_seq: key.generation.create_sequence,
+            request: Arc::clone(&self.request),
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Info,
+    Warn,
+    Error,
+    Debug,
+}
+
+impl Event {
+    fn identity(&self) -> (Level, &'static str) {
+        match self {
+            Self::Start => (Level::Info, "host.start"),
+            Self::Ready => (Level::Info, "host.ready"),
+            Self::Stop => (Level::Info, "host.stop"),
+            Self::ConfigRefused => (Level::Warn, "host.config_refused"),
+            Self::Exit(_) => (Level::Error, "host.exit"),
+            Self::WorkerPanic(_) => (Level::Error, "worker.panic"),
+            Self::HeapLimitReached => (Level::Warn, "heap.limit_reached"),
+            Self::Connection(ConnectionEvent::Closed) => (Level::Info, "host.connection_closed"),
+            Self::Connection(ConnectionEvent::Lost(_)) => (Level::Warn, "host.connection_lost"),
+            Self::Connection(ConnectionEvent::Violation(_)) => (Level::Warn, "wire.violation"),
+            Self::Isolate(IsolateEvent::Created) => (Level::Debug, "isolate.created"),
+            Self::Isolate(IsolateEvent::Destroyed) => (Level::Debug, "isolate.destroyed"),
+            Self::Wire { direction, .. } => (
+                Level::Debug,
+                match direction {
+                    WireDirection::Request => "wire.request",
+                    WireDirection::Response => "wire.response",
+                },
+            ),
+            Self::Forget { .. } => (Level::Debug, "host_call.forget"),
+            Self::Invoke { kind, .. } => kind.identity(),
+            Self::Dropped => (Level::Warn, "diag.dropped"),
+            Self::HostSummary => (Level::Info, "host.summary"),
+            Self::Summary => (Level::Info, "diag.summary"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Dropped {
+    rate: u64,
+    queue: u64,
+    write: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Stats {
+    emitted: [u64; 4],
+    written: u64,
+    dropped: Dropped,
+    queue_high_water: usize,
+    longest_line: usize,
+}
+
+struct Bucket {
+    last: Instant,
+    tokens: f64,
+    burst: f64,
+}
+
+impl Bucket {
+    fn new(now: Instant, burst: f64) -> Self {
+        Self {
+            last: now,
+            tokens: burst,
+            burst,
+        }
+    }
+
+    fn take(&mut self, now: Instant, per_second: f64) -> bool {
+        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * per_second)
+            .min(self.burst);
+        self.last = now;
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
+struct Entry {
+    event: Event,
+    at: SystemTime,
+}
+
+impl Entry {
+    fn new(event: Event) -> Self {
+        Self {
+            event,
+            at: SystemTime::now(),
+        }
+    }
+}
+
+struct State {
+    input: Option<SyncSender<Entry>>,
+    queued: usize,
+    general: Bucket,
+    reserved: Bucket,
+    debug: Bucket,
+    pending: Dropped,
+    stats: Stats,
+    contended: Arc<[AtomicU64; 4]>,
+    clean: bool,
+    abandoned: bool,
+}
+
+impl State {
+    fn note_drop(&mut self, increment: impl Fn(&mut Dropped)) {
+        increment(&mut self.pending);
+        increment(&mut self.stats.dropped);
+    }
+
+    fn collect_contention(&mut self) {
+        let mut total = 0;
+        for (emitted, contended) in self.stats.emitted.iter_mut().zip(self.contended.iter()) {
+            let count = contended.swap(0, Ordering::Relaxed);
+            *emitted += count;
+            total += count;
+        }
+        self.note_drop(|drops| drops.queue += total);
+    }
+}
+
+pub(super) struct Writer {
+    emitter: Emitter,
+    finished: Receiver<()>,
+}
+
+#[derive(Clone)]
+pub(super) struct Emitter {
+    state: Arc<Mutex<State>>,
+    contended: Arc<[AtomicU64; 4]>,
+    debug: bool,
+    counters: Arc<HostCounters>,
+}
+
+impl Writer {
+    pub(super) fn start(sink: impl Write + Send + 'static) -> Self {
+        Self::with_debug(sink, false)
+    }
+
+    pub(super) fn with_debug(sink: impl Write + Send + 'static, debug: bool) -> Self {
+        Self::with_report_interval(sink, debug, REPORT_INTERVAL)
+    }
+
+    fn with_report_interval(
+        sink: impl Write + Send + 'static,
+        debug: bool,
+        interval: Duration,
+    ) -> Self {
+        let (input, queue) = mpsc::sync_channel(CAPACITY);
+        let (done, finished) = mpsc::channel();
+        let now = Instant::now();
+        let contended = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+        let state = Arc::new(Mutex::new(State {
+            input: Some(input),
+            queued: 0,
+            general: Bucket::new(now, 10.0),
+            reserved: Bucket::new(now, 10.0),
+            debug: Bucket::new(now, 200.0),
+            pending: Dropped::default(),
+            stats: Stats::default(),
+            contended: Arc::clone(&contended),
+            clean: false,
+            abandoned: false,
+        }));
+        let worker = Arc::clone(&state);
+        let counters = Arc::new(HostCounters::default());
+        let worker_counters = Arc::clone(&counters);
+        // Generate the identity before spawning so the worker need not open a
+        // descriptor while startup validates the inherited readiness fd.
+        let proc_id = diag_exit::new_proc();
+        // A failed spawn disconnects the queue and never fails Host startup.
+        let _ = thread::Builder::new()
+            .name("runv8-diag".into())
+            .spawn(move || {
+                drain(
+                    &worker,
+                    queue,
+                    sink,
+                    &proc_id,
+                    debug,
+                    interval,
+                    &worker_counters,
+                );
+                let _ = done.send(());
+            });
+        Self {
+            emitter: Emitter {
+                state,
+                contended,
+                debug,
+                counters,
+            },
+            finished,
+        }
+    }
+
+    pub(super) fn emitter(&self) -> Emitter {
+        self.emitter.clone()
+    }
+
+    pub(super) fn emit(&self, event: Event) {
+        self.emitter.emit(event);
+    }
+
+    pub(super) fn install_worker_panic_hook(&self) {
+        let emitter = self.emitter();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("runv8-worker-"))
+            {
+                previous(info);
+                return;
+            }
+
+            // Production aborts after the hook returns. Give the writer one
+            // bounded chance to publish the record without waiting for its lock
+            // or inheriting the sink's ability to block.
+            let (attempted, wait) = mpsc::channel();
+            emitter.emit(Event::WorkerPanic(attempted));
+            let _ = wait.recv_timeout(CLOSE_BOUND);
+        }));
+    }
+
+    /// Marks the Host as serving: host.summary is reported from now on.
+    pub(super) fn report_host_summary(&self) {
+        self.emitter.counters.serving.store(true, Ordering::Release);
+    }
+
+    pub(super) fn close(self, clean: bool) {
+        {
+            let mut state = self.emitter.state.lock().unwrap();
+            state.clean = clean;
+            state.input.take();
+        }
+        if self.finished.recv_timeout(CLOSE_BOUND) == Err(RecvTimeoutError::Timeout) {
+            let mut state = self.emitter.state.lock().unwrap();
+            let queued = std::mem::take(&mut state.queued);
+            state.note_drop(|drops| drops.write += queued as u64);
+            state.abandoned = true;
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.emitter.state.lock().unwrap().input.take();
+    }
+}
+
+impl Emitter {
+    pub(super) fn counters(&self) -> &Arc<HostCounters> {
+        &self.counters
+    }
+
+    pub(super) fn connection(&self, event: ConnectionEvent) {
+        self.emit(Event::Connection(event));
+    }
+
+    pub(super) fn isolate(&self, event: IsolateEvent) {
+        match event {
+            IsolateEvent::Created => self.counters.isolates_live.fetch_add(1, Ordering::Relaxed),
+            IsolateEvent::Destroyed => self.counters.isolates_live.fetch_sub(1, Ordering::Relaxed),
+        };
+        if self.debug {
+            self.emit(Event::Isolate(event));
+        }
+    }
+
+    pub(super) fn heap_limit_reached(&self) {
+        self.emit(Event::HeapLimitReached);
+    }
+
+    pub(super) fn wire(
+        &self,
+        direction: WireDirection,
+        method: Method,
+        request: &str,
+        bytes: usize,
+    ) {
+        if self.debug {
+            self.emit(Event::Wire {
+                direction,
+                method,
+                request: request.to_owned(),
+                bytes,
+            });
+        }
+    }
+
+    pub(super) fn invocation(&self, request: &str) -> Invocation {
+        Invocation {
+            emitter: self.clone(),
+            request: Arc::from(request),
+        }
+    }
+
+    pub(super) fn forget(&self, request: &str, ok: bool) {
+        if self.debug {
+            self.emit(Event::Forget {
+                request: request.to_owned(),
+                ok,
+            });
+        }
+    }
+
+    pub(super) fn response(&self, method: Method, request: &str, bytes: usize, ok: bool) {
+        match method {
+            Method::Stats if ok => {
+                self.counters.stats_answers.fetch_add(1, Ordering::Relaxed);
+            }
+            Method::Forget => self.forget(request, ok),
+            _ => {}
+        }
+        self.wire(WireDirection::Response, method, request, bytes);
+    }
+
+    fn emit(&self, event: Event) {
+        let (level, _) = event.identity();
+        // A descheduled log thread must never hold up control admission or
+        // operations that hold lifecycle or deadline locks.
+        let no_wait = matches!(
+            event,
+            Event::WorkerPanic(_)
+                | Event::HeapLimitReached
+                | Event::Invoke {
+                    kind: InvokeEvent::QueueFull(_)
+                        | InvokeEvent::WatchdogClaimed
+                        | InvokeEvent::KillClaimed,
+                    ..
+                }
+        );
+        let entry = Entry::new(event);
+        let mut state = if no_wait || level == Level::Debug {
+            let Ok(state) = self.state.try_lock() else {
+                self.contended[level as usize].fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            state
+        } else {
+            self.state.lock().unwrap()
+        };
+        if state.input.is_none() {
+            return;
+        }
+        state.stats.emitted[level as usize] += 1;
+        let priority = matches!(level, Level::Warn | Level::Error);
+        let limit = if priority {
+            CAPACITY
+        } else {
+            CAPACITY - RESERVED
+        };
+        if state.queued >= limit {
+            state.note_drop(|drops| drops.queue += 1);
+            return;
+        }
+        let now = Instant::now();
+        let admitted = if level == Level::Debug {
+            state.debug.take(now, 100.0)
+        } else {
+            state.general.take(now, 1.0) || priority && state.reserved.take(now, 2.0)
+        };
+        if !admitted {
+            state.note_drop(|drops| drops.rate += 1);
+            return;
+        }
+        match state.input.as_ref().unwrap().try_send(entry) {
+            Ok(()) => {
+                state.queued += 1;
+                state.stats.queue_high_water = state.stats.queue_high_water.max(state.queued);
+            }
+            Err(TrySendError::Full(_)) => state.note_drop(|drops| drops.queue += 1),
+            Err(TrySendError::Disconnected(_)) => state.note_drop(|drops| drops.write += 1),
+        }
+    }
+}
+
+fn drain(
+    state: &Mutex<State>,
+    queue: Receiver<Entry>,
+    mut sink: impl Write,
+    proc_id: &str,
+    debug: bool,
+    interval: Duration,
+    counters: &HostCounters,
+) {
+    let build = diag_exit::build_id();
+    let pid = std::process::id();
+    let mut write = |entry| {
+        write_entry(
+            state, &mut sink, &build, proc_id, pid, debug, counters, entry,
+        )
+    };
+    let mut next_report = Instant::now() + interval;
+    loop {
+        let now = Instant::now();
+        if now >= next_report {
+            next_report = now + interval;
+            let report = {
+                let mut state = state.lock().unwrap();
+                state.collect_contention();
+                let report = state.input.is_some()
+                    && state.pending != Dropped::default()
+                    && state.reserved.take(Instant::now(), 2.0);
+                if report {
+                    state.stats.emitted[Level::Warn as usize] += 1;
+                }
+                report
+            };
+            if report {
+                write(Entry::new(Event::Dropped));
+            }
+            if counters.serving.load(Ordering::Acquire) {
+                let report = {
+                    let mut state = state.lock().unwrap();
+                    if state.input.is_none() {
+                        false
+                    } else {
+                        state.stats.emitted[Level::Info as usize] += 1;
+                        let admitted = state.reserved.take(Instant::now(), 2.0);
+                        if !admitted {
+                            state.note_drop(|drops| drops.rate += 1);
+                        }
+                        admitted
+                    }
+                };
+                if report {
+                    write(Entry::new(Event::HostSummary));
+                }
+            }
+        }
+        let entry = match queue.recv_timeout(next_report.saturating_duration_since(Instant::now()))
+        {
+            Ok(entry) => {
+                let mut state = state.lock().unwrap();
+                if state.abandoned {
+                    return;
+                }
+                // After this point the record belongs to the writer. Close
+                // accounts only for entries that are still queued.
+                state.queued -= 1;
+                entry
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                let (summary, host_summary) = {
+                    let mut state = state.lock().unwrap();
+                    let now = Instant::now();
+                    let summary = state.clean && !state.abandoned && state.reserved.take(now, 2.0);
+                    let host_summary = counters.serving.load(Ordering::Acquire) && {
+                        state.stats.emitted[Level::Info as usize] += 1;
+                        let admitted = summary && state.reserved.take(now, 2.0);
+                        if !admitted {
+                            state.note_drop(|drops| drops.rate += 1);
+                        }
+                        admitted
+                    };
+                    (summary, host_summary)
+                };
+                if host_summary {
+                    write(Entry::new(Event::HostSummary));
+                }
+                if summary && !state.lock().unwrap().abandoned {
+                    write(Entry::new(Event::Summary));
+                }
+                return;
+            }
+        };
+        write(entry);
+    }
+}
+
+fn write_entry(
+    state: &Mutex<State>,
+    sink: &mut impl Write,
+    build: &str,
+    proc_id: &str,
+    pid: u32,
+    debug: bool,
+    counters: &HostCounters,
+    entry: Entry,
+) {
+    let (pending, stats) = {
+        let mut state = state.lock().unwrap();
+        state.collect_contention();
+        (state.pending, state.stats)
+    };
+    let (level, name) = entry.event.identity();
+    let level = match level {
+        Level::Info => "INFO",
+        Level::Warn => "WARN",
+        Level::Error => "ERROR",
+        Level::Debug => "DEBUG",
+    };
+    let mut line = diag_exit::record_prefix(entry.at, build, proc_id, pid, level, name);
+    let mut panic_attempt = None;
+    match entry.event {
+        Event::Start => {
+            let level = if debug { "DEBUG" } else { "INFO" };
+            write!(line, r#","scope":"host","log_level":"{level}""#).unwrap();
+        }
+        Event::Ready | Event::Stop | Event::Isolate(_) => line.push_str(r#","scope":"host""#),
+        Event::ConfigRefused => {
+            line.push_str(r#","op":"start","result":"refused","reason":"invalid_input","scope":"host","next":"operator""#);
+        }
+        Event::Exit(exit) => exit.append(&mut line),
+        Event::WorkerPanic(attempted) => {
+            line.push_str(r#","op":"execute","result":"failed","reason":"worker_panic","scope":"host","next":"operator""#);
+            panic_attempt = Some(attempted);
+        }
+        Event::HeapLimitReached => {
+            line.push_str(r#","reason":"heap_limit","scope":"host","next":"operator""#);
+        }
+        Event::Connection(ConnectionEvent::Closed) => {
+            line.push_str(r#","reason":"eof","scope":"host""#);
+        }
+        Event::Connection(ConnectionEvent::Lost(reason)) => {
+            write!(line, r#","op":"connection","result":"lost","reason":"{reason}","scope":"host","next":"unknown_outcome""#).unwrap();
+        }
+        Event::Connection(ConnectionEvent::Violation(reason)) => {
+            write!(line, r#","op":"read","result":"refused","reason":"{reason}","scope":"host","next":"operator""#).unwrap();
+        }
+        Event::Wire {
+            method,
+            request,
+            bytes,
+            ..
+        } => {
+            let request = serde_json::to_string(&request).unwrap();
+            let method = method.as_str();
+            write!(
+                line,
+                r#","scope":"host","req":{request},"method":"{method}","bytes":{bytes}"#
+            )
+            .unwrap();
+        }
+        Event::Forget { request, ok } => {
+            let request = serde_json::to_string(&request).unwrap();
+            let result = if ok { "ok" } else { "refused" };
+            write!(
+                line,
+                r#","result":"{result}","scope":"host","req":{request}"#
+            )
+            .unwrap();
+        }
+        Event::Invoke {
+            kind,
+            task,
+            create_seq,
+            request,
+        } => {
+            kind.append(&mut line, &task, create_seq, &request);
+        }
+        Event::Dropped => line.push_str(r#","scope":"process","next":"none""#),
+        Event::HostSummary => counters.append(&mut line, stats.dropped),
+        Event::Summary => {
+            let [info, warn, error, debug] = stats.emitted;
+            let count = info + warn + error + debug;
+            let Dropped { rate, queue, write } = stats.dropped;
+            write!(line, r#","count":{count},"written":{},"dropped_rate":{rate},"dropped_queue":{queue},"dropped_write":{write},"queue_hw":{},"line_max":{},"emitted_debug":{debug},"emitted_info":{info},"emitted_warn":{warn},"emitted_error":{error}"#,
+                stats.written, stats.queue_high_water, stats.longest_line).unwrap();
+        }
+    }
+    if pending != Dropped::default() {
+        let Dropped { rate, queue, write } = pending;
+        write!(
+            line,
+            r#","dropped":{{"rate":{rate},"queue":{queue},"write":{write}}}"#
+        )
+        .unwrap();
+    }
+    line.push_str("}\n");
+    // All fields are closed-vocabulary strings, bounded IDs or numbers. One
+    // write keeps a complete line atomic on pipes and append-only files.
+    debug_assert!(line.len() <= 4096);
+    let written = sink.write(line.as_bytes()).is_ok_and(|n| n == line.len());
+    if let Some(attempted) = panic_attempt {
+        let _ = attempted.send(());
+    }
+    let mut state = state.lock().unwrap();
+    if written {
+        state.pending.rate -= pending.rate;
+        state.pending.queue -= pending.queue;
+        state.pending.write -= pending.write;
+        state.stats.written += 1;
+        state.stats.longest_line = state.stats.longest_line.max(line.len());
+    } else {
+        state.note_drop(|drops| drops.write += 1);
+    }
+}
+
+impl InvokeEvent {
+    fn identity(self) -> (Level, &'static str) {
+        match self {
+            Self::Entered => (Level::Debug, "invoke.entered"),
+            Self::Completed { .. } => (Level::Debug, "invoke.exited"),
+            Self::QueueFull(_) => (Level::Warn, "invoke.rejected"),
+            Self::WatchdogClaimed => (Level::Warn, "execution.timeout_claimed"),
+            Self::KillClaimed => (Level::Warn, "execution.killed"),
+            Self::TimedOut { .. } | Self::Killed { .. } => (Level::Warn, "invoke.exited"),
+        }
+    }
+
+    fn append(self, line: &mut String, task: &str, create_seq: u64, request: &str) {
+        let (result, reason, next, class) = match self {
+            Self::Entered => ("", "", "", ""),
+            Self::Completed { class, .. } => {
+                let (class, result, reason) = class.fields();
+                (result, reason, "", class)
+            }
+            Self::QueueFull(_) => ("refused", "queue_full", "retry", ""),
+            Self::WatchdogClaimed => ("expired", "deadline_exceeded", "unknown_outcome", ""),
+            Self::TimedOut { .. } => ("expired", "deadline_exceeded", "none", "timed_out"),
+            Self::KillClaimed => ("ok", "task_killed", "none", ""),
+            Self::Killed { .. } => ("failed", "task_killed", "none", "killed"),
+        };
+        line.push_str(r#","op":"Invoke""#);
+        for (key, value) in [
+            ("result", result),
+            ("reason", reason),
+            ("scope", "task"),
+            ("next", next),
+        ] {
+            if !value.is_empty() {
+                write!(line, r#","{key}":"{value}""#).unwrap();
+            }
+        }
+        if let Self::TimedOut { duration_us, .. }
+        | Self::Killed { duration_us }
+        | Self::Completed { duration_us, .. } = self
+        {
+            write!(line, r#","dur_us":{duration_us}"#).unwrap();
+        }
+        let task = serde_json::to_string(task).unwrap();
+        let request = serde_json::to_string(request).unwrap();
+        write!(
+            line,
+            r#","task":{task},"create_seq":{create_seq},"req":{request}"#
+        )
+        .unwrap();
+        if !class.is_empty() {
+            write!(line, r#","exec_class":"{class}""#).unwrap();
+        }
+        match self {
+            Self::QueueFull(capacity) => write!(line, r#","queue_cap":{capacity}"#).unwrap(),
+            Self::WatchdogClaimed => {
+                line.push_str(r#","stage":"execution","claimed_by":"watchdog""#)
+            }
+            Self::TimedOut { claimant, .. } => {
+                let claimed_by = match claimant {
+                    TimeoutClaimant::Finish => "finish",
+                    TimeoutClaimant::Watchdog => "watchdog",
+                    TimeoutClaimant::Terminate => "terminate",
+                };
+                write!(line, r#","claimed_by":"{claimed_by}""#).unwrap();
+            }
+            Self::Entered | Self::Completed { .. } | Self::KillClaimed | Self::Killed { .. } => {}
+        }
+    }
+}
+
+impl CompletedInvoke {
+    fn fields(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Ok => ("completed", "ok", ""),
+            Self::Exception => ("exception", "failed", ""),
+            Self::InvalidJson => ("exception", "failed", "invalid_json"),
+            Self::SyntaxError => ("syntax_error", "failed", ""),
+            Self::Limit => ("limit", "failed", ""),
+        }
+    }
+}

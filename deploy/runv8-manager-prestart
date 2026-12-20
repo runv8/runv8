@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+# Preserve assignments and other shared state across placement manager restarts.
+install -d -m 0700 -o root -g root /run/runv8
+install -m 0600 -o root -g root /etc/runv8/policy.json /run/runv8/policy.json
+install -d -m 0711 /run/k3s/containerd/io.containerd.runtime.v2.task

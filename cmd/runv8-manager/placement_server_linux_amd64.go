@@ -1,0 +1,557 @@
+//go:build linux && amd64
+
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	systemd "github.com/coreos/go-systemd/v22/dbus"
+	"github.com/godbus/dbus/v5"
+	"github.com/runv8/runv8/internal/api"
+	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/launchsvc"
+	"github.com/runv8/runv8/internal/manager"
+	"github.com/runv8/runv8/internal/placement"
+	"github.com/runv8/runv8/internal/privatedir"
+	"github.com/runv8/runv8/internal/supervisor"
+	"golang.org/x/sys/unix"
+)
+
+// placementHandlers is which handlers' Pods the placement role takes: it routes
+// Pods to Gateways and starts no Host itself, so the shared handler alone (the
+// one value to change if it ever takes another).
+const placementHandlers = manager.HandlersShared
+
+type placementHandler struct {
+	mu                         sync.Mutex
+	stopped                    bool
+	connections                map[*launchsvc.Conn]struct{}
+	unitMu                     sync.Mutex
+	unitLocks                  map[string]chan struct{}
+	sweepNow                   chan struct{}
+	ctx                        context.Context
+	roots, bundleRoots         []string
+	scope, groupBy             string
+	runtimeDir, assignmentsDir string
+}
+
+func (h *placementHandler) Open(c *launchsvc.Conn) (launchsvc.Call, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped || c.Peer.UID != 0 {
+		c.Stop(func() {})
+		return nil, false
+	}
+	h.connections[c] = struct{}{}
+	return &placementCall{handler: h, conn: c}, true
+}
+
+type placementCall struct {
+	handler *placementHandler
+	conn    *launchsvc.Conn
+}
+
+type gatewayIdentity struct {
+	Unit         string
+	PID          uint32
+	Cgroup       string
+	InvocationID [16]byte
+}
+
+// decide is the one decision about where a sandbox runs: its Decision, and the
+// Gateway instance that takes it. The Gateway is handed the Decision and
+// decides nothing, and reads no policy, so a changed policy needs no change in
+// a Gateway: a sandbox decided under it goes to the Gateway of its scope.
+func (h *placementHandler) decide(request api.BootstrapEnsureTaskServiceRequest, loaded bundle.Bundle) (manager.Decision, string, error) {
+	decision, err := manager.Decide(h.groupBy, request.SandboxID, loaded)
+	if err != nil {
+		return manager.Decision{}, "", err
+	}
+	return decision, manager.GatewayInstance(h.scope != "group", decision), nil
+}
+
+// gatewayLock is the hold on one Gateway instance's lock; unlock gives the one
+// token back into the lock's one-slot channel, which has room for it.
+type gatewayLock struct{ slot chan struct{} }
+
+func (l gatewayLock) unlock() { l.slot <- struct{}{} }
+
+func (h *placementHandler) lockGateway(ctx context.Context, id string) (gatewayLock, error) {
+	h.unitMu.Lock()
+	if h.unitLocks == nil {
+		h.unitLocks = make(map[string]chan struct{})
+	}
+	lock := h.unitLocks[id]
+	if lock == nil {
+		lock = make(chan struct{}, 1)
+		lock <- struct{}{}
+		h.unitLocks[id] = lock
+	}
+	h.unitMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return gatewayLock{}, ctx.Err()
+	case <-lock:
+		return gatewayLock{slot: lock}, nil
+	}
+}
+
+func (h *placementHandler) selectGateway(ctx context.Context, id string) (gatewayIdentity, error) {
+	conn, err := systemd.NewSystemConnectionContext(ctx)
+	if err != nil {
+		return gatewayIdentity{}, err
+	}
+	defer conn.Close()
+	previous, err := placement.LoadGatewayReady(h.assignmentsDir, h.runtimeDir, id)
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		return gatewayIdentity{}, err
+	}
+	hasPrevious := err == nil
+	observation, err := placement.ReadGatewayUnit(ctx, conn, id)
+	if err != nil {
+		var dbusErr dbus.Error
+		if hasPrevious || !errors.As(err, &dbusErr) || dbusErr.Name != "org.freedesktop.systemd1.NoSuchUnit" {
+			return gatewayIdentity{}, err
+		}
+		if _, _, _, _, err := placement.StartGatewayUnit(ctx, conn, id); err != nil {
+			return gatewayIdentity{}, err
+		}
+		observation, err = placement.ReadGatewayUnit(ctx, conn, id)
+		if err != nil {
+			return gatewayIdentity{}, err
+		}
+	}
+	if observation.Running {
+		if hasPrevious && previous != observation.InvocationID {
+			if err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, id, previous); err != nil {
+				return gatewayIdentity{}, err
+			}
+		}
+	} else {
+		if observation.ActiveState != "inactive" && observation.ActiveState != "failed" {
+			return gatewayIdentity{}, fmt.Errorf("gateway unit state is uncertain")
+		}
+		if err := placement.ConfirmGatewayUnitStopped(observation); err != nil {
+			return gatewayIdentity{}, err
+		}
+		if hasPrevious {
+			if err := h.confirmGatewayStopped(id, previous, previous, true, observation); err != nil {
+				return gatewayIdentity{}, err
+			}
+		}
+		if _, _, _, _, err := placement.StartGatewayUnit(ctx, conn, id); err != nil {
+			return gatewayIdentity{}, err
+		}
+		observation, err = placement.ReadGatewayUnit(ctx, conn, id)
+		if err != nil || !observation.Running {
+			return gatewayIdentity{}, fmt.Errorf("gateway running observation unavailable: %v", err)
+		}
+	}
+	if err := placement.StoreGatewayReady(h.assignmentsDir, h.runtimeDir, id, observation.InvocationID, observation); err != nil {
+		return gatewayIdentity{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return gatewayIdentity{}, err
+	}
+	return gatewayIdentity{observation.Name, observation.MainPID, observation.ControlGroup, observation.InvocationID}, nil
+}
+
+// confirmGatewayStopped is the one place a gateway invocation's end is proven.
+// The recorded proof of invocation old stands when there is one; without it the
+// unit as observed now must be stopped, and then the proof is recorded. ready is
+// the last recorded running invocation, which a stopped unit that systemd has
+// cleared of its invocation ID stands for. The caller holds lockGateway of the
+// instance, so that nothing starts it between the observation and the record.
+func (h *placementHandler) confirmGatewayStopped(instance string, old, ready [16]byte, hasReady bool, observation placement.GatewayUnitObservation) error {
+	err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old)
+	if err == nil || !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	if observation.Running {
+		return errors.New("gateway invocation is still running")
+	}
+	// Storing the proof checks that the unit is stopped and that a non-zero
+	// invocation it reports is old.
+	if observation.InvocationID == [16]byte{} && !(hasReady && ready == old) {
+		return fmt.Errorf("gateway stop of the old invocation is not shown: %w", err)
+	}
+	return placement.StoreGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old, observation)
+}
+
+// A unitObserver reads gateway units over one systemd connection, opened by the
+// first read. The connection lives as long as ctx, the context of the whole
+// pass or call; the context of a read only bounds that read.
+type unitObserver struct {
+	ctx  context.Context
+	conn *systemd.Conn
+}
+
+func (o *unitObserver) observe(ctx context.Context, instance string) (placement.GatewayUnitObservation, error) {
+	if o.conn == nil {
+		conn, err := systemd.NewSystemConnectionContext(o.ctx)
+		if err != nil {
+			return placement.GatewayUnitObservation{}, err
+		}
+		o.conn = conn
+	}
+	return placement.ReadGatewayUnit(ctx, o.conn, instance)
+}
+
+func (o *unitObserver) close() {
+	if o.conn != nil {
+		o.conn.Close()
+		o.conn = nil
+	}
+}
+
+// gatewayOf names the gateway instance and invocation behind an assignment.
+func (h *placementHandler) gatewayOf(route placement.SandboxAssignment) (string, [16]byte, error) {
+	const prefix = "runv8-gw-"
+	var old [16]byte
+	gatewayDir := filepath.Dir(route.SocketPath)
+	name := filepath.Base(gatewayDir)
+	instance := strings.TrimPrefix(name, prefix)
+	if filepath.Dir(gatewayDir) != filepath.Dir(h.runtimeDir) || !strings.HasPrefix(name, prefix) ||
+		len(instance) != 32 || strings.Trim(instance, "0123456789abcdef") != "" ||
+		route.SocketPath != filepath.Join(gatewayDir, "manager.sock") {
+		return "", old, errors.New("invalid old gateway assignment")
+	}
+	decoded, err := hex.DecodeString(route.GatewayGeneration)
+	if err != nil || len(decoded) != 16 {
+		return "", old, errors.New("invalid gateway generation")
+	}
+	copy(old[:], decoded)
+	if old == [16]byte{} {
+		return "", old, errors.New("invalid gateway generation")
+	}
+	return instance, old, nil
+}
+
+// gatewayStopped shows that the gateway invocation behind route has ended. A
+// recorded proof is read without any lock; only without one are the instance's
+// lockGateway taken and the unit observed.
+func (h *placementHandler) gatewayStopped(ctx context.Context, route placement.SandboxAssignment, observer *unitObserver) error {
+	instance, old, err := h.gatewayOf(route)
+	if err != nil {
+		return err
+	}
+	if err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old); !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	hold, err := h.lockGateway(ctx, instance)
+	if err != nil {
+		return err
+	}
+	defer hold.unlock()
+	ready, readyErr := placement.LoadGatewayReady(h.assignmentsDir, h.runtimeDir, instance)
+	if readyErr != nil && !errors.Is(readyErr, unix.ENOENT) {
+		return readyErr
+	}
+	observation, err := observer.observe(ctx, instance)
+	if err != nil {
+		return err
+	}
+	return h.confirmGatewayStopped(instance, old, ready, readyErr == nil, observation)
+}
+
+func (h *placementHandler) existingRoute(ctx context.Context, id string) (bool, error) {
+	route, err := placement.LoadSandboxAssignment(h.assignmentsDir, h.runtimeDir, id)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(route.SocketPath, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK || st.Mode&07777 != 0600 || st.Uid != 0 || uint64(st.Dev) != route.SocketDev || st.Ino != route.SocketIno {
+		return false, api.ErrManagerNotReady
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", route.SocketPath)
+	if err != nil {
+		return false, err
+	}
+	_ = conn.Close()
+	if err := unix.Lstat(route.SocketPath, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK || st.Mode&07777 != 0600 || st.Uid != 0 || uint64(st.Dev) != route.SocketDev || st.Ino != route.SocketIno {
+		return false, api.ErrManagerNotReady
+	}
+	return true, nil
+}
+
+// sandboxDirectoryAbsent only accepts proven absent names beneath the private runtime.
+func (h *placementHandler) sandboxDirectoryAbsent(names ...string) bool {
+	root, err := privatedir.Open(h.runtimeDir, h.runtimeDir)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(root)
+	var st unix.Stat_t
+	err = unix.Fstatat(root, "task-services", &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	parent, err := privatedir.Open(filepath.Join(h.runtimeDir, "task-services"), h.runtimeDir)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(parent)
+	for _, name := range names {
+		if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
+			return false
+		}
+	}
+	return true
+}
+
+// reclaimAssignment is the one decision about an assignment whose owner may be
+// gone; the sweep and a Create for the same sandbox both make it. The owner is
+// the holder of the sandbox lock file, so a lock that cannot be taken at once
+// means an owner (a Gateway's lease, or a placement still in progress) and
+// leaves everything as it is; only with the lock taken is the publication lock
+// asked for. With both taken and nothing of the old assignment's task directory
+// left, no owner exists. Resources left behind are reclaimed only once the
+// gateway invocation's end is shown. On success the assignment is removed and
+// the sandbox lock is returned, held, for the caller to give up or to place the
+// sandbox anew.
+func (h *placementHandler) reclaimAssignment(ctx context.Context, route placement.SandboxAssignment, observer *unitObserver) (int, error) {
+	instance, _, err := h.gatewayOf(route)
+	if err != nil {
+		return -1, err
+	}
+	lockFD, err := placement.AcquireExistingSandboxLock(h.assignmentsDir, h.runtimeDir, route.SandboxID)
+	if err != nil {
+		return -1, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = unix.Close(lockFD)
+		}
+	}()
+	publication, err := placement.AcquireSandboxPublicationLock(ctx, h.assignmentsDir, h.runtimeDir, route.SandboxID)
+	if err != nil {
+		return -1, err
+	}
+	defer publication.Close()
+	current, err := placement.LoadSandboxAssignment(h.assignmentsDir, h.runtimeDir, route.SandboxID)
+	if err != nil || current != route {
+		return -1, errors.New("old sandbox assignment changed")
+	}
+	absent := func() bool {
+		return h.sandboxDirectoryAbsent(route.SandboxID, ".sandbox-"+route.AssignmentID) &&
+			placement.SandboxTaskRecordsAbsent(h.assignmentsDir, h.runtimeDir, route.SandboxID) == nil
+	}
+	if !absent() {
+		if err := h.gatewayStopped(ctx, route, observer); err != nil {
+			return -1, err
+		}
+		if err := placement.ReclaimStoppedGatewayTaskResources(h.assignmentsDir, h.runtimeDir, instance, publication, lockFD, route); err != nil {
+			return -1, err
+		}
+		if !absent() {
+			return -1, errors.New("old sandbox resources remain")
+		}
+	}
+	if err := placement.RemoveSandboxAssignment(h.assignmentsDir, h.runtimeDir, lockFD, route); err != nil {
+		return -1, err
+	}
+	keep = true
+	return lockFD, nil
+}
+
+func (c *placementCall) Answer(message api.Message) (any, error) {
+	switch message.Method {
+	case api.MethodBootstrapEnsureTaskService:
+		return c.ensureTaskService(message)
+	case api.MethodDeleteDead:
+		return c.handler.deleteDead(message)
+	}
+	return nil, api.ErrManagerNotReady
+}
+
+func (c *placementCall) ensureTaskService(message api.Message) (any, error) {
+	var request api.BootstrapEnsureTaskServiceRequest
+	if err := api.DecodeServerPayload(message.Payload, &request); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(c.handler.ctx, supervisor.MaxStartupTimeout)
+	defer cancel()
+	h := c.handler
+	loaded, err := manager.ValidateBootstrap(ctx, manager.BootstrapEnsureTaskServiceRequest{SandboxID: request.SandboxID, BundleDir: request.BundleDir, LogLevel: request.LogLevel, RuntimeHandler: request.RuntimeHandler}, h.roots, placementHandlers)
+	if err != nil {
+		return nil, err
+	}
+	route, err := placement.LoadSandboxAssignment(h.assignmentsDir, h.runtimeDir, request.SandboxID)
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		return nil, api.ErrManagerNotReady
+	}
+	var lockFD int
+	if err == nil {
+		if exists, routeErr := h.existingRoute(ctx, request.SandboxID); routeErr == nil && exists {
+			return api.BootstrapEnsureTaskServiceResponse{Placed: true}, nil
+		}
+		// Only a sandbox is placed: no other container takes a lock, or takes an
+		// assignment away, before it is known to be one.
+		if request.GatewayAssignmentID != "" || request.GatewayGeneration != "" || loaded.ContainerType != bundle.ContainerTypeSandbox {
+			return nil, api.ErrManagerNotReady
+		}
+		observer := &unitObserver{ctx: ctx}
+		lockFD, err = h.reclaimAssignment(ctx, route, observer)
+		observer.close()
+		if err != nil {
+			return nil, api.ErrManagerNotReady
+		}
+	} else {
+		if loaded.ContainerType != bundle.ContainerTypeSandbox {
+			// An application container of a sandbox without an assignment, such
+			// as a start arriving after the sandbox was retired, never creates
+			// the sandbox's lock file. An assignment made meanwhile is answered.
+			if exists, routeErr := h.existingRoute(ctx, request.SandboxID); routeErr == nil && exists {
+				return api.BootstrapEnsureTaskServiceResponse{Placed: true}, nil
+			}
+			return nil, api.ErrManagerNotReady
+		}
+		lockFD, err = placement.AcquireSandboxLock(h.assignmentsDir, h.runtimeDir, request.SandboxID)
+		if err != nil {
+			if errors.Is(err, unix.EWOULDBLOCK) {
+				if exists, routeErr := h.existingRoute(ctx, request.SandboxID); routeErr == nil && exists {
+					return api.BootstrapEnsureTaskServiceResponse{Placed: true}, nil
+				}
+			}
+			return nil, api.ErrManagerNotReady
+		}
+		if _, err := placement.LoadSandboxAssignment(h.assignmentsDir, h.runtimeDir, request.SandboxID); !errors.Is(err, unix.ENOENT) || !h.sandboxDirectoryAbsent(request.SandboxID) {
+			_ = placement.ReleaseUnassignedSandboxLock(h.assignmentsDir, h.runtimeDir, request.SandboxID, lockFD)
+			_ = unix.Close(lockFD)
+			return nil, api.ErrManagerNotReady
+		}
+	}
+	// Until the activation may have reached the Gateway the sandbox has no
+	// assignment of its own: a failure leaves no lock file behind.
+	sent := false
+	defer func() {
+		if !sent {
+			_ = placement.ReleaseUnassignedSandboxLock(h.assignmentsDir, h.runtimeDir, request.SandboxID, lockFD)
+		}
+		_ = unix.Close(lockFD)
+	}()
+	decision, gatewayID, err := h.decide(request, loaded)
+	if err != nil {
+		return nil, err
+	}
+	unlockGateway, err := h.lockGateway(ctx, gatewayID)
+	if err != nil {
+		return nil, api.ErrManagerNotReady
+	}
+	identity, err := h.selectGateway(ctx, gatewayID)
+	unlockGateway.unlock()
+	if err != nil {
+		return nil, api.ErrManagerNotReady
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(identity.Unit, "runv8-gw@"), ".service")
+	dir := filepath.Join("/run", "runv8-gw-"+id)
+	if err := transferPlacement(ctx, h.runtimeDir, h.assignmentsDir, dir, filepath.Join(dir, "manager.sock"), filepath.Join(dir, "activation.sock"), identity, request, decision, loaded.NetworkNSPath, loaded.Identity.ConfigSHA256, lockFD, &sent); err != nil {
+		return nil, api.ErrManagerNotReady
+	}
+	return api.BootstrapEnsureTaskServiceResponse{Placed: true}, nil
+}
+func (c *placementCall) Answered(api.Message, error)            {}
+func (c *placementCall) Encoded(error)                          {}
+func (c *placementCall) Written(api.Message, any, error, error) {}
+func (c *placementCall) Close() {
+	c.handler.mu.Lock()
+	delete(c.handler.connections, c.conn)
+	c.handler.mu.Unlock()
+	c.conn.Stop(func() {})
+}
+
+func runPlacement(ctx, startup context.Context, options managerOptions, policy managerPolicy, lock *managerRuntimeWriterLock, cleanup *managerRunCleanup, logs *managerLog, ready func() error) error {
+	rootFD, err := privatedir.Open(options.runtimeDir, options.runtimeDir)
+	if err != nil {
+		return err
+	}
+	err = unix.Mkdirat(rootFD, "assignments", 0700)
+	unix.Close(rootFD)
+	if err != nil && !errors.Is(err, unix.EEXIST) {
+		return err
+	}
+	assignmentsDir := filepath.Join(options.runtimeDir, "assignments")
+	assignmentsFD, err := privatedir.Open(assignmentsDir, options.runtimeDir)
+	if err != nil {
+		return err
+	}
+	unix.Close(assignmentsFD)
+	logs.stage = "boot_id"
+	id, err := newManagerBootID()
+	if err != nil {
+		return err
+	}
+	logs.stage = "socket_owner"
+	owner, err := newPlacementControlSocketOwner(lock, options.runtimeDir, options.managerSocket, id)
+	if err != nil {
+		return err
+	}
+	cleanup.closeOwner = owner.Close
+	if err := owner.Reconcile(startup); err != nil {
+		return err
+	}
+	logs.stage = "ipc_bind"
+	adapter := managerControlSocketIPCAdapter{owner: owner}
+	listener, identity, err := adapter.Listen(startup, options.managerSocket)
+	if err != nil {
+		return err
+	}
+	h := &placementHandler{connections: make(map[*launchsvc.Conn]struct{}), sweepNow: make(chan struct{}, 1), ctx: ctx, roots: append([]string{options.runtimeDir}, options.bundleRoots...), bundleRoots: options.bundleRoots, scope: options.gatewayScope, groupBy: policy.groupBy, runtimeDir: options.runtimeDir, assignmentsDir: assignmentsDir}
+	server := launchsvc.NewServer(h, &h.mu, func() bool { return h.stopped }, listener, nil)
+	server.AdoptSocketOwner(adapter, identity)
+	sweepCtx, stopSweep := context.WithCancel(ctx)
+	cleanup.stopServer = func() error {
+		stopSweep()
+		h.mu.Lock()
+		h.stopped = true
+		for c := range h.connections {
+			c.Stop(func() {})
+		}
+		h.mu.Unlock()
+		return server.CloseListener()
+	}
+	swept := make(chan struct{})
+	cleanup.waitServer = func(ctx context.Context) error {
+		done := make(chan struct{})
+		go func() { server.Wait(); <-swept; close(done) }()
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	cleanup.cleanupOwnedSocket = server.CleanupOwnedSocket
+	logs.stage = "serve"
+	if err := ready(); err != nil {
+		stopSweep()
+		close(swept)
+		return err
+	}
+	go func() { defer close(swept); h.sweepLoop(sweepCtx) }()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = cleanup.stopServer()
+		case <-done:
+		}
+	}()
+	err = server.Serve(ctx)
+	close(done)
+	return err
+}

@@ -1,0 +1,25 @@
+[Unit]
+Description=runv8 gateway %i
+After=dbus.service k3s.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+Slice=system.slice
+Delegate=yes
+DelegateSubgroup=manager
+RuntimeDirectory=runv8-gw-%i
+RuntimeDirectoryMode=0700
+KillMode=control-group
+Environment=RUNV8_GATEWAY_PLACEMENT_DIR=/run/runv8
+ExecStartPre=/usr/local/libexec/runv8/runv8-gateway-prestart %i
+ExecStart=/usr/local/bin/runv8-manager --gateway \
+  --runtime-dir=/run/runv8-gw-%i \
+  --supervisor-cgroup-subtree=/sys/fs/cgroup/system.slice/runv8-gw@%i.service/supervisor \
+  --cgroup-driver=systemd --cgroup-root=kubepods.slice \
+  --host-executable=/usr/local/bin/runv8-host --host-user=61001:61001 \
+  --bundle-roots=/run/k3s/containerd/io.containerd.runtime.v2.task \
+  --stdio-roots=/run/k3s/containerd/io.containerd.grpc.v1.cri \
+  --rootfs-roots=/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs
+StandardError=journal
+Restart=no

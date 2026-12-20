@@ -1,0 +1,18 @@
+[package]
+name = "runv8-host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+v8 = "=152.2.0"
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,32 @@
+[Unit]
+Description=runv8 Manager for dedicated Pods (a Host of its own in each Pod's cgroup)
+After=dbus.service
+Requires=dbus.service
+Before=k3s.service
+
+[Service]
+Type=exec
+Delegate=yes
+DelegateSubgroup=manager
+# The runtime directory (and the journal of the Hosts it started) outlives a restart: the next
+# start ends the Hosts of the run before, which are in their Pods' cgroups, not in this unit's.
+RuntimeDirectory=runv8-ded
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStartPre=/usr/local/libexec/runv8/runv8-dedicated-prestart
+ExecStart=/usr/local/bin/runv8-manager --dedicated \
+  --supervisor-cgroup-subtree=/sys/fs/cgroup/system.slice/runv8-dedicated.service/supervisor \
+  --cgroup-driver=systemd \
+  --cgroup-root=kubepods.slice \
+  --policy-file=/run/runv8-ded/policy.json \
+  --host-executable=/usr/local/bin/runv8-host \
+  --dedicated-host-user=61001:61001 \
+  --bundle-roots=/run/k3s/containerd/io.containerd.runtime.v2.task \
+  --stdio-roots=/run/k3s/containerd/io.containerd.grpc.v1.cri \
+  --rootfs-roots=/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs
+ExecStartPost=/bin/sh -c 'for i in $(seq 100); do [ -S /run/runv8-ded/manager.sock ] && exit 0; sleep 0.1; done; exit 1'
+StandardError=journal
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

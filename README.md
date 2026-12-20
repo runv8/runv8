@@ -1,0 +1,181 @@
+# runv8
+
+Run JavaScript tasks in V8 on Linux x86-64 as Kubernetes Pods. A Pod with
+`runtimeClassName: runv8-shared` is served by a V8 isolate: the Pod's own HTTP endpoint (the
+Front, port 8080) calls the module's `handle` function. Kubernetes places, restarts,
+exposes (Service) and observes these Pods like any other.
+
+A Manager coordinates tasks and runs, inside its own process, each sandbox's TaskService
+(the container task API) and its Front; Hosts run the tasks' isolates.
+
+Pods of `runv8-shared` may share a Host with other Pods, and Pods that share a Host fail
+together when one of them uses up the Host's memory (see
+[Sharing a Host](#sharing-a-host-what-to-expect)). A Pod that needs its own memory limit uses
+`runv8-dedicated`.
+
+## Install layouts
+
+`deploy/install.sh` installs one of two layouts on a single-node k3s (installed files,
+restarts and removal are in [`deploy/README.md`](deploy/README.md)):
+
+| Layout | Command | Processes |
+|---|---|---|
+| Gateway (the default) | `sudo sh deploy/install.sh` | A placement Manager starts one Gateway (`runv8-gw@<range>.service`) per range of Pods (the node, a namespace or a Pod, as `group_by` says). The Gateway is that range's Manager; its Hosts run as a non-root user. |
+| Single Manager | `sudo sh deploy/install.sh --single-manager` | One Manager does all of it and runs every Host itself. |
+
+To switch layouts, install again with the arguments of the layout you want.
+
+### A Host of the Pod's own: `runv8-dedicated`
+
+A Pod with `runtimeClassName: runv8-dedicated` gets a Host of its own instead of a share
+of one. The installer registers that RuntimeClass (handler `runv8-dedicated`) in both
+layouts; no policy setting is needed.
+
+- The Host runs in the Pod's own cgroup, as a non-root user, with exactly the Pod's
+  `resources.limits` for CPU and memory and no swap. A Pod's memory limit also bounds the
+  tasks the Host takes: its heaps and the Host's own cost must fit in it.
+- Both limits are required. A Pod without a CPU limit or without a memory limit is
+  refused, and so is one whose memory limit is below 192 MiB (the Host's own cost plus one
+  task's heap).
+- A refused Pod stays in `ContainerCreating`. `kubectl describe pod` shows a
+  `FailedCreatePodSandBox` event whose message carries the reason: `pod_limits_required`
+  for the limits above. `handler_not_served` means the Manager that took the Pod does not
+  serve dedicated Pods: either it cannot start dedicated Hosts (it needs its journal, the
+  dedicated Host user and the systemd cgroup driver; the installer's Manager has all
+  three), or k3s still runs without the drop-in the Gateway layout installs, so the Pod
+  went to the placement Manager. Restart k3s after installing or switching layouts.
+- `manager_unreachable` means the Manager of dedicated Pods is not running: in the
+  Gateway layout that is `runv8-dedicated.service`; after switching away from it without
+  restarting k3s, the same reason appears until k3s is restarted.
+
+## Sharing a Host: what to expect
+
+`runv8-shared` is for code that can trust the other code it shares a Host with. When one Pod
+uses up the memory of a Host, the whole Host goes down and the containers of all the Pods on
+it end together; with the default restart policy kubelet restarts them all. A Pod that uses memory up while its module loads
+can bring the Host down again each time it is started, so the Pods beside it keep stopping
+with it. runv8 does not promise how long a recovery takes. To bound the memory of a Pod, use `runv8-dedicated`: its
+Host runs in the Pod's own cgroup with the Pod's limits.
+
+### Limits: shared and dedicated Pods take opposite rules
+
+A shared Host runs outside the Pod's cgroup and cannot honour the Pod's `resources.limits`;
+a dedicated Host runs in it and needs them. So the two RuntimeClasses refuse opposite things.
+What counts is the CPU and memory limits the Pod has once Kubernetes has applied defaults:
+a `LimitRange` that sets default limits (`default` under `type: Container`) gives them to
+every Pod of its namespace that writes none, when the Pod is created, and runv8 sees the Pod
+after that.
+
+| Limits the Pod has, defaults applied | `runv8-shared` | `runv8-dedicated` |
+|---|---|---|
+| none | passes runv8's check | **refused**: `pod_limits_required` |
+| CPU or memory, but not both | **refused**: `pod_limits_declared` | **refused**: `pod_limits_required` |
+| CPU and memory (memory at least 192 MiB) | **refused**: `pod_limits_declared` | passes runv8's check |
+
+A refused Pod stays in `ContainerCreating`; the reason is in the `FailedCreatePodSandBox` event
+of `kubectl describe pod`, with the limits the Pod declared and their values. `requests` are
+not limits and are accepted by both. In a namespace whose `LimitRange` gives every Pod CPU
+and memory limits, use `runv8-dedicated`: a `runv8-shared` Pod is refused there although it
+wrote none, and kubelet keeps retrying it.
+
+## Which Pods share a Host
+
+The administrator of the node decides how widely Pods may share a Host, in
+`/etc/runv8/policy.json`; a Pod can only narrow that:
+
+```json
+{"version":1,"group_by":"node"}
+```
+
+`group_by` is the widest set of Pods that may share a Host: `pod` (the default when the
+policy leaves `group_by` out: one Host per Pod), `namespace` (the Pods of one namespace) or
+`node` (every Pod of the node). `image` also exists, for a cluster whose users trust one
+another: it groups a Pod's apps by their module across Pods, and must not be used where
+the code is not trusted. On a first install, when no policy exists yet, the installer
+copies `deploy/policy.json`, which sets `node`, so a node installed that way lets its Pods
+share Hosts across the whole node unless the administrator changes it. The policy file
+must exist: a Manager without it, or with a mistake in it, does not start (see
+[`deploy/README.md`](deploy/README.md)).
+
+`group_by: pod` gives each Pod a Host process of its own, so a Host that goes down takes
+only its one Pod with it. It does not give the Pod a memory limit: a Pod of `runv8-shared`
+is still refused when it declares `resources.limits` (see
+[Limits](#limits-shared-and-dedicated-pods-take-opposite-rules)), and a Host process per Pod
+costs more memory per Pod than `node`. For a memory limit, use
+`runv8-dedicated`.
+
+The installer registers two RuntimeClasses:
+
+- `runv8-shared`: the Pod may share a Host with other Pods, as far as `group_by` allows.
+  With `group_by: pod` it is a Host of its own too.
+- `runv8-dedicated`: a Host of the Pod's own (see above).
+
+A Pod narrows what the policy allows with the annotation `runv8.dev/host-group`: Pods
+with the same value, and only those, share a Host inside the range (a value never joins
+Pods across a namespace under `group_by: namespace`). An empty value is the same as no
+annotation.
+
+The policy is read when the Manager starts, and each Pod is placed once, by the Manager
+alone, as it is created; a Gateway gets the result and reads no policy. There is one
+Gateway per range (the node, a namespace, a Pod), whatever the annotations say. A Pod
+keeps its place as long as it lives, and a changed policy applies to the Pods created
+after `sudo systemctl restart runv8-manager`. Have the Manager check an edited
+`/etc/runv8/policy.json` first (it starts nothing and prints nothing when the policy is
+accepted), so a policy it would refuse never reaches a restart:
+`sudo /usr/local/bin/runv8-manager --check-policy=/etc/runv8/policy.json && sudo systemctl restart runv8-manager`.
+To move every `runv8-shared` Pod to the new policy at once,
+in the default (Gateway) layout, stop the Manager, then the Gateways, then start the
+Manager; with the default restart policy, kubelet recreates those Pods'
+containers:
+
+```sh
+sudo systemctl stop runv8-manager
+sudo systemctl stop 'runv8-gw@*.service'
+sudo systemctl start runv8-manager
+```
+
+## Examples
+
+[`examples/`](examples/) runs a JavaScript module as a Deployment behind a Service:
+`runv8-image` builds a container image from a `.js` file and imports it into k3s,
+`examples/http.yaml` is the Deployment and Service (`examples/hello-pod.yaml` is a single
+Pod), and `examples/README.md` walks through the steps, the shape of `handle` and the
+current limits.
+
+## Build
+
+Use Go 1.24.2, Rust 1.91.0, a C/C++ toolchain and GNU Make.
+Cargo needs the rusty_v8 152.2.0 archive for the build platform. Set
+`RUSTY_V8_ARCHIVE` to a local copy for offline builds with cached dependencies. CI takes
+`librusty_v8_release_x86_64-unknown-linux-gnu.a.gz` from the v152.2.0 release of
+[denoland/rusty_v8](https://github.com/denoland/rusty_v8/releases/tag/v152.2.0), checks its
+SHA-256 and unpacks it (see `.github/workflows/check.yml`).
+
+```sh
+make
+./bin/runv8-host --version
+```
+
+The build produces `runv8-manager`, `containerd-shim-runv8-v2`, `runv8-image`
+(built with `-trimpath`) and `runv8-host` (a release build) in `bin/`.
+Deployment requires systemd, cgroup v2, runtime directories and a policy
+file. Building does not install services; `deploy/install.sh` installs
+what `make` built (see `deploy/README.md`).
+
+## Check
+
+```sh
+make check
+```
+
+runs what CI runs: `tools/gate.sh` (`gofmt` of every Go file git knows, build and vet of all
+the Go packages, import boundaries, `cargo check`, the module path and the checks on `defer`
+and `recover()` in the product Go code of `cmd` and `internal`), a check that
+`THIRD_PARTY_NOTICES` still lists the Go modules, Rust crates and V8 components the binaries
+are built from, `go test -race ./...`, and the Host's `cargo test` and `cargo clippy`.
+It needs the same toolchains and `RUSTY_V8_ARCHIVE` as the build.
+
+## License
+
+Copyright 2026 The runv8 Authors. Apache-2.0 (see [`LICENSE`](LICENSE)); the third-party software in the binaries is listed in
+[`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES), which `tools/third-party-notices.py` generates.

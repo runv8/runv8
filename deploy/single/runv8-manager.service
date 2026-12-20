@@ -1,0 +1,30 @@
+[Unit]
+Description=runv8 Manager (V8 isolates as Kubernetes Pods)
+After=dbus.service
+Requires=dbus.service
+Before=k3s.service
+
+[Service]
+Type=exec
+Delegate=yes
+DelegateSubgroup=manager
+# KillMode=process: a stop signals the Manager alone.
+# See deploy/README.md.
+KillMode=process
+ExecStartPre=/usr/local/libexec/runv8/runv8-manager-prestart
+ExecStart=/usr/local/bin/runv8-manager \
+  --runtime-dir=/run/runv8 \
+  --supervisor-cgroup-subtree=/sys/fs/cgroup/system.slice/runv8-manager.service/supervisor \
+  --cgroup-driver=systemd \
+  --cgroup-root=kubepods.slice \
+  --policy-file=/run/runv8/policy.json \
+  --host-executable=/usr/local/bin/runv8-host \
+  --dedicated-host-user=61001:61001 \
+  --bundle-roots=/run/k3s/containerd/io.containerd.runtime.v2.task \
+  --stdio-roots=/run/k3s/containerd/io.containerd.grpc.v1.cri \
+  --rootfs-roots=/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs
+ExecStartPost=/bin/sh -c 'for i in $(seq 100); do [ -S /run/runv8/manager.sock ] && exit 0; sleep 0.1; done; exit 1'
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

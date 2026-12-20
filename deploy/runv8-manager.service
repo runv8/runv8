@@ -1,0 +1,23 @@
+[Unit]
+Description=runv8 placement manager
+After=dbus.service
+Requires=dbus.service
+Before=k3s.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+RuntimeDirectory=runv8
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStartPre=/usr/local/libexec/runv8/runv8-manager-prestart
+ExecStart=/usr/local/bin/runv8-manager --placement \
+  --gateway-scope=group \
+  --runtime-dir=/run/runv8 \
+  --policy-file=/run/runv8/policy.json \
+  --bundle-roots=/run/k3s/containerd/io.containerd.runtime.v2.task
+StandardError=journal
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

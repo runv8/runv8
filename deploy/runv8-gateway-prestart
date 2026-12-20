@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+name=${1:?gateway instance is required}
+case "$name" in
+  *[!a-z0-9_-]*|[-_]*|'') echo 'invalid gateway instance' >&2; exit 1 ;;
+esac
+S=/sys/fs/cgroup/system.slice/runv8-gw@${name}.service
+install -d -m 0700 -o root -g root "/run/runv8-gw-$name"
+install -d -m 0711 /run/k3s/containerd/io.containerd.runtime.v2.task
+install -d -m 0700 /run/k3s/containerd/io.containerd.grpc.v1.cri
+mkdir -p "$S/supervisor"
+echo +memory >"$S/cgroup.subtree_control"
+echo +memory >"$S/supervisor/cgroup.subtree_control"

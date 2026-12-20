@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: runv8-http
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: runv8-http}
+  template:
+    metadata:
+      labels: {app: runv8-http}
+    spec:
+      runtimeClassName: runv8-shared
+      containers:
+      - name: app
+        image: runv8-http:1
+        imagePullPolicy: Never
+        ports:
+        - containerPort: 8080   # the Front always listens on 8080 in the Pod
+        # Recommended: a plain readinessProbe. Without it a Pod can stay Ready
+        # while its isolate is not answering (for example just after a
+        # Manager restart). A longer periodSeconds sends fewer probe requests.
+        readinessProbe:
+          httpGet: {path: /, port: 8080}
+          periodSeconds: 1
+          timeoutSeconds: 1
+          failureThreshold: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: runv8-http
+spec:
+  selector: {app: runv8-http}
+  ports:
+  - port: 80
+    targetPort: 8080

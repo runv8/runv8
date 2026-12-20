@@ -1,0 +1,16 @@
+# k3s containerd drop-in: config-v3.toml.d/runv8.toml
+# runv8-shared: Pods of this handler share a Host as far as the policy's group_by allows
+# (a Host per Pod when it is "pod"); the launcher learns its handler from its executable name.
+# pod_annotations passes runv8.dev/host-group, which splits the Pods the policy lets share,
+# to the sandbox config.
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runv8-shared]
+  runtime_type = "io.containerd.runv8.v2"
+  runtime_path = "/usr/local/bin/containerd-shim-runv8-shared-v2"
+  pod_annotations = ["runv8.dev/host-group"]
+
+# runv8-dedicated: the Pod's own Host, run in the Pod's cgroup with the Pod's
+# limits (a Pod of this handler must declare both a memory and a CPU limit).
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runv8-dedicated]
+  runtime_type = "io.containerd.runv8.v2"
+  runtime_path = "/usr/local/bin/containerd-shim-runv8-dedicated-v2"
+  pod_annotations = ["runv8.dev/host-group"]

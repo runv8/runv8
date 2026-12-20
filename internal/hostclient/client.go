@@ -1,0 +1,1076 @@
+package hostclient
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/runv8/runv8/internal/hostproto"
+	"github.com/runv8/runv8/internal/logbuf"
+)
+
+// MaxPendingRequests is how many seats each stream has, the control stream
+// (Prepare, End, Forget, Stats) and the invoke stream (Initialize, Invoke)
+// apart, matching the requests the Host keeps in flight on each of its
+// connections: Invokes that fill their stream do not keep a control call
+// from being written. On the invoke stream Invokes take at most
+// MaxPendingRequests-InitializeSeats seats. An Initialize without a seat, or
+// behind another waiting Initialize, stays pending without a seat; freed
+// seats go to the waiting Initializes oldest first, and while any waits no
+// Invoke is admitted. A refused call, or a write that cannot be queued, is
+// never written. Waiting does not extend an Initialize's wire deadline nor
+// start its answer clock. An Initialize observed at or past its wire
+// deadline before the writer takes it is withdrawn as NotWritten
+// (ErrDeadlineBeforeWrite); taking the request commits the writer to
+// completing its frame or failing the stream. Only an Initialize that
+// waited has a timer for its deadline; one seated at once is checked when
+// the writer takes it. The Manager asks at most one Initialize
+// per task generation, so its tasks bound the Initializes waiting.
+const MaxPendingRequests = 256
+
+// InitializeSeats is how many of the invoke stream's seats Invokes leave to
+// Initializes.
+const InitializeSeats = 32
+const recentRequestIDs = MaxPendingRequests * 2
+const maxWriteDuration = time.Second
+
+// AnswerGrace is how long a written request may stay unanswered past its due
+// point: a control call is due when it was written, an Initialize or Invoke
+// at its wire deadline. A request still unanswered then fails its connection.
+const AnswerGrace = 30 * time.Second
+
+var (
+	ErrConnectionClosed   = errors.New("host client is closed")
+	ErrConnectionLost     = errors.New("host connection lost")
+	ErrTooManyPending     = errors.New("host client pending request limit reached")
+	ErrWriteQueueFull     = errors.New("host client write queue is full")
+	ErrDuplicateRequestID = errors.New("duplicate request_id")
+	ErrEventBackpressure  = errors.New("host event consumer is too slow to retain DestroyAck")
+	ErrProtocolViolation  = errors.New("host protocol violation")
+	ErrUnknownResponseID  = errors.New("response has no matching request")
+	ErrRequestIDExhausted = errors.New("host request ID sequence exhausted")
+	// ErrNotSent marks a call whose request was never written: the Host saw
+	// nothing of it.
+	ErrNotSent = errors.New("host request was not sent")
+	// ErrCallOverdue marks a connection failed because a request written on
+	// it was not answered within AnswerGrace of its due point. It comes
+	// wrapped with ErrConnectionLost.
+	ErrCallOverdue = errors.New("host request was not answered in time")
+	// ErrDeadlineBeforeWrite marks an Initialize never written because its
+	// wire deadline came first, while it waited for a seat or for the
+	// writer: the Host saw nothing of it.
+	ErrDeadlineBeforeWrite = errors.New("host request's deadline passed before it was written")
+)
+
+// Outcome is how a call ended. Every call ends in exactly one.
+type Outcome uint8
+
+const (
+	// Answered: the reader read the Host's answer, a success or an error
+	// (with or without a receipt).
+	Answered Outcome = iota + 1
+	// NotWritten: the request was never written and the Host saw nothing of
+	// it. It was refused at admission (closed client, failed stream, no
+	// seat for a call that does not wait, invalid request), or its write
+	// could not be queued, its caller's context ended, an Initialize's
+	// deadline passed, its stream failed or the client closed before the
+	// writer took it.
+	NotWritten
+	// StreamFailed: the request's write had begun, and its stream failed
+	// unexpectedly before its answer was read: lost, broke the protocol,
+	// failed a write, or held a request past its due point.
+	StreamFailed
+	// Closed: the request's write had begun, and the client's own Close
+	// ended its stream before its answer was read.
+	Closed
+)
+
+// Result is a call's one result.
+type Result struct {
+	Outcome Outcome
+	// Response is the answer when Outcome is Answered, its RequestID the
+	// caller's.
+	Response hostproto.Response
+	// Cause is why the call ended without an answer.
+	Cause error
+}
+
+// Err is the error r stands for, as host_call.done records it: nil for an
+// answer (the Host's error answer is in Response), Cause joined with
+// ErrNotSent for a request never written, and Cause otherwise.
+func (r Result) Err() error {
+	switch r.Outcome {
+	case Answered:
+		return nil
+	case NotWritten:
+		if errors.Is(r.Cause, ErrNotSent) {
+			return r.Cause
+		}
+		return errors.Join(ErrNotSent, r.Cause)
+	default:
+		return r.Cause
+	}
+}
+
+// An Applier receives a call's Result, exactly once per call. Every applier
+// runs on the client's apply goroutine, one at a time, in the order the
+// results were queued: an admitted call's in the hold that resolves it, so
+// admitted calls are applied in the order they were resolved; a refusal at
+// admission when the refusing caller queues it, which may be after other
+// results queued since its refusal was decided. Never on the goroutine that
+// called, nor on a stream's reader or writer, so an applier may take locks
+// its caller held, and one that waits delays only the appliers after it,
+// not the reading of answers or the clock. An applier must not call Close,
+// nor wait for another call's result, which is applied after it.
+// Close returns after the applier of every call the client admitted before
+// it has returned; the applier of a refusal that raced Close may run after.
+type Applier func(Result)
+
+// queuedApply is one result waiting for its applier.
+type queuedApply struct {
+	apply  Applier
+	result Result
+}
+
+type Client struct {
+	hostCalls HostCallLog
+	control   *stream
+	invoke    *stream
+
+	mu                sync.Mutex
+	pending           map[string]*Call
+	activeCallerIDs   map[string]string
+	recentCallerIDs   map[string]struct{}
+	recentCallerOrder []string
+	recentWireIDs     map[string]struct{}
+	recentWireOrder   []string
+	sessionID         string
+	sequence          atomic.Uint64
+	closed            bool
+
+	// The apply queue, under applyMu (taken after mu when both are held):
+	// results in the order their calls were resolved, run by one goroutine
+	// that is started when the queue becomes nonempty and ends when it is
+	// empty again (applyIdle is signalled then). The client does not bound
+	// its length: the callers' own count of their calls does.
+	applyMu      sync.Mutex
+	applyIdle    *sync.Cond
+	applyQueue   []queuedApply
+	applyRunning bool
+
+	events               chan hostproto.Event
+	transportFailure     chan struct{}
+	transportFailureOnce sync.Once
+	done                 chan struct{}
+	closeOnce            sync.Once
+	workers              sync.WaitGroup
+
+	logs     *logbuf.Buffer[hostproto.TaskKey]
+	logAdmit atomic.Pointer[LogAdmit]
+}
+
+type stream struct {
+	conn     net.Conn
+	writes   chan writeRequest
+	done     chan struct{}
+	failOnce sync.Once
+	errMu    sync.RWMutex
+	err      error
+	// pending counts the calls admitted on this stream and not yet
+	// resolved, but for those waiting, under Client.mu; waiting holds the
+	// writes of the Initializes waiting for a seat, the longest waiting
+	// first; invokes counts the Invokes among the pending calls.
+	pending int
+	invokes int
+	waiting []writeRequest
+}
+
+// A Call is one admitted request. It stays in Client.pending from its
+// admission until it is resolved, also after its caller stopped waiting:
+// once its request is written the Host owes the answer, and a waiting
+// Initialize is pending in the client alone. It holds one of its stream's
+// MaxPendingRequests seats while it is pending, but for an Initialize while
+// it waits for a seat. Its removal from pending under Client.mu is its
+// resolution: whoever removes it (the reader with its answer, the failure or
+// close of its stream, or the withdrawal of a request not yet written)
+// queues its Result for its applier in the same hold, so no call is resolved
+// twice and none is left unresolved. A seat it frees is given to a waiting
+// Initialize only after its Result is queued.
+type Call struct {
+	client          *Client
+	stream          *stream
+	method          hostproto.Method
+	taskKey         hostproto.TaskKey
+	wireRequestID   string
+	callerRequestID string
+	// wireDeadline is an Initialize's or Invoke's deadline from its payload;
+	// zero for a control call.
+	wireDeadline time.Time
+	// due is when the written request must have been answered, set under
+	// Client.mu once the write completed; zero before.
+	due   time.Time
+	apply Applier
+	// logCtx is the context the call's host_call.done is recorded with, when
+	// its result is applied; started is when it was asked.
+	logCtx  context.Context
+	started time.Time
+	// stopWatch stops the watch of the caller's context, set under
+	// Client.mu with the call's admission, before the request is queued;
+	// nil when the context cannot end. The call's resolution stops it.
+	stopWatch func() bool
+	// write is the request's write state: writeQueued -> writeWriting
+	// (writer, by compare-and-swap, before WriteFrame) -> writeWritten
+	// (writer, stored after it); writeQueued -> writeWithdrawn (by
+	// compare-and-swap, before the writer took it: the caller's context, a
+	// full write queue, an Initialize's deadline, a stream failure or Close).
+	write atomic.Uint32
+	// waiting is set, under Client.mu, while an admitted Initialize waits
+	// for a seat on its stream.
+	waiting bool
+	// stopExpiry stops the timer that withdraws a waiting Initialize at its
+	// wire deadline, set under Client.mu when it starts to wait; nil for a
+	// call that never waited. The call's resolution stops it.
+	stopExpiry func() bool
+}
+
+const (
+	writeQueued uint32 = iota
+	writeWriting
+	writeWritten
+	writeWithdrawn
+)
+
+// Values of host_call.done's write field.
+const (
+	writeObservedWritten    = "written"
+	writeObservedNotWritten = "not_written"
+	writeObservedUnknown    = "unknown"
+)
+
+// writeObservation is what call observed of its request's write when its
+// result came: written for an answer or a completed write, not_written for a
+// request never written, and unknown while the frame may be in flight.
+func writeObservation(call *Call, result Result) string {
+	switch result.Outcome {
+	case Answered:
+		return writeObservedWritten
+	case NotWritten:
+		return writeObservedNotWritten
+	}
+	switch call.write.Load() {
+	case writeQueued, writeWithdrawn:
+		return writeObservedNotWritten
+	case writeWritten:
+		return writeObservedWritten
+	}
+	return writeObservedUnknown
+}
+
+// writeRequest is one request queued for its write: an encoded body, or a
+// request built once (built), written under the call's wire request ID.
+type writeRequest struct {
+	body  []byte
+	built *hostproto.BuiltRequest
+	ctx   context.Context
+	call  *Call
+}
+
+// DialWithLog connects to a Host's control and invoke sockets and logs its calls with hostCalls.
+// maxTasks is the most tasks the Host holds; the client holds twice as many
+// of the Host's DestroyAck events for its consumer. The Host keeps one
+// receipt per task and sends each receipt's event once, so the events of the
+// tasks it holds fit in maxTasks. A task whose receipt came first in an
+// answer can be forgotten, and its place taken by another task, while its
+// event still waits here: the second maxTasks is room for those. More than
+// that means the consumer stopped taking events or the Host sends events it
+// should not, and the client fails the stream (ErrEventBackpressure).
+func DialWithLog(ctx context.Context, controlPath, invokePath string, hostCalls HostCallLog, maxTasks int) (*Client, error) {
+	if ctx == nil {
+		return nil, errors.New("dial context is nil")
+	}
+	if maxTasks <= 0 {
+		return nil, errors.New("the Host's task bound is required")
+	}
+	if controlPath == "" || invokePath == "" {
+		return nil, errors.New("control and invoke socket paths are required")
+	}
+	dialer := net.Dialer{}
+	controlConn, err := dialer.DialContext(ctx, "unix", controlPath)
+	if err != nil {
+		return nil, fmt.Errorf("dial control socket: %w", err)
+	}
+	invokeConn, err := dialer.DialContext(ctx, "unix", invokePath)
+	if err != nil {
+		_ = controlConn.Close()
+		return nil, fmt.Errorf("dial invoke socket: %w", err)
+	}
+	client, err := newClient(controlConn, invokeConn, 2*maxTasks)
+	if client != nil {
+		client.hostCalls = hostCalls
+	}
+	if err != nil {
+		_ = controlConn.Close()
+		_ = invokeConn.Close()
+		return nil, err
+	}
+	return client, nil
+}
+
+// newClient starts a client on two connected streams.
+func newClient(controlConn, invokeConn net.Conn, eventCapacity int) (*Client, error) {
+	session := make([]byte, 8)
+	if _, err := rand.Read(session); err != nil {
+		return nil, fmt.Errorf("create request id session: %w", err)
+	}
+	client := &Client{
+		pending:          make(map[string]*Call),
+		activeCallerIDs:  make(map[string]string),
+		recentCallerIDs:  make(map[string]struct{}),
+		recentWireIDs:    make(map[string]struct{}),
+		sessionID:        hex.EncodeToString(session),
+		events:           make(chan hostproto.Event, eventCapacity),
+		transportFailure: make(chan struct{}),
+		done:             make(chan struct{}),
+	}
+	client.applyIdle = sync.NewCond(&client.applyMu)
+	client.logs = logbuf.NewAdmitted(LogLimits, client.admitLog)
+	client.control = client.newStream(controlConn)
+	client.invoke = client.newStream(invokeConn)
+	client.startStream(client.control)
+	client.startStream(client.invoke)
+	return client, nil
+}
+
+func (c *Client) newStream(conn net.Conn) *stream {
+	return &stream{
+		conn:   conn,
+		writes: make(chan writeRequest, MaxPendingRequests),
+		done:   make(chan struct{}),
+	}
+}
+
+func (c *Client) startStream(s *stream) {
+	c.workers.Add(2)
+	go c.readLoop(s)
+	go c.writeLoop(s)
+}
+
+// Call sends req and hands its result to apply, exactly once, on the apply
+// goroutine (Applier). It returns once the request is queued for its write,
+// waiting for a seat (an Initialize), or refused; apply may have run by
+// then. Call never waits for a seat, write-queue space or an answer, so a
+// caller may call it while it holds its own lock. An Initialize without an
+// available seat is admitted and waits apart from its caller, in FIFO
+// order. Other calls without a seat are refused as NotWritten
+// (ErrTooManyPending). A full write queue when a write is attempted,
+// including after a wait, ends the call as NotWritten (ErrWriteQueueFull).
+// An Initialize observed at or past its wire deadline before the writer
+// takes it is withdrawn as NotWritten (ErrDeadlineBeforeWrite); once the
+// writer takes a request it writes the frame whole or fails the stream.
+// The caller's ctx counts only until the writer
+// takes the request: ended before, the call is NotWritten; ended after, it
+// changes nothing of the call, whose result still comes to apply. The
+// returned Call is nil when the request was refused at admission.
+func (c *Client) Call(ctx context.Context, req hostproto.Request, apply Applier) *Call {
+	if apply == nil {
+		panic("hostclient: Call without an applier")
+	}
+	return c.start(ctx, req, apply)
+}
+
+// CallBuilt is Call for a request built and checked once
+// (hostproto.BuildRequest): it is written under a fresh wire request ID, with
+// nothing built or checked again, and like Call it never waits and hands its
+// result to apply exactly once.
+func (c *Client) CallBuilt(ctx context.Context, built *hostproto.BuiltRequest, apply Applier) *Call {
+	if apply == nil {
+		panic("hostclient: Call without an applier")
+	}
+	if built == nil {
+		c.Refuse(apply, errors.New("built request is nil"))
+		return nil
+	}
+	if ctx == nil {
+		c.Refuse(apply, errors.New("request context is nil"))
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		c.Refuse(apply, err)
+		return nil
+	}
+	s, err := c.streamFor(built.Method())
+	if err != nil {
+		c.Refuse(apply, err)
+		return nil
+	}
+	wireRequestID, err := c.nextRequestID()
+	if err != nil {
+		c.Refuse(apply, err)
+		return nil
+	}
+	call := &Call{
+		client:          c,
+		stream:          s,
+		method:          built.Method(),
+		taskKey:         built.TaskKey(),
+		wireRequestID:   wireRequestID,
+		callerRequestID: wireRequestID,
+		wireDeadline:    built.Deadline(),
+		apply:           apply,
+		logCtx:          ctx,
+		started:         time.Now(),
+	}
+	return c.queue(ctx, s, call, writeRequest{built: built, ctx: ctx, call: call})
+}
+
+// start admits and queues req (queue).
+func (c *Client) start(ctx context.Context, req hostproto.Request, apply Applier) *Call {
+	refuse := func(err error) *Call {
+		c.Refuse(apply, err)
+		return nil
+	}
+	if ctx == nil {
+		return refuse(errors.New("request context is nil"))
+	}
+	if err := ctx.Err(); err != nil {
+		return refuse(err)
+	}
+	s, err := c.streamFor(req.Method)
+	if err != nil {
+		return refuse(err)
+	}
+	callerRequestID := req.RequestID
+	if callerRequestID != "" {
+		if err := hostproto.ValidateRequest(req); err != nil {
+			return refuse(err)
+		}
+	}
+	wireRequestID, err := c.nextRequestID()
+	if err != nil {
+		return refuse(err)
+	}
+	if callerRequestID == "" {
+		callerRequestID = wireRequestID
+	}
+	req.RequestID = wireRequestID
+	wireDeadline, err := wireDeadlineOf(req)
+	if err != nil {
+		return refuse(err)
+	}
+	body, err := hostproto.MarshalRequest(req)
+	if err != nil {
+		return refuse(err)
+	}
+	call := &Call{
+		client:          c,
+		stream:          s,
+		method:          req.Method,
+		taskKey:         req.TaskKey,
+		wireRequestID:   wireRequestID,
+		callerRequestID: callerRequestID,
+		wireDeadline:    wireDeadline,
+		apply:           apply,
+		logCtx:          ctx,
+		started:         time.Now(),
+	}
+	return c.queue(ctx, s, call, writeRequest{body: body, ctx: ctx, call: call})
+}
+
+// queue admits call, made for write, as pending, and queues write on s, or,
+// for an Initialize without a seat, adds it to the stream's waiting
+// Initializes. A refusal is queued for apply as NotWritten, and a full write
+// queue ends the call as NotWritten at once.
+func (c *Client) queue(ctx context.Context, s *stream, call *Call, write writeRequest) *Call {
+	wireRequestID, callerRequestID := call.wireRequestID, call.callerRequestID
+	refuse := func(err error) *Call {
+		c.Refuse(c.loggedApply(call), err)
+		return nil
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return refuse(ErrConnectionClosed)
+	}
+	if err := s.failure(); err != nil {
+		c.mu.Unlock()
+		return refuse(err)
+	}
+	if _, exists := c.activeCallerIDs[callerRequestID]; exists {
+		c.mu.Unlock()
+		return refuse(ErrDuplicateRequestID)
+	}
+	if _, exists := c.recentCallerIDs[callerRequestID]; exists {
+		c.mu.Unlock()
+		return refuse(ErrDuplicateRequestID)
+	}
+	invoke := call.method == hostproto.MethodInvoke
+	if invoke && s.invokes >= MaxPendingRequests-InitializeSeats {
+		c.mu.Unlock()
+		return refuse(ErrTooManyPending)
+	}
+	wait := false
+	if s.pending >= MaxPendingRequests || len(s.waiting) > 0 {
+		if call.method != hostproto.MethodInitialize {
+			c.mu.Unlock()
+			return refuse(ErrTooManyPending)
+		}
+		wait = true
+	}
+	if wait {
+		call.waiting = true
+		s.waiting = append(s.waiting, write)
+		// One that waits past its wire deadline is withdrawn then, so it
+		// stops holding Invokes back; one given a seat by then is still
+		// withdrawn if the writer has not taken it.
+		expiry := time.AfterFunc(time.Until(call.wireDeadline), func() { call.Withdraw(ErrDeadlineBeforeWrite) })
+		call.stopExpiry = expiry.Stop
+	} else {
+		s.pending++
+		if invoke {
+			s.invokes++
+		}
+	}
+	c.pending[wireRequestID] = call
+	c.activeCallerIDs[callerRequestID] = wireRequestID
+	// From here on the call is pending: whatever ends it resolves it, and
+	// its resolution stops the watch of its context (endLocked). The
+	// watch is set in this hold, before any resolution can read it and
+	// before the request is queued, so the writer always sees it.
+	if ctx.Done() != nil {
+		call.stopWatch = context.AfterFunc(ctx, func() { call.Withdraw(ctx.Err()) })
+	}
+	c.mu.Unlock()
+	if wait {
+		// Its write is queued with the seat it is given (admitWaitingLocked).
+		return call
+	}
+
+	select {
+	case s.writes <- write:
+	case <-s.done:
+		// The stream's failure resolved every call pending on it.
+	case <-c.done:
+		// Close resolves every pending call.
+	default:
+		// The queue is full: the call ends here, once, as never written;
+		// its result goes to the apply goroutine like any other.
+		call.Withdraw(ErrWriteQueueFull)
+	}
+	return call
+}
+
+// wireDeadlineOf is an Initialize's or Invoke's deadline from its payload;
+// zero for a control call.
+func wireDeadlineOf(req hostproto.Request) (time.Time, error) {
+	if req.Method != hostproto.MethodInitialize && req.Method != hostproto.MethodInvoke {
+		return time.Time{}, nil
+	}
+	var payload struct {
+		DeadlineUnixMS int64 `json:"deadline_unix_ms"`
+	}
+	if err := json.Unmarshal(req.Payload, &payload); err != nil || payload.DeadlineUnixMS <= 0 {
+		return time.Time{}, fmt.Errorf("%s has no wire deadline", req.Method)
+	}
+	return time.UnixMilli(payload.DeadlineUnixMS), nil
+}
+
+// Withdraw keeps the call's request from being written if the writer has
+// not taken it yet, and reports whether it did; the call then ends as
+// NotWritten, with cause unless a failure of its stream that raced it
+// resolves the call first with its own. A request the writer took is not
+// affected: its result still comes to the call's applier.
+func (call *Call) Withdraw(cause error) bool {
+	if !call.write.CompareAndSwap(writeQueued, writeWithdrawn) {
+		return false
+	}
+	call.client.resolve(call, Result{Outcome: NotWritten, Cause: cause})
+	return true
+}
+
+// resolve ends call with result if it is still pending, and reports whether
+// it did: only the one that removes the call from pending queues its result.
+func (c *Client) resolve(call *Call, result Result) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if current, ok := c.pending[call.wireRequestID]; !ok || current != call {
+		return false
+	}
+	c.resolveLocked(call, result)
+	if !call.due.IsZero() {
+		c.armClockLocked(call.stream)
+	}
+	return true
+}
+
+// resolveLocked ends call with result (endLocked), then gives a seat it
+// freed to the waiting Initializes (admitWaitingLocked), in the same hold of
+// mu: results are applied in the order their calls were resolved.
+func (c *Client) resolveLocked(call *Call, result Result) {
+	if c.endLocked(call, result) {
+		c.admitWaitingLocked(call.stream)
+	}
+}
+
+// endLocked removes call from pending and queues its result, and reports
+// whether it freed a seat. The watch of the call's context and its expiry
+// stop here: also for a request the writer never took (a full queue, a
+// failed stream, the client's close).
+func (c *Client) endLocked(call *Call, result Result) bool {
+	if call.stopWatch != nil {
+		call.stopWatch()
+	}
+	if call.stopExpiry != nil {
+		call.stopExpiry()
+	}
+	seated := c.removeLocked(call)
+	c.enqueueApply(queuedApply{apply: c.loggedApply(call), result: result})
+	return seated
+}
+
+// loggedApply is call's applier; for a call with logCtx set it first records
+// the call's host_call.done.
+func (c *Client) loggedApply(call *Call) Applier {
+	if call.logCtx == nil || !c.hostCalls.logged(call.method) {
+		return call.apply
+	}
+	return func(result Result) {
+		c.hostCalls.done(call.logCtx, call.method, call.taskKey, call.wireRequestID, call.started,
+			result.Response, result.Err(), writeObservation(call, result))
+		call.apply(result)
+	}
+}
+
+// Refuse hands NotWritten with cause to apply on the apply goroutine, for a
+// call refused before the client admitted it. It is applied in the order it
+// is queued here, and Close does not wait for it.
+func (c *Client) Refuse(apply Applier, cause error) {
+	c.enqueueApply(queuedApply{apply: apply, result: Result{Outcome: NotWritten, Cause: cause}})
+}
+
+func (c *Client) enqueueApply(item queuedApply) {
+	c.applyMu.Lock()
+	c.applyQueue = append(c.applyQueue, item)
+	if !c.applyRunning {
+		c.applyRunning = true
+		go c.runApplies()
+	}
+	c.applyMu.Unlock()
+}
+
+// runApplies runs the queued appliers one at a time until the queue is
+// empty.
+func (c *Client) runApplies() {
+	for {
+		c.applyMu.Lock()
+		if len(c.applyQueue) == 0 {
+			c.applyRunning = false
+			c.applyIdle.Broadcast()
+			c.applyMu.Unlock()
+			return
+		}
+		next := c.applyQueue[0]
+		c.applyQueue[0] = queuedApply{}
+		c.applyQueue = c.applyQueue[1:]
+		c.applyMu.Unlock()
+		next.apply(next.result)
+	}
+}
+
+func (c *Client) streamFor(method hostproto.Method) (*stream, error) {
+	switch method {
+	case hostproto.MethodPrepare, hostproto.MethodEnd, hostproto.MethodForget, hostproto.MethodStats:
+		return c.control, nil
+	case hostproto.MethodInitialize, hostproto.MethodInvoke:
+		return c.invoke, nil
+	default:
+		return nil, hostproto.ErrUnknownMethod
+	}
+}
+
+func (c *Client) nextRequestID() (string, error) {
+	for {
+		current := c.sequence.Load()
+		if current == ^uint64(0) {
+			return "", ErrRequestIDExhausted
+		}
+		next := current + 1
+		if c.sequence.CompareAndSwap(current, next) {
+			return "go-" + c.sessionID + "-" + strconv.FormatUint(next, 10), nil
+		}
+	}
+}
+
+// removeLocked removes call from pending, and from its stream's waiting
+// Initializes or its seat, and reports whether it freed a seat.
+func (c *Client) removeLocked(call *Call) bool {
+	s := call.stream
+	delete(c.pending, call.wireRequestID)
+	delete(c.activeCallerIDs, call.callerRequestID)
+	c.rememberRequestIDsLocked(call.callerRequestID, call.wireRequestID)
+	if call.waiting {
+		call.waiting = false
+		for i := range s.waiting {
+			if s.waiting[i].call == call {
+				last := len(s.waiting) - 1
+				copy(s.waiting[i:], s.waiting[i+1:])
+				// The vacated end keeps nothing of a call that has ended.
+				s.waiting[last] = writeRequest{}
+				s.waiting = s.waiting[:last]
+				break
+			}
+		}
+		return false
+	}
+	s.pending--
+	if call.method == hostproto.MethodInvoke {
+		s.invokes--
+	}
+	return true
+}
+
+// admitWaitingLocked gives the free seats of s to the Initializes that have
+// waited longest, and queues their writes. One whose wire deadline has
+// passed, or that finds the write queue full, ends as NotWritten
+// (ErrDeadlineBeforeWrite, ErrWriteQueueFull) with its result queued at
+// once, and its seat goes to the next one in the same loop: results stay in
+// the order the calls were resolved.
+func (c *Client) admitWaitingLocked(s *stream) {
+	for s.pending < MaxPendingRequests && len(s.waiting) > 0 && !c.closed && s.failure() == nil {
+		write := s.waiting[0]
+		s.waiting[0] = writeRequest{}
+		s.waiting = s.waiting[1:]
+		call := write.call
+		call.waiting = false
+		s.pending++
+		cause := ErrDeadlineBeforeWrite
+		if !pastWireDeadline(call, time.Now()) {
+			select {
+			case s.writes <- write:
+				continue
+			default:
+				cause = ErrWriteQueueFull
+			}
+		}
+		// A withdrawal that won first resolves the call and frees its seat.
+		if call.write.CompareAndSwap(writeQueued, writeWithdrawn) {
+			c.endLocked(call, Result{Outcome: NotWritten, Cause: cause})
+		}
+	}
+}
+
+// pastWireDeadline reports whether call is an Initialize whose wire deadline
+// has come at now: not written then, since the Host could only refuse it,
+// and its answer clock would already have run.
+func pastWireDeadline(call *Call, now time.Time) bool {
+	return call.method == hostproto.MethodInitialize && !now.Before(call.wireDeadline)
+}
+
+// armClockLocked sets the stream's read deadline to the earliest due point
+// of the requests written on it and still unanswered (none: no deadline). A
+// read that passes it means a request is overdue: the stream has failed. A
+// frame read whole before it is an answer in time.
+func (c *Client) armClockLocked(s *stream) {
+	var earliest time.Time
+	for _, call := range c.pending {
+		if call.stream == s && !call.due.IsZero() && (earliest.IsZero() || call.due.Before(earliest)) {
+			earliest = call.due
+		}
+	}
+	_ = s.conn.SetReadDeadline(earliest)
+}
+
+func (c *Client) rememberRequestIDsLocked(callerID, wireID string) {
+	rememberBoundedID(c.recentCallerIDs, &c.recentCallerOrder, callerID)
+	rememberBoundedID(c.recentWireIDs, &c.recentWireOrder, wireID)
+}
+
+func rememberBoundedID(ids map[string]struct{}, order *[]string, id string) {
+	if _, exists := ids[id]; exists {
+		return
+	}
+	ids[id] = struct{}{}
+	*order = append(*order, id)
+	if len(*order) > recentRequestIDs {
+		oldest := (*order)[0]
+		*order = (*order)[1:]
+		delete(ids, oldest)
+	}
+}
+
+func (c *Client) readLoop(s *stream) {
+	defer c.workers.Done()
+	for {
+		body, err := hostproto.ReadFrame(s.conn)
+		if err != nil {
+			switch {
+			case errors.Is(err, os.ErrDeadlineExceeded):
+				c.failStream(s, fmt.Errorf("%w: %w", ErrConnectionLost, ErrCallOverdue), false)
+			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+				c.failStream(s, fmt.Errorf("%w: %v", ErrConnectionLost, err), false)
+			default:
+				c.failStream(s, fmt.Errorf("%w: %v", ErrProtocolViolation, err), false)
+			}
+			return
+		}
+		var header struct {
+			Event     json.RawMessage `json:"event"`
+			RequestID json.RawMessage `json:"request_id"`
+		}
+		if err := json.Unmarshal(body, &header); err != nil {
+			c.failStream(s, fmt.Errorf("%w: %v", ErrProtocolViolation, err), false)
+			return
+		}
+		if len(header.Event) > 0 {
+			event, err := hostproto.DecodeEvent(body)
+			if err != nil {
+				c.failStream(s, fmt.Errorf("%w: %v", ErrProtocolViolation, err), false)
+				return
+			}
+			if err := c.deliverEvent(s, event); err != nil {
+				c.failStream(s, err, false)
+				return
+			}
+			continue
+		}
+		if len(header.RequestID) == 0 {
+			c.failStream(s, fmt.Errorf("%w: message is neither event nor response", ErrProtocolViolation), false)
+			return
+		}
+		response, err := hostproto.DecodeResponse(body)
+		if err != nil {
+			c.failStream(s, fmt.Errorf("%w: %v", ErrProtocolViolation, err), false)
+			return
+		}
+		if err := c.deliverResponse(s, response); err != nil {
+			c.failStream(s, err, false)
+			return
+		}
+	}
+}
+
+func (c *Client) deliverEvent(s *stream, event hostproto.Event) error {
+	if event.Name == hostproto.EventLog {
+		return c.deliverLog(s, event)
+	}
+	select {
+	case c.events <- event:
+		return nil
+	default:
+		return ErrEventBackpressure
+	}
+}
+
+// deliverResponse resolves the call the answer is for. An answer the call
+// cannot have is the stream's failure, which resolves the call instead.
+func (c *Client) deliverResponse(s *stream, response hostproto.Response) error {
+	c.mu.Lock()
+	call, ok := c.pending[response.RequestID]
+	if !ok {
+		_, lateOrDuplicate := c.recentWireIDs[response.RequestID]
+		c.mu.Unlock()
+		if lateOrDuplicate {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrUnknownResponseID, response.RequestID)
+	}
+	if call.stream != s {
+		c.mu.Unlock()
+		return fmt.Errorf("%w: response arrived on wrong connection", ErrProtocolViolation)
+	}
+	if response.Error == nil {
+		decoded, err := hostproto.DecodeResult(call.method, response.Result)
+		if err != nil && call.method == hostproto.MethodStats {
+			// Stats only observes: a result it cannot read (a Host of another
+			// build answers in another shape) costs that call its answer, as
+			// the Host's own stats_unavailable would, and not the stream.
+			response.Result = nil
+			response.Error = &hostproto.RemoteError{Code: "stats_unavailable", Message: "statistics result is not readable"}
+		} else if err != nil {
+			c.mu.Unlock()
+			return fmt.Errorf("%w: invalid %s result: %v", ErrProtocolViolation, call.method, err)
+		} else if ended, ok := decoded.(hostproto.EndResult); ok && ended.Receipt != nil && ended.Receipt.Key != call.taskKey {
+			c.mu.Unlock()
+			return fmt.Errorf("%w: End answered the receipt of another task", ErrProtocolViolation)
+		}
+	} else if !hostproto.ErrorCodeOf(call.method, response.Error.Code) {
+		c.mu.Unlock()
+		return fmt.Errorf("%w: %s cannot answer error %q", ErrProtocolViolation, call.method, response.Error.Code)
+	} else if err := hostproto.ValidateErrorReceipt(call.method, call.taskKey, *response.Error); err != nil {
+		c.mu.Unlock()
+		return fmt.Errorf("%w: %v", ErrProtocolViolation, err)
+	}
+	response.RequestID = call.callerRequestID
+	c.resolveLocked(call, Result{Outcome: Answered, Response: response})
+	if !call.due.IsZero() {
+		c.armClockLocked(s)
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Client) writeLoop(s *stream) {
+	defer c.workers.Done()
+	for {
+		select {
+		case job := <-s.writes:
+			call := job.call
+			if call.stopWatch != nil {
+				call.stopWatch()
+			}
+			// A request whose caller's context has ended, or an Initialize
+			// whose wire deadline has come, is withdrawn, and one already
+			// withdrawn is not written.
+			if err := job.ctx.Err(); err != nil {
+				call.Withdraw(err)
+			} else if pastWireDeadline(call, time.Now()) {
+				call.Withdraw(ErrDeadlineBeforeWrite)
+			}
+			if !call.write.CompareAndSwap(writeQueued, writeWriting) {
+				continue
+			}
+			// From here on the caller's context changes nothing: the frame is
+			// written whole within its own cap, or the stream has failed.
+			if err := s.conn.SetWriteDeadline(time.Now().Add(maxWriteDuration)); err != nil {
+				c.failStream(s, fmt.Errorf("%w: set write deadline: %v", ErrConnectionLost, err), false)
+				return
+			}
+			var err error
+			if job.built != nil {
+				err = hostproto.WriteBuiltFrame(s.conn, job.built, call.wireRequestID)
+			} else {
+				err = hostproto.WriteFrame(s.conn, job.body)
+			}
+			_ = s.conn.SetWriteDeadline(time.Time{})
+			if err != nil {
+				// A failed write may have left part of a frame: the stream is
+				// broken, a transport failure like any other.
+				c.failStream(s, fmt.Errorf("%w: write failed: %v", ErrConnectionLost, err), false)
+				return
+			}
+			c.mu.Lock()
+			if current, ok := c.pending[call.wireRequestID]; ok && current == call {
+				if call.wireDeadline.IsZero() {
+					call.due = time.Now().Add(AnswerGrace)
+				} else {
+					call.due = call.wireDeadline.Add(AnswerGrace)
+				}
+				c.armClockLocked(s)
+			}
+			call.write.Store(writeWritten)
+			c.mu.Unlock()
+
+			c.hostCalls.written(job.ctx, call.method, call.taskKey, call.wireRequestID)
+
+		case <-s.done:
+			return
+		case <-c.done:
+			return
+		}
+	}
+}
+
+// failStream ends the stream once, with cause, and resolves every call
+// pending on it: NotWritten for a request the writer had not taken, and for
+// the others Closed when the client's Close ends the stream (deliberate) and
+// StreamFailed otherwise. Only a failure that is not deliberate signals
+// TransportFailure, before any call is resolved.
+func (c *Client) failStream(s *stream, cause error, deliberate bool) {
+	s.failOnce.Do(func() {
+		s.errMu.Lock()
+		s.err = cause
+		s.errMu.Unlock()
+		if !deliberate {
+			c.signalTransportFailure()
+		}
+		close(s.done)
+		_ = s.conn.Close()
+		ended := Closed
+		if !deliberate {
+			ended = StreamFailed
+		}
+		c.mu.Lock()
+		for _, call := range c.pending {
+			if call.stream != s {
+				continue
+			}
+			outcome := ended
+			if call.write.CompareAndSwap(writeQueued, writeWithdrawn) || call.write.Load() == writeWithdrawn {
+				outcome = NotWritten
+			}
+			c.resolveLocked(call, Result{Outcome: outcome, Cause: cause})
+		}
+		c.mu.Unlock()
+	})
+}
+
+func (c *Client) signalTransportFailure() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.transportFailureOnce.Do(func() { close(c.transportFailure) })
+}
+
+func (s *stream) failure() error {
+	select {
+	case <-s.done:
+	default:
+		return nil
+	}
+	s.errMu.RLock()
+	defer s.errMu.RUnlock()
+	if s.err == nil {
+		return ErrConnectionLost
+	}
+	return s.err
+}
+
+func (c *Client) Events() <-chan hostproto.Event {
+	return c.events
+}
+
+// TransportFailure is closed once when a stream ends through a transport or
+// protocol failure, or a request overdue past AnswerGrace, before any call is
+// resolved by that failure. The client's own Close does not signal it, and a
+// caller's cancellation never ends a stream. The Manager treats it only as a
+// cleanup trigger and obtains process-exit authority from Supervisor.
+func (c *Client) TransportFailure() <-chan struct{} {
+	return c.transportFailure
+}
+
+// Close ends both streams deliberately: every pending call is resolved
+// (Closed, or NotWritten for a request not yet written), and Close returns
+// once the applier of every call the client admitted before it has
+// returned. The applier of a refusal that raced Close (Refuse, or a refusal
+// at admission) may still run after Close returns.
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		close(c.done)
+		c.failStream(c.control, ErrConnectionClosed, true)
+		c.failStream(c.invoke, ErrConnectionClosed, true)
+		c.workers.Wait()
+		// No call is pending now: every admitted call's result is queued.
+		c.applyMu.Lock()
+		for c.applyRunning {
+			c.applyIdle.Wait()
+		}
+		c.applyMu.Unlock()
+		close(c.events)
+		c.logs.Close()
+	})
+	return nil
+}
