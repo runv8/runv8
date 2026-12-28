@@ -7,6 +7,8 @@ mod host_runtime;
 mod json;
 mod log_queue;
 mod module;
+#[cfg(test)]
+mod test_v8;
 mod types;
 pub mod wire;
 pub(crate) mod worker;

@@ -69,6 +69,11 @@ export function handle(request) {
 }
 ```
 
+What `handle` returns is turned into JSON. In an object, symbol keys are skipped, and an enumerable property is
+left out when its value, after its `toJSON` if it has one, is `undefined`, a function or a symbol.
+The request fails when the whole result is one of those three, when an array holds one of them, has a hole or has
+extra properties, and for `NaN`, `Infinity`, a BigInt, a Promise or a cycle.
+
 The values of `headers` are strings. For a name with more than one field line, `headerValues` also holds an array of strings in order of arrival.
 When no name has more than one field line, `headerValues` is omitted.
 When the input JSON would exceed the size limit, it is sent again with `headerValues` omitted.
