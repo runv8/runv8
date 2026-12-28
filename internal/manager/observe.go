@@ -26,8 +26,10 @@ func (m *Manager) forgetObservedSandboxLocked(sandbox string) {
 
 // forgetUnusedGroupLocked removes group's admission entry once no sandbox of
 // that name is known and nothing keeps it: a closure, a reservation, an RSS
-// sample, a Host record, a startup or a Create in flight. An entry it removes
-// is made again, open, by the next Create.
+// sample, a Host record, a startup or a Create in flight, or a sandbox that
+// has it as its group or whose apps ran in it, which can still close it. The
+// last such sandbox forgets it at the end of its retirement. An entry it
+// removes is made again, open, by the next Create.
 func (m *Manager) forgetUnusedGroupLocked(group string) {
 	if m.groupCreates[group] != 0 || m.hostStartups[group] != nil {
 		return
@@ -45,6 +47,11 @@ func (m *Manager) forgetUnusedGroupLocked(group string) {
 	})
 	if assigned || m.groupFencingLocked(group) {
 		return
+	}
+	for _, groups := range m.sandboxGroups {
+		if _, ran := groups[group]; ran {
+			return
+		}
 	}
 	_, usage := m.groupUsage[group]
 	_, rss := m.hostRSS[group]

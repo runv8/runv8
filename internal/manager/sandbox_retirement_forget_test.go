@@ -84,8 +84,10 @@ func TestFinalRetirementForgetsTheGroup(t *testing.T) {
 		assigned map[string]string // sandbox -> its shared group
 		during   func(m *Manager)  // while "sb" retires, before the prune
 		group    string
-		kept     bool
-		closed   bool
+		// app says group is one an app task of "sb" ran in, not its own.
+		app    bool
+		kept   bool
+		closed bool
 		// ended runs after the retirement and must leave the group forgotten.
 		ended func(t *testing.T, m *Manager, group string)
 	}{
@@ -117,6 +119,13 @@ func TestFinalRetirementForgetsTheGroup(t *testing.T) {
 			during: func(m *Manager) { closeGroup(m, "shared", "task_service_lost") }},
 		{name: "shared group, the last sandbox", assigned: map[string]string{"sb": "shared"}, group: "shared",
 			during: func(m *Manager) { closeGroup(m, "shared", "task_service_lost") }},
+		{name: "group of an app's module, closed during the retirement", group: "sb-module", app: true,
+			during: func(m *Manager) { closeGroup(m, "sb-module", "task_service_lost") }},
+		{name: "group of an app's module, another sandbox's app ran in it too", group: "sb-module", app: true, kept: true,
+			during: func(m *Manager) {
+				m.noteSandboxGroupLocked("other", "sb-module")
+				closeGroup(m, "sb-module", "task_service_lost")
+			}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			m := fenceTestManager()
@@ -126,6 +135,9 @@ func TestFinalRetirementForgetsTheGroup(t *testing.T) {
 				m.assignGroup(sandbox, group)
 			}
 			group := test.group
+			if test.app {
+				m.noteSandboxGroupLocked("sb", group)
+			}
 			m.observeSandboxLocked("sb", group)
 			if _, shared := test.assigned["other"]; shared {
 				m.observeSandboxLocked("other", group)
@@ -164,8 +176,18 @@ func TestFinalRetirementForgetsTheGroup(t *testing.T) {
 					}
 				}
 			}
+			if hasKey(m.sandboxGroups, "sb") {
+				t.Error("the groups the sandbox's apps ran in are still noted")
+			}
 			if !hasKey(m.groupClosed, "bystander") {
 				t.Error("another sandbox's group was forgotten")
+			}
+			if !test.kept {
+				// The same name comes again as a new, open group.
+				m.observeSandboxLocked("sb", group)
+				if closed, known := m.groupClosed[group]; !known || closed {
+					t.Errorf("seen again: known = %v, closed = %v, want an open group", known, closed)
+				}
 			}
 		})
 	}

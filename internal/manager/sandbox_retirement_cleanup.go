@@ -319,7 +319,8 @@ func (m *Manager) dropRetiredSandboxMemoryLocked(sandbox string) {
 			delete(m.taskServiceContacts, key)
 		}
 	}
-	delete(m.sandboxGroups, sandbox)
+	// The groups the sandbox's apps ran in stay noted until the retirement's
+	// last step, which forgets them.
 	delete(m.sandboxLifetimes, sandbox)
 	delete(m.lostFronts, sandbox)
 	delete(m.taskServiceLossAttempts, sandbox)
