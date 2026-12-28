@@ -17,17 +17,35 @@ The changes of each version, and the limits that are known, are in [`CHANGELOG.m
 
 ## Quick start
 
-On a fresh x86-64 RHEL or AlmaLinux 10 machine, as a user with `sudo` and network access, paste
-these four blocks in order: tools (git, a C/C++ toolchain, GNU Make, the kernel modules that k3s
-needs for Services, Go 1.27.5, Rust 1.100.1), the rusty_v8 archive the Host links, k3s and runv8,
-and the example (2 Pods behind a Service). A block stops at its first command that fails; go on to
-the next one only when none did. If firewalld is running, first set it up as the
-[k3s requirements](https://docs.k3s.io/installation/requirements) say. If `dnf` does not find the
-modules of the running kernel, run `sudo dnf upgrade -y`, restart the machine and begin again.
+On a fresh x86-64 machine with AlmaLinux or RHEL 10, Debian 13, Ubuntu 24.04 or Fedora 45, as a
+user with `sudo` and network access, first install git, a C/C++ toolchain, GNU Make and, on
+AlmaLinux and RHEL, the kernel modules that k3s needs for Services:
 
 ```sh
-sudo dnf install -y git gcc gcc-c++ make tar gzip "kernel-modules-extra-$(uname -r)" &&
-  cd "$HOME" &&
+# AlmaLinux and RHEL
+sudo dnf install -y git gcc gcc-c++ make tar gzip "kernel-modules-extra-$(uname -r)"
+```
+
+```sh
+# Debian and Ubuntu
+sudo apt-get update && sudo apt-get install -y git gcc g++ make tar gzip curl ca-certificates
+```
+
+```sh
+# Fedora
+sudo dnf install -y git gcc gcc-c++ make tar gzip
+```
+
+If `dnf` does not find the modules of the running kernel, run `sudo dnf upgrade -y`, restart the
+machine and begin again. If a firewall is running, first set it up as the
+[k3s requirements](https://docs.k3s.io/installation/requirements) say.
+
+Then paste these four blocks in order: Go 1.27.5 and Rust 1.100.1, the rusty_v8 archive the Host
+links, k3s and runv8, and the example (2 Pods behind a Service). A block stops at its first
+command that fails; go on to the next one only when none did.
+
+```sh
+cd "$HOME" &&
   curl -fLO https://go.dev/dl/go1.27.5.linux-amd64.tar.gz &&
   echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  go1.27.5.linux-amd64.tar.gz" | sha256sum --check &&
   sudo tar -C /usr/local -xzf go1.27.5.linux-amd64.tar.gz &&
@@ -211,7 +229,7 @@ make
 
 The build produces `runv8-manager`, `containerd-shim-runv8-v2`, `runv8-image`
 (built with `-trimpath`) and `runv8-host` (a release build) in `bin/`.
-Deployment requires systemd, cgroup v2, runtime directories and a policy
+Deployment requires systemd 254 or later, cgroup v2, runtime directories and a policy
 file. Building does not install services; `deploy/install.sh` installs
 what `make` built (see `deploy/README.md`).
 

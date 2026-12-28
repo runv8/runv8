@@ -13,7 +13,10 @@ RuntimeDirectoryMode=0700
 KillMode=control-group
 Environment=RUNV8_GATEWAY_PLACEMENT_DIR=/run/runv8
 ExecStartPre=/usr/local/libexec/runv8/runv8-gateway-prestart %i
-ExecStart=/usr/local/bin/runv8-manager --gateway \
+# The journal would name the log after the first command of ExecStart=, not after the Manager.
+SyslogIdentifier=runv8-manager
+ExecStart=/usr/local/libexec/runv8/runv8-delegate-memory /sys/fs/cgroup/system.slice/runv8-gw@%i.service \
+  /usr/local/bin/runv8-manager --gateway \
   --runtime-dir=/run/runv8-gw-%i \
   --supervisor-cgroup-subtree=/sys/fs/cgroup/system.slice/runv8-gw@%i.service/supervisor \
   --cgroup-driver=systemd --cgroup-root=kubepods.slice \

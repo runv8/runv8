@@ -54,36 +54,22 @@ func decodeSystemdPacket(data []byte, value any) error {
 	return nil
 }
 
-// systemdGateDescriptors validates the private channel and closes the gate's
-// lock duplicate without unlocking the open file description held by PID 1.
+// reservedDescriptorName names the unit's one opened file, /dev/null at
+// descriptor 3 (see dedicatedUnitProperties).
+const reservedDescriptorName = "reserved"
+
+// systemdGateDescriptors validates what the unit gave the gate: the private
+// channel on standard input, a duplicate of the generation's lock on standard
+// error and the reserved file at 3. It then makes standard error a copy of
+// standard output (the journal, unless the node sets its units up otherwise),
+// which closes the gate's lock duplicate without unlocking the open file
+// description held by PID 1.
 func systemdGateDescriptors() (int, *unix.Ucred, error) {
-	if os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) || os.Getenv("LISTEN_FDS") != "2" {
+	if os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) || os.Getenv("LISTEN_FDS") != "1" ||
+		os.Getenv("LISTEN_FDNAMES") != reservedDescriptorName {
 		return -1, nil, errors.New("invalid inherited descriptors")
 	}
-	names := strings.Split(os.Getenv("LISTEN_FDNAMES"), ":")
-	if len(names) != 2 {
-		return -1, nil, errors.New("invalid inherited descriptor names")
-	}
-	channel, lock := -1, -1
-	for i, name := range names {
-		switch name {
-		case "private":
-			if channel >= 0 {
-				return -1, nil, errors.New("duplicate private descriptor")
-			}
-			channel = 3 + i
-		case "ownership":
-			if lock >= 0 {
-				return -1, nil, errors.New("duplicate ownership descriptor")
-			}
-			lock = 3 + i
-		default:
-			return -1, nil, errors.New("unknown inherited descriptor")
-		}
-	}
-	if channel < 0 || lock < 0 {
-		return -1, nil, errors.New("missing inherited descriptor")
-	}
+	const channel, lock = 0, 2
 	kind, err := unix.GetsockoptInt(channel, unix.SOL_SOCKET, unix.SO_TYPE)
 	if err != nil || kind != unix.SOCK_SEQPACKET {
 		return -1, nil, errors.New("private descriptor is not a seqpacket socket")
@@ -97,8 +83,10 @@ func systemdGateDescriptors() (int, *unix.Ucred, error) {
 	if err != nil || peer.Uid != 0 || peer.Pid <= 0 {
 		return -1, nil, errors.New("invalid creator credentials")
 	}
-	// The inherited endpoint can be nonblocking. Its peer has a distinct
-	// open file description, so this does not change the creator's flags.
+	// The creator hands over a blocking end, so os.Stdin, which wraps
+	// descriptor 0 from the start, has not put it in the runtime's poller.
+	// The peer has a distinct open file description: making sure of it here
+	// does not change the creator's flags.
 	if err := unix.SetNonblock(channel, false); err != nil {
 		return -1, nil, err
 	}
@@ -119,7 +107,7 @@ func systemdGateDescriptors() (int, *unix.Ucred, error) {
 	if err := unix.SetsockoptInt(channel, unix.SOL_SOCKET, unix.SO_PASSCRED, 1); err != nil {
 		return -1, nil, err
 	}
-	if err := unix.Close(lock); err != nil {
+	if err := unix.Dup3(1, lock, 0); err != nil {
 		return -1, nil, err
 	}
 	return channel, peer, nil
@@ -216,11 +204,11 @@ func receiveSystemdCommit(channel int, peer *unix.Ucred, expected systemdGateHel
 }
 
 // placeGateDescriptors puts what the COMMIT carried where the Host expects it:
-// the READY writer at descriptor 3 (the unit's own descriptors end at 4, so 3
-// is free once the lock is closed) and the control and invoke sockets at free
-// numbers from 10 up, which it returns for the Host's argument. The numbers 6
-// and 7 cannot be promised here: the Go runtime holds low descriptors (its
-// poller's epoll and eventfd) that this process cannot move. Every received
+// the READY writer at descriptor 3, which the unit's reserved file has held
+// since before the Go runtime started, and the control and invoke sockets at
+// free numbers from 10 up, which it returns for the Host's argument. The
+// numbers 6 and 7 cannot be promised here: the Go runtime holds low descriptors
+// (its poller's epoll and eventfd) that this process cannot move. Every received
 // descriptor is first moved above the ones to fill so none replaces another,
 // and only the final ones stay open for the exec.
 func placeGateDescriptors(fds []int) (control, invoke int, err error) {
@@ -312,6 +300,12 @@ func runSystemdExecGate() int {
 	if err != nil {
 		return 126
 	}
+	// The Host's standard input is /dev/null: the reserved file, still at 3,
+	// takes the channel's place, which closes the gate's end of it.
+	if err := unix.Dup3(gateReadyFD, channel, 0); err != nil {
+		return 126
+	}
+	channel = -1
 	control, invoke, err := placeGateDescriptors(received)
 	if err != nil {
 		return 126
@@ -321,11 +315,6 @@ func runSystemdExecGate() int {
 		return 126
 	}
 	cfg.Args = args
-	// Dup3 may have replaced the private descriptor at FD 3.
-	if channel != gateReadyFD {
-		_ = unix.Close(channel)
-	}
-	channel = -1
 	return execGateConfig(cfg)
 }
 

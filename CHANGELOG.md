@@ -12,6 +12,13 @@ breaks compatibility, is a minor release (0.2.0, for example).
 
 ### Fixed
 
+- With systemd older than 256, the Host of a `runv8-dedicated` Pod did not start: its unit used a
+  property that systemd has had only since 256. The unit now does without it.
+- With systemd 258 and later, the services that run Hosts (the Gateways, `runv8-dedicated` and the
+  single Manager) did not start: the journal said `Failed to spawn executor: Device or resource
+  busy`. Their units now delegate the memory controller after systemd has placed the Manager's
+  process, which works with older systemd as before. When the single Manager ends, systemd now
+  also ends the shared Hosts it leaves, so that they cannot keep the service from starting again.
 - With k3s 1.37.4 and its default settings, the containers of runv8 Pods did not start, and the
   Pod's events said `linux.resources.unified refused`. Kubernetes 1.37 also sets `memory.min` and
   `memory.low` for a container; runv8 now accepts them when they are 0. Any other value of the two

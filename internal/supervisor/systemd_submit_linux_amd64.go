@@ -54,10 +54,14 @@ type dedicatedStarted struct {
 	PID         int
 }
 
-type namedDescriptor struct {
-	FD   dbus.UnixFD
-	Name string
+// unitOpenFile is one entry of the unit property OpenFile, a(sst).
+type unitOpenFile struct {
+	Path, Name string
+	Flags      uint64
 }
+
+// openFileReadOnly is systemd's read-only flag of an OpenFile entry.
+const openFileReadOnly uint64 = 1
 
 type unitProperty struct {
 	Name  string
@@ -97,7 +101,7 @@ type dedicatedAttempt struct {
 // is kept and the error is ErrUncertainSpawn, for its owner to end by its
 // SpawnID (a Recover ends only what an earlier Manager left). The
 // cleanup removes a generation only when its lock is free and the evidence
-// proves it over, so a COMMIT that did reach the gate (whose Host then holds
+// proves it over, so a COMMIT that did reach the gate (whose unit then holds
 // the lock) is never removed. A COMMIT that fails is not sent: the channel is a
 // SOCK_SEQPACKET socket, whose send is the whole message or nothing.
 func submitDedicated(ctx context.Context, in dedicatedStart) (_ *dedicatedStarted, err error) {
@@ -288,8 +292,9 @@ func waitChannelEOF(ctx context.Context, channel *net.UnixConn) error {
 }
 
 // newDedicatedChannel makes the private channel: the creator's end with
-// SO_PASSCRED set before anything can be sent, and the gate's end with a read
-// timeout of at most MaxStartupTimeout, so a gate whose creator vanishes ends.
+// SO_PASSCRED set before anything can be sent, and the gate's end, blocking
+// (it is the gate's standard input), with a read timeout of at most
+// MaxStartupTimeout, so a gate whose creator vanishes ends.
 func newDedicatedChannel() (*net.UnixConn, *os.File, error) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -360,6 +365,15 @@ func dedicatedStartSpec(ctx context.Context, in dedicatedStart) (string, dedicat
 // dedicatedUnitProperties is the transient unit of one gate: everything the
 // placement check later reads back, a bounded start, and a collect mode that
 // removes a failed unit by itself so no stop authority is needed to clean up.
+//
+// The gate's end of the private channel is the unit's standard input and the
+// duplicate of the generation's lock its standard error; PID 1 keeps both for as
+// long as it keeps the unit's resources. The lock is not the standard output,
+// because systemd can make standard error a copy of that, and never the reverse.
+// The gate makes both the Host's: StandardOutput says where its log goes.
+// The one opened file is descriptor 3, where the gate puts the Host's READY
+// writer: taken before the Go runtime starts, so that the runtime's poller cannot
+// take the number.
 func dedicatedUnitProperties(exe string, record dedicatedjournal.Record, spec dedicatedGateSpec, lock, gateEnd *os.File) ([]unitProperty, error) {
 	if exe == "" || lock == nil || gateEnd == nil {
 		return nil, ErrInvalidConfig
@@ -367,7 +381,10 @@ func dedicatedUnitProperties(exe string, record dedicatedjournal.Record, spec de
 	v := dbus.MakeVariant
 	return []unitProperty{
 		{"Description", v("runv8 dedicated Host " + record.SpawnID)},
-		{"ExtraFileDescriptors", v([]namedDescriptor{{dbus.UnixFD(lock.Fd()), "ownership"}, {dbus.UnixFD(gateEnd.Fd()), "private"}})},
+		{"StandardInputFileDescriptor", v(dbus.UnixFD(gateEnd.Fd()))},
+		{"StandardOutput", v("journal")},
+		{"StandardErrorFileDescriptor", v(dbus.UnixFD(lock.Fd()))},
+		{"OpenFile", v([]unitOpenFile{{os.DevNull, reservedDescriptorName, openFileReadOnly}})},
 		{"CollectMode", v("inactive-or-failed")},
 		{"TimeoutStartUSec", v(uint64(MaxStartupTimeout / time.Microsecond))},
 		{"Type", v("exec")},

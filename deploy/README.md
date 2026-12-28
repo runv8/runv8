@@ -23,7 +23,8 @@ What `install.sh` installs (the executables in `bin/`, and what both layouts ins
 |---|---|
 | `bin/runv8-{manager,host,image}`, `bin/containerd-shim-runv8-v2` (installed under the handler names, as two files, `containerd-shim-runv8-shared-v2` and `containerd-shim-runv8-dedicated-v2`; it is not installed under the bare name, and one a previous install placed is removed) | `/usr/local/bin/` |
 | `runv8-manager.service` (default: the placement Manager. `--single-manager`: `single/runv8-manager.service`) | `/etc/systemd/system/` |
-| `runv8-manager-prestart` (default: prepares `/run/runv8`. `--single-manager`: prepares `/run/runv8` and the supervisor cgroup) | `/usr/local/libexec/runv8/` |
+| `runv8-manager-prestart` (prepares `/run/runv8`) | `/usr/local/libexec/runv8/` |
+| `runv8-delegate-memory` (starts a Manager that runs Hosts, after it has delegated the memory controller in the unit's cgroup) | `/usr/local/libexec/runv8/` |
 | `policy.json` (the prestart copies it to the Manager's runtime directory. Kept if it already exists) | `/etc/runv8/` |
 | `containerd-runv8.toml` | `/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/runv8.toml` |
 | `runtimeclass.yaml` | RuntimeClass `runv8-shared` (the Pod may share a Host with other Pods, as far as the administrator's policy allows) and `runv8-dedicated` (a Host of the Pod's own). A bare `runv8` is not installed |
@@ -33,7 +34,7 @@ What only the default (Gateway) layout installs (`--single-manager` removes thes
 | File | Where |
 |---|---|
 | `runv8-gw@.service` (the Gateway template. Hosts run as the non-root user with UID/GID 61001) | `/etc/systemd/system/` |
-| `runv8-gateway-prestart` (prepares `/run/runv8-gw-<range>` and the cgroup of each Gateway) | `/usr/local/libexec/runv8/` |
+| `runv8-gateway-prestart` (prepares `/run/runv8-gw-<range>`) | `/usr/local/libexec/runv8/` |
 | `runv8-dedicated.service` (the Manager that serves only dedicated Pods; `install.sh` enables and starts it) | `/etc/systemd/system/` |
 | `runv8-dedicated-prestart` | `/usr/local/libexec/runv8/` |
 | `k3s-runv8-placement.conf` (passes `RUNV8_PLACEMENT=1` to k3s, so that the launcher goes through the placement Manager to a Gateway) | `/etc/systemd/system/k3s.service.d/60-runv8-placement.conf` |
@@ -112,7 +113,7 @@ Leave room for replacing Pods. During a rolling update, a Deployment can have up
 
 In the default (Gateway) layout, stop them with `systemctl stop runv8-manager`, `systemctl stop runv8-dedicated` and `systemctl stop 'runv8-gw@*.service'` (the Gateways). On a reinstall, `install.sh` stops all of them before it replaces them. The rest of this section describes the `--single-manager` layout.
 
-- `systemctl stop runv8-manager`: the stop signal reaches only the Manager (the unit's `KillMode=process`). The Manager and the TaskService and Front that run in it stop. The Hosts connected to it then end by themselves.
+- `systemctl stop runv8-manager`: the stop signal reaches only the Manager (the unit's `KillMode=mixed`). The Manager and the TaskService and Front that run in it stop. systemd then ends the Hosts that are still in the unit.
 - `systemctl start runv8-manager` (or `restart`): the Manager does not take over the previous state and starts empty. With the default restart policy, kubelet recreates the containers of the runv8 Pods.
 - When the Manager stops, containerd asks once for each runv8 Pod to be cleaned up, and gives up after a few seconds. If the Manager is not back by then, containerd can leave a small directory (about 30 KB) for that Pod under `/run/k3s/containerd`, even after the Pod is deleted. Restarting k3s removes these directories.
 - To stop everything: first remove the runv8 Pods (scale the Deployment to 0, or drain the node), then `systemctl stop runv8-manager`.
