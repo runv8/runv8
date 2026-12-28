@@ -504,7 +504,7 @@ func StartTaskService(ctx context.Context, cfg TaskServiceConfig) (*rolerun.Hand
 		}
 		// The session ends with the TaskService however it ends; Close does not wait.
 		defer func() { _ = service.manager.Close() }()
-		return serveManagedService(runCtx, service, func() error { ready(); return nil })
+		return serveManagedService(runCtx, service, ready)
 	})
 }
 
@@ -514,7 +514,7 @@ type taskServiceListener struct{ *net.UnixListener }
 
 func (taskServiceListener) Close() error { return nil }
 
-func serveManagedService(ctx context.Context, service *Service, announceReady func() error) error {
+func serveManagedService(ctx context.Context, service *Service, announceReady func()) error {
 	// Registration took time: a start canceled meanwhile publishes no socket.
 	if err := ctx.Err(); err != nil {
 		_ = service.close()
@@ -539,19 +539,10 @@ func serveManagedService(ctx context.Context, service *Service, announceReady fu
 	serveResult := make(chan error, 1)
 	go func() {
 		serveResult <- server.Serve(taskServiceLogContext(ctx, service), taskServiceListener{listener})
+		close(serveResult)
 	}()
 	service.logReady()
-	if err := announceReady(); err != nil {
-		closeCtx, cancel := context.WithTimeout(context.Background(), cleanupContextBudget)
-		closeErr := closeTaskServiceListener(closeCtx, service, listener, nil)
-		cancel()
-		if closeErr == nil {
-			_ = server.Close()
-			_ = service.removeSocketIfSame(service.address, identity)
-		}
-		_ = service.close()
-		return managedError("serve", errors.Join(err, closeErr))
-	}
+	announceReady()
 	if err := awaitManagedTaskService(ctx, service, listener, identity, server, serveResult); err != nil {
 		return managedError("serve", err)
 	}
@@ -561,9 +552,26 @@ func serveManagedService(ctx context.Context, service *Service, announceReady fu
 // awaitManagedTaskService waits until the managed TaskService ends: the
 // caller's context, the loss of the Manager client, an authorized retirement
 // of the task service's own socket, or the end of Serve. serveResult receives the one
-// result of server.Serve(ctx, listener).
+// result of server.Serve(ctx, listener) and is then closed. It returns only
+// once serveResult is closed: the run of a TaskService does not end while its
+// accepting goes on.
 func awaitManagedTaskService(ctx context.Context, service *Service, listener *net.UnixListener, identity socketIdentity, server *ttrpc.Server, serveResult <-chan error) error {
-	listenerClosed := false
+	failed := endManagedTaskService(ctx, service, listener, identity, server, serveResult)
+	// Every end closes the listener, so Serve returns. A retirement closes it
+	// before ttrpc's Shutdown closes the server, so Serve may report that closed
+	// listener from Accept instead of ErrServerClosed. That is the retirement,
+	// not a failure. Nothing is left to read when the end came from Serve.
+	for err := range serveResult {
+		if err != nil && !errors.Is(err, ttrpc.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			failed = errors.Join(failed, err)
+		}
+	}
+	return failed
+}
+
+// endManagedTaskService waits for what ends the managed TaskService and closes
+// its listener and the service.
+func endManagedTaskService(ctx context.Context, service *Service, listener *net.UnixListener, identity socketIdentity, server *ttrpc.Server, serveResult <-chan error) error {
 	select {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cleanupContextBudget)
@@ -576,13 +584,11 @@ func awaitManagedTaskService(ctx context.Context, service *Service, listener *ne
 			_ = server.Close()
 		}
 		cancel()
-		listenerClosed = true
 	case <-service.clientGone:
 		if err := shutdownAfterManagerLoss(service, listener, server); err != nil {
 			_ = service.close()
 			return err
 		}
-		listenerClosed = true
 	case <-service.retire:
 		if err := retireOwnSocket(service, listener, identity, server); err != nil {
 			closeCtx, cancel := context.WithTimeout(context.Background(), cleanupContextBudget)
@@ -599,7 +605,6 @@ func awaitManagedTaskService(ctx context.Context, service *Service, listener *ne
 		// cleanup before service.close() finishes tearing down TaskService
 		// contacts.
 		service.taskContacts.markManagerOwnedTeardown()
-		listenerClosed = true
 	case err := <-serveResult:
 		closeCtx, cancel := context.WithTimeout(context.Background(), cleanupContextBudget)
 		closeErr := closeTaskServiceListener(closeCtx, service, listener, nil)
@@ -611,20 +616,8 @@ func awaitManagedTaskService(ctx context.Context, service *Service, listener *ne
 			_ = service.close()
 			return errors.Join(err, closeErr)
 		}
-		listenerClosed = true
 	}
-	closeErr := service.close()
-	select {
-	case err := <-serveResult:
-		// The retirement closed the listener before ttrpc's Shutdown closed
-		// the server, so Serve may report that closed listener from Accept
-		// instead of ErrServerClosed. That is the retirement, not a failure.
-		if err != nil && !errors.Is(err, ttrpc.ErrServerClosed) && !(listenerClosed && errors.Is(err, net.ErrClosed)) {
-			closeErr = errors.Join(closeErr, err)
-		}
-	default:
-	}
-	return closeErr
+	return service.close()
 }
 
 func closeTaskServiceListener(_ context.Context, service *Service, listener *net.UnixListener, record *api.TaskServiceSocketRecord) error {

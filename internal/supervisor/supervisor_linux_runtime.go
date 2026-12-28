@@ -13,12 +13,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"github.com/runv8/runv8/internal/diag"
+	"golang.org/x/sys/unix"
 )
 
 func waitPipeWritable(ctx context.Context, fd int) error {
@@ -102,17 +102,6 @@ type pollDescriptor struct {
 	FD      int32
 	Events  int16
 	Revents int16
-}
-
-func (s *Supervisor) lockFor(id string) *sync.Mutex {
-	s.state.mu.Lock()
-	defer s.state.mu.Unlock()
-	lock := s.state.locks[id]
-	if lock == nil {
-		lock = &sync.Mutex{}
-		s.state.locks[id] = lock
-	}
-	return lock
 }
 
 // cgroupBase is the directory a record's relative cgroup path is below: the
@@ -381,6 +370,8 @@ func (s *Supervisor) verifyCgroupMembership(pid int, relative string) error {
 	return ErrIdentityMismatch
 }
 
+// pollPidfd says whether the process of a pidfd has exited, waiting up to
+// timeout for it. An error means that nothing could be told.
 func pollPidfd(fd int, timeout time.Duration) (bool, error) {
 	if fd < 0 {
 		return false, ErrIdentityMismatch
@@ -389,15 +380,32 @@ func pollPidfd(fd int, timeout time.Duration) (bool, error) {
 	if timeout > 0 && milliseconds == 0 {
 		milliseconds = 1
 	}
-	descriptor := pollDescriptor{FD: int32(fd), Events: 1}
-	_, _, errno := syscall.Syscall(7, uintptr(unsafe.Pointer(&descriptor)), 1, uintptr(milliseconds)) // poll
-	if errno != 0 {
-		if errno == syscall.EINTR {
-			return false, nil
-		}
-		return false, errno
+	descriptors := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	_, err := unix.Poll(descriptors, milliseconds)
+	if err == unix.EINTR {
+		// poll looks at the descriptor before it looks for a signal, so an
+		// interrupted one saw no exit. The wait may have been cut short.
+		return false, nil
 	}
-	return descriptor.Revents&(1|8|16) != 0, nil // POLLIN|POLLERR|POLLHUP
+	if err != nil {
+		return false, err
+	}
+	return pidfdExited(descriptors[0].Revents)
+}
+
+// pidfdExited reads what poll answered for a pidfd polled for POLLIN. The
+// kernel makes a pidfd readable when its process has exited (newer kernels add
+// POLLHUP once it is reaped) and reports nothing before that. POLLERR, POLLNVAL
+// or an event without POLLIN is no answer about the process: it is an error,
+// never an exit.
+func pidfdExited(revents int16) (bool, error) {
+	switch {
+	case revents == 0:
+		return false, nil
+	case revents&(unix.POLLERR|unix.POLLNVAL) != 0, revents&unix.POLLIN == 0:
+		return false, fmt.Errorf("poll answered events %#x for a pidfd", uint16(revents))
+	}
+	return true, nil
 }
 
 func waitPidfd(ctx context.Context, fd int) (bool, error) {
@@ -545,9 +553,8 @@ func (s *Supervisor) checkLiveIdentity(ctx context.Context, identity ProcessIden
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	lock := s.lockFor(identity.SpawnID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.state.locks.Lock(identity.SpawnID)
+	defer unlock()
 	process, err := s.loadRecord(identity)
 	if err != nil {
 		return err
@@ -600,9 +607,8 @@ func (s *Supervisor) Fence(ctx context.Context, identity ProcessIdentity) (Evide
 	if s.state.cfg.Diag != nil {
 		ctx = context.WithValue(ctx, fenceLogKey{}, true)
 	}
-	lock := s.lockFor(identity.SpawnID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.state.locks.Lock(identity.SpawnID)
+	defer unlock()
 	process, err := s.loadRecord(identity)
 	if err != nil {
 		return nil, err
@@ -683,9 +689,8 @@ func (s *Supervisor) AcknowledgeExit(ctx context.Context, identity ProcessIdenti
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	lock := s.lockFor(identity.SpawnID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.state.locks.Lock(identity.SpawnID)
+	defer unlock()
 	process, err := s.loadRecord(identity)
 	if err != nil {
 		return err

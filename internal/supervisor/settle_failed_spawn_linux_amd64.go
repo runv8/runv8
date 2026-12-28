@@ -45,9 +45,8 @@ func (s *Supervisor) SettleFailedSpawn(ctx context.Context, spawnID string) (Evi
 	default:
 		return nil, ErrCorrupt
 	}
-	lock := s.lockFor(spawnID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.state.locks.Lock(spawnID)
+	defer unlock()
 	current, err := s.getRecord(spawnID)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil

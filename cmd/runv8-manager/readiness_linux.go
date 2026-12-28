@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/runv8/runv8/internal/rolerun"
 	"golang.org/x/sys/unix"
 )
 
@@ -80,8 +81,14 @@ func (readiness *managerReadinessFD) Close() error {
 
 // managerRunCleanup preserves descriptor, socket, and runtime-writer ownership
 // until the RPC serve loop and every tracked worker have joined, and the writer
-// lock also until a dump being written has.
+// lock also until a dump being written and the role runs have.
 const managerTeardownTimeout = 5 * time.Second
+
+// managerServingRunGrace bounds, within the teardown timeout, the wait for role
+// runs that served. The deletes containerd starts for the other Pods when the
+// TaskServices end are answered only once this process has, and give up after 4.5
+// seconds.
+const managerServingRunGrace = time.Second
 
 // managerDumpJoinTimeout bounds, within the teardown timeout, the wait for a
 // dump being written. It is short because nothing else of this process is
@@ -167,11 +174,6 @@ func (cleanup managerRunCleanup) finish(runErr error) (result error) {
 			joinErr = errors.Join(joinErr, fmt.Errorf("wait for manager lifecycle to stop: %w", err))
 		}
 	}
-	if cleanup.waitRunner != nil {
-		if err := cleanup.waitRunner(teardownCtx); err != nil {
-			joinErr = errors.Join(joinErr, fmt.Errorf("wait for role runs to stop: %w", err))
-		}
-	}
 	if cleanup.waitJournalRecovery != nil {
 		if err := cleanup.waitJournalRecovery(teardownCtx); err != nil {
 			joinErr = errors.Join(joinErr, fmt.Errorf("wait for dedicated journal recovery to stop: %w", err))
@@ -223,6 +225,19 @@ func (cleanup managerRunCleanup) finish(runErr error) (result error) {
 		cancelDump()
 		if err != nil {
 			return errors.Join(runErr, fmt.Errorf("wait for the dump being written: %w", err))
+		}
+	}
+	// Role runs reach the Manager, which has closed, and nothing closed above.
+	// They are waited for last.
+	if cleanup.waitRunner != nil {
+		err := cleanup.waitRunner(teardownCtx)
+		if errors.Is(err, rolerun.ErrServingUnended) {
+			// A run that served ends with the process, and only the writer lock
+			// is kept until then. The stop has not failed.
+			return runErr
+		}
+		if err != nil {
+			return errors.Join(runErr, fmt.Errorf("wait for role runs to stop: %w", err))
 		}
 	}
 	if cleanup.closeWriterLock != nil {

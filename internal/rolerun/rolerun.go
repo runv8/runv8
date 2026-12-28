@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"regexp"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/runv8/runv8/internal/diag"
@@ -36,6 +37,9 @@ var (
 	ErrNotLive     = errors.New("role run has ended")
 	ErrRunning     = errors.New("role run has not ended")
 	ErrStopUnended = errors.New("role run did not end within the stop deadline")
+	// ErrServingUnended is shutdown's answer when only runs that had reached
+	// Ready did not end within its deadline.
+	ErrServingUnended = errors.New("serving role run did not end within the shutdown deadline")
 	// ErrShutdown refuses a reservation made after the Runner began shutdown.
 	ErrShutdown = errors.New("role runner is shut down")
 	// ErrStopping is a run a Stop has begun to end. It is not live: errors.Is
@@ -104,6 +108,25 @@ func New(bootID string, writer *diaglog.Writer) (*Runner, error) {
 		return nil, ErrInvalidRun
 	}
 	return &Runner{bootID: bootID, diag: writer, runs: make(map[string]*run)}, nil
+}
+
+// FrontAcceptFailed records that the Front of identity could not accept a
+// connection for want of a file descriptor, and goes on trying; failures is how
+// many such accepts failed since its previous record.
+func (r *Runner) FrontAcceptFailed(identity Identity, cause error, failures int64) {
+	if r.diag == nil {
+		return
+	}
+	record := diag.New(diag.LevelWarn, diag.EventFrontAcceptFailed)
+	record.Result, record.Reason = diag.ResultFailed, "resource_exhausted"
+	record.Scope, record.Next = diag.ScopeSandbox, diag.NextRetry
+	record.Int(diag.FieldCount, failures)
+	diag.Classify(cause,
+		diag.Sentinel{Err: syscall.EMFILE, Class: diag.ClassResourceExhausted},
+		diag.Sentinel{Err: syscall.ENFILE, Class: diag.ClassResourceExhausted},
+	).Apply(&record)
+	subject(&record, identity)
+	r.diag.Emit(record)
 }
 
 // Serve is one role's body. It receives the run's identity before it is
@@ -439,43 +462,77 @@ func (r *Runner) BeginShutdown() {
 	r.mu.Unlock()
 }
 
-// WaitStopped is the shutdown owner of every run that has not reached Ready,
-// whatever state its caller left it in: a canceled startup, a startup nobody
-// settled, or an ended run not yet forgotten. It closes the table, asks each
-// such run still running to stop and returns once their goroutines have
-// returned, or with ErrStopUnended when ctx ends first. A run that reached
-// Ready is neither stopped nor waited for: its owners stop it. Call it after
-// the other owners that stop runs have joined.
-func (r *Runner) WaitStopped(ctx context.Context) error {
+// WaitStopped is the shutdown owner of every run, whatever state its owner left
+// it in: serving, starting, canceled, or ended and not yet forgotten. It closes
+// the table, asks each run still running to stop and waits for their goroutines
+// to return: until ctx ends for a run that never reached Ready, for grace at most
+// for one that did. It returns ErrStopUnended if one of the former is left, else
+// ErrServingUnended, which it records, if one of the latter is. Call it after the
+// other owners that stop runs or react to their end have joined.
+func (r *Runner) WaitStopped(ctx context.Context, grace time.Duration) error {
 	if r == nil || ctx == nil {
 		return ErrInvalidRun
 	}
+	servingCtx, cancel := context.WithTimeout(ctx, grace)
+	defer cancel()
 	r.mu.Lock()
 	r.closed = true
-	var pending []<-chan struct{}
+	// A run marked stopping no longer becomes Ready: which had is settled here.
+	var starting, serving []*run
 	var cancels []context.CancelFunc
 	for _, entry := range r.runs {
-		if entry.started {
-			continue // a run that reached Ready is stopped by its own owners
-		}
 		if !ended(entry) {
 			markStoppingLocked(entry)
 			cancels = append(cancels, entry.cancel)
 		}
-		pending = append(pending, entry.done)
+		if entry.started {
+			serving = append(serving, entry)
+		} else {
+			starting = append(starting, entry)
+		}
 	}
 	r.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
 	}
-	for _, done := range pending {
+	if len(unended(ctx, starting)) != 0 {
+		return errors.Join(ErrStopUnended, ctx.Err())
+	}
+	left := unended(servingCtx, serving)
+	if len(left) == 0 {
+		return nil
+	}
+	r.logUnended(left[0].identity, len(left))
+	return errors.Join(ErrServingUnended, servingCtx.Err())
+}
+
+// unended waits until ctx ends at most and returns the runs that have not ended.
+func unended(ctx context.Context, runs []*run) []*run {
+	var left []*run
+	for _, entry := range runs {
 		select {
-		case <-done:
+		case <-entry.done:
 		case <-ctx.Done():
-			return errors.Join(ErrStopUnended, ctx.Err())
+			if !ended(entry) {
+				left = append(left, entry)
+			}
 		}
 	}
-	return nil
+	return left
+}
+
+// logUnended records that count runs that had reached Ready did not end within
+// shutdown, naming one of them.
+func (r *Runner) logUnended(identity Identity, count int) {
+	if r.diag == nil {
+		return
+	}
+	record := diag.New(diag.LevelWarn, diag.EventDeadlineExpired)
+	record.Op, record.Result, record.Reason = "stop", diag.ResultExpired, "deadline"
+	record.Scope, record.Next = diag.ScopeProcess, diag.NextNone
+	record.Int(diag.FieldCount, int64(count))
+	subject(&record, identity)
+	r.diag.Emit(record)
 }
 
 // Forget drops an ended run from the table; forgetting an unknown run is a

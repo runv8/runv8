@@ -17,7 +17,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -239,8 +238,8 @@ func newWithHandleKernel(cfg Config, kernel cgroupHandleKernel) (*Supervisor, er
 		cfg:          cfg, root: rootFD, rootDev: uint64(st.Dev), rootIno: st.Ino,
 		mount: mountFD, mountDevice: uint64(mountStat.Dev), handleKernel: kernel,
 		cleanupTimeout: cleanupBudget(cfg.CleanupTimeout),
-		active:         make(map[string]*managedProcess), locks: make(map[string]*sync.Mutex),
-		records: make(map[string]ProcessRecord),
+		active:         make(map[string]*managedProcess),
+		records:        make(map[string]ProcessRecord),
 	}}, nil
 }
 

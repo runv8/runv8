@@ -125,3 +125,5 @@ In the default (Gateway) layout, stop them with `systemctl stop runv8-manager`, 
 ## Known pitfalls
 
 - The Manager's diagnostics are in `journalctl -u runv8-manager`; in the default layout, those of the Manager of dedicated Pods are in `journalctl -u runv8-dedicated` and those of a Gateway in `journalctl -u 'runv8-gw@*'`.
+- Exit code 137 of an app container does not by itself mean that memory ran out: runv8 also ends a Pod's tasks with 137 when the Pod's HTTP entrance is lost. For that, look in the journal for this pair for the Pod's sandbox: `role.ended` (`role` `front`, `reason` `serve_failed`) and `task.end` (`reason` `front_lost`). Records can be dropped under load (a `diag.dropped` record, or a `dropped` field in the next record, reports it), so not finding them does not rule it out.
+- When the Manager or a Gateway is out of file descriptors, a Pod's HTTP entrance stays up but cannot accept connections until some are free. Look for `front.accept_failed` for the Pod's sandbox, written at most once a minute by each running entrance. It can be dropped too, so its absence does not rule this out.

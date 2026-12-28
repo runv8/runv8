@@ -232,10 +232,14 @@ func recordedProcessGoneWithPidfdOpen(ctx context.Context, process ProcessRecord
 			}
 			return err
 		}
-		if poll[0].Revents&unix.POLLIN != 0 {
+		exited, err := pidfdExited(poll[0].Revents)
+		if err != nil {
+			return errors.Join(ErrExitUnproven, err)
+		}
+		if exited {
 			return nil
 		}
-		if !waitForExit || poll[0].Revents != 0 {
+		if !waitForExit {
 			return ErrExitUnproven
 		}
 	}

@@ -112,6 +112,9 @@ func (s *managedTaskContacts) report(id, phase string, stream uint32) error {
 		select {
 		case <-s.service.clientGone:
 			managerGone = true
+		case <-s.manager.Done():
+			// The session has ended, and its last events are still being forwarded.
+			managerGone = true
 		default:
 		}
 	}

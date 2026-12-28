@@ -34,31 +34,27 @@ func (r *Registry) ForgetRetired(ctx context.Context, identity FrontIdentity) er
 		r.mu.Unlock()
 		return ErrRegistryStopping
 	}
-	lock := r.sandboxLocks[identity.SubjectID]
-	if lock == nil {
-		lock = newSandboxLock()
-		r.sandboxLocks[identity.SubjectID] = lock
-	}
 	r.workers.Add(1)
 	r.mu.Unlock()
 	defer r.workers.Done()
-	if err := lock.LockContext(ctx, r.lifetime); err != nil {
+	unlock, err := r.lockSandboxContext(ctx, identity.SubjectID)
+	if err != nil {
 		return err
 	}
 	if err := r.checkForgetTargetLocked(identity); err != nil {
-		lock.Unlock()
+		unlock()
 		return err
 	}
 	r.mu.Lock()
 	if r.pendingEnsure[identity.SubjectID] != nil {
 		r.mu.Unlock()
-		lock.Unlock()
+		unlock()
 		return ErrFrontUncertain
 	}
 	observer := r.observers[identity.RunID]
 	if observer != nil && observer.identity != identity {
 		r.mu.Unlock()
-		lock.Unlock()
+		unlock()
 		return supervisor.ErrIdentityMismatch
 	}
 	if observer != nil {
@@ -67,7 +63,7 @@ func (r *Registry) ForgetRetired(ctx context.Context, identity FrontIdentity) er
 	r.mu.Unlock()
 	// The observer may be taking this same sandbox lock or calling Manager.
 	// Join without either Registry lock, then recheck the exact target.
-	lock.Unlock()
+	unlock()
 	if observer != nil {
 		select {
 		case <-observer.done:
@@ -77,10 +73,11 @@ func (r *Registry) ForgetRetired(ctx context.Context, identity FrontIdentity) er
 			return ErrRegistryStopping
 		}
 	}
-	if err := lock.LockContext(ctx, r.lifetime); err != nil {
+	unlockAgain, err := r.lockSandboxContext(ctx, identity.SubjectID)
+	if err != nil {
 		return err
 	}
-	defer lock.Unlock()
+	defer unlockAgain()
 	if err := recoveryOperationContextErrorAt(ctx, r.lifetime, deadline, time.Now()); err != nil {
 		return err
 	}
@@ -102,7 +99,7 @@ func (r *Registry) ForgetRetired(ctx context.Context, identity FrontIdentity) er
 	return nil
 }
 
-// Called with the stable per-sandbox writer lock. An active or unresolved
+// Called with the sandbox's writer lock held. An active or unresolved
 // successor prevents forgetting, even when an older retired record still exists.
 func (r *Registry) checkForgetTargetLocked(identity FrontIdentity) error {
 	if _, found := r.loadFront(identity.SubjectID); found {

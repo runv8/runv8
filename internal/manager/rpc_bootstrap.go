@@ -439,7 +439,10 @@ func (s *IPCServer) ensureTaskService(ctx context.Context, request BootstrapEnsu
 	owner := m.owners[state.ownerSession]
 	lifetime = m.sandboxLifetimes[request.SandboxID]
 	endpoint := s.bootstrapEndpointAcceptingLocked(state.ownerSession, state.ownerLease)
+	// Live refuses an address whose TaskService is ending: a stop of its run is
+	// under way, or it has ended, and its endpoint may not be closed yet.
 	valid := !s.closed && s.bootstrap[request.SandboxID] == state && state.sandboxID == request.SandboxID && endpoint != nil &&
+		m.deps.Runs.Live(identity) == nil &&
 		state.uncertain == nil && state.registered && state.published && state.registeredIdentity == identity &&
 		state.record.Identity == identity && !state.record.Retiring && m.ready && !m.poisoned &&
 		state.ownerLease != nil && !rpcLeaseClosed(state.ownerLease) && owner != nil && !owner.expired &&
@@ -504,77 +507,75 @@ func (s *IPCServer) cachedBootstrapResult(ctx context.Context, state *taskServic
 		return BootstrapEnsureTaskServiceResponse{}, false, retainBootstrapUncertainty(state, ErrManagerNotReady)
 	}
 	state.mu.Unlock()
-	if !bootstrapOwnerBindingMatches(s.manager, state, identity) {
-		return BootstrapEnsureTaskServiceResponse{}, false, retainBootstrapUncertainty(state, ErrManagerNotReady)
-	}
-
-	if published, ok := s.manager.taskServiceSocket(state.sandboxID); !ok {
-		return BootstrapEnsureTaskServiceResponse{}, false, retainBootstrapUncertainty(state, ErrNotFound)
-	} else if published != recordValue {
-		return BootstrapEnsureTaskServiceResponse{}, false, retainBootstrapUncertainty(state, ErrFailedPrecondition)
-	}
-
-	leaseClosed := rpcLeaseClosed(ownerLease)
 	liveErr := s.manager.deps.Runs.Live(identity)
-	if errors.Is(liveErr, rolerun.ErrStopping) {
-		// A stop of this TaskService is under way: its address is of no use.
-		// The answer waits for the run's end and is then the one for an ended
-		// run.
-		if waitErr := s.manager.deps.Runs.Wait(ctx, identity); waitErr == nil {
-			liveErr = rolerun.ErrNotLive
-		} else if ctx.Err() == nil {
-			liveErr = waitErr
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return BootstrapEnsureTaskServiceResponse{}, false, err
 	}
-	leaseClosedAfterCheck := rpcLeaseClosed(ownerLease)
-	if liveErr == nil {
-		if !leaseClosed && !leaseClosedAfterCheck {
-			s.mu.Lock()
-			state.mu.Lock()
-			m := s.manager
-			m.mu.Lock()
-			owner := m.owners[ownerSession]
-			lifetime := m.sandboxLifetimes[state.sandboxID]
-			endpoint := s.bootstrapEndpointAcceptingLocked(ownerSession, ownerLease)
-			valid := !s.closed && s.bootstrap[state.sandboxID] == state && ctx.Err() == nil && m.ready && !m.poisoned && endpoint != nil &&
-				state.uncertain == nil && state.registered && state.published && state.identity == identity &&
-				state.registeredIdentity == identity && state.record == recordValue && !recordValue.Retiring &&
-				state.ownerSession == ownerSession && state.ownerLease == ownerLease && !rpcLeaseClosed(ownerLease) &&
-				owner != nil && !owner.expired && owner.manager == m && owner.session == ownerSession &&
-				owner.sandbox == state.sandboxID && owner.bootID == m.bootID && owner.process == identity && owner.lease == ownerLease &&
-				m.taskServices[state.sandboxID] == identity && m.taskServiceSockets[state.sandboxID] == recordValue &&
-				m.sandboxRetirements[state.sandboxID].SandboxID == "" &&
-				(lifetime == nil || !lifetime.row.Retiring && (lifetime.row.OwnerSession == "" || lifetime.row.OwnerSession == ownerSession))
-			if valid {
-				valid = m.refreshCreateDeadlineLocked(owner, state.sandboxID)
-			}
-			logLevel := state.logLevel
-			if endpoint != nil {
-				endpoint.mu.Unlock()
-			}
-			m.mu.Unlock()
-			state.mu.Unlock()
-			s.mu.Unlock()
-			if !valid {
-				return BootstrapEnsureTaskServiceResponse{}, false, ErrManagerNotReady
-			}
-			return BootstrapEnsureTaskServiceResponse{Address: address, LogLevel: logLevel}, false, nil
+	// A run that is no longer live decides the answer by itself, however far its
+	// deregistration has come, and nothing is remembered. While a stop of it is
+	// under way there is no evidence of its end: it is refused for now, without
+	// waiting. An ended run is the loss of the TaskService.
+	notLive := func(err error) (BootstrapEnsureTaskServiceResponse, bool, error) {
+		if errors.Is(err, rolerun.ErrStopping) {
+			return BootstrapEnsureTaskServiceResponse{}, false, ErrManagerNotReady
 		}
-		if leaseClosedAfterCheck {
-			return BootstrapEnsureTaskServiceResponse{}, true, nil
+		return BootstrapEnsureTaskServiceResponse{}, true, nil
+	}
+	if errors.Is(liveErr, rolerun.ErrNotLive) {
+		return notLive(liveErr)
+	}
+	// A mismatch seen as the run ends is that deregistration, not an
+	// uncertainty to remember.
+	mismatch := func(err error) (BootstrapEnsureTaskServiceResponse, bool, error) {
+		if now := s.manager.deps.Runs.Live(identity); errors.Is(now, rolerun.ErrNotLive) {
+			return notLive(now)
 		}
-		return BootstrapEnsureTaskServiceResponse{}, false, retainBootstrapUncertainty(state, ErrManagerNotReady)
+		return BootstrapEnsureTaskServiceResponse{}, false, retainBootstrapUncertainty(state, err)
 	}
-	if !errors.Is(liveErr, rolerun.ErrNotLive) {
-		return BootstrapEnsureTaskServiceResponse{}, false, retainBootstrapUncertainty(state, liveErr)
+	if !bootstrapOwnerBindingMatches(s.manager, state, identity) {
+		return mismatch(ErrManagerNotReady)
 	}
-	if !leaseClosedAfterCheck {
-		return BootstrapEnsureTaskServiceResponse{}, false, retainBootstrapUncertainty(state, liveErr)
+	if published, ok := s.manager.taskServiceSocket(state.sandboxID); !ok {
+		return mismatch(ErrNotFound)
+	} else if published != recordValue {
+		return mismatch(ErrFailedPrecondition)
 	}
-	return BootstrapEnsureTaskServiceResponse{}, true, nil
+	if liveErr != nil {
+		return mismatch(liveErr)
+	}
+	if rpcLeaseClosed(ownerLease) {
+		return BootstrapEnsureTaskServiceResponse{}, true, nil
+	}
+	s.mu.Lock()
+	state.mu.Lock()
+	m := s.manager
+	m.mu.Lock()
+	owner := m.owners[ownerSession]
+	lifetime := m.sandboxLifetimes[state.sandboxID]
+	endpoint := s.bootstrapEndpointAcceptingLocked(ownerSession, ownerLease)
+	valid := !s.closed && s.bootstrap[state.sandboxID] == state && ctx.Err() == nil && m.ready && !m.poisoned && endpoint != nil &&
+		state.uncertain == nil && state.registered && state.published && state.identity == identity &&
+		state.registeredIdentity == identity && state.record == recordValue && !recordValue.Retiring &&
+		state.ownerSession == ownerSession && state.ownerLease == ownerLease && !rpcLeaseClosed(ownerLease) &&
+		owner != nil && !owner.expired && owner.manager == m && owner.session == ownerSession &&
+		owner.sandbox == state.sandboxID && owner.bootID == m.bootID && owner.process == identity && owner.lease == ownerLease &&
+		m.taskServices[state.sandboxID] == identity && m.taskServiceSockets[state.sandboxID] == recordValue &&
+		m.sandboxRetirements[state.sandboxID].SandboxID == "" &&
+		(lifetime == nil || !lifetime.row.Retiring && (lifetime.row.OwnerSession == "" || lifetime.row.OwnerSession == ownerSession))
+	if valid {
+		valid = m.refreshCreateDeadlineLocked(owner, state.sandboxID)
+	}
+	logLevel := state.logLevel
+	if endpoint != nil {
+		endpoint.mu.Unlock()
+	}
+	m.mu.Unlock()
+	state.mu.Unlock()
+	s.mu.Unlock()
+	if !valid {
+		return BootstrapEnsureTaskServiceResponse{}, false, ErrManagerNotReady
+	}
+	return BootstrapEnsureTaskServiceResponse{Address: address, LogLevel: logLevel}, false, nil
 }
 
 func (s *IPCServer) bootstrapEndpointAcceptingLocked(session string, lease *rpcLease) *DirectOwner {

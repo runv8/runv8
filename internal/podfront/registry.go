@@ -11,6 +11,7 @@ import (
 
 	"encoding/json"
 	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/keylock"
 	"github.com/runv8/runv8/internal/podcgroup"
 	"github.com/runv8/runv8/internal/rolerun"
 	"github.com/runv8/runv8/internal/supervisor"
@@ -104,13 +105,15 @@ type Registry struct {
 	handlerSet     bool
 	pendingEnsure  map[string]*ensureOperation
 	observers      map[string]*registryObserver
-	sandboxLocks   map[string]*sandboxLock
 	blockedSpawns  map[string]blockedSpawn
 	// Fronts maps each sandbox to its Front; retired holds the latest Front
 	// a Release ended, until ForgetRetired. Their writers also hold the
 	// sandbox's lock.
 	fronts  map[string]frontRecord
 	retired map[string]frontRetiredRecord
+
+	// sandboxLocks is one writer lock per sandbox ID, outside mu.
+	sandboxLocks keylock.Set
 }
 
 type registryObserver struct {
@@ -167,7 +170,6 @@ func NewRegistry(config RegistryConfig, dependencies RegistryDependencies) (*Reg
 		stopped:       make(chan struct{}),
 		pendingEnsure: make(map[string]*ensureOperation),
 		observers:     make(map[string]*registryObserver),
-		sandboxLocks:  make(map[string]*sandboxLock),
 		blockedSpawns: make(map[string]blockedSpawn),
 		fronts:        make(map[string]frontRecord),
 		retired:       make(map[string]frontRetiredRecord),
@@ -260,10 +262,9 @@ func (r *Registry) Ensure(ctx context.Context, sandboxID string, pod *podcgroup.
 
 func (r *Registry) runEnsure(sandboxID string, operation *ensureOperation) {
 	defer r.workers.Done()
-	lock := r.sandboxLock(sandboxID)
-	lock.Lock()
+	unlock := r.sandboxLocks.Lock(sandboxID)
 	identity, err, observe := r.ensureLocked(sandboxID, operation.pod)
-	lock.Unlock()
+	unlock()
 	if observe && identity.RunID != "" {
 		r.startObserver(identity)
 	}
@@ -375,45 +376,44 @@ func (r *Registry) Resolve(ctx context.Context, sandboxID string) (FrontIdentity
 		return FrontIdentity{}, ErrFailureHandlerUnset
 	}
 
-	lock := r.sandboxLock(sandboxID)
-	lock.Lock()
+	unlock := r.sandboxLocks.Lock(sandboxID)
 	if blocked, ok := r.getBlocked(sandboxID); ok {
-		lock.Unlock()
+		unlock()
 		return blocked.identity, fmt.Errorf("%w: unresolved prior spawn", ErrFrontUncertain)
 	}
 	current, found := r.loadFront(sandboxID)
 	if !found {
-		lock.Unlock()
+		unlock()
 		return FrontIdentity{}, fmt.Errorf("%w: sandbox %q", ErrFrontNotFound, sandboxID)
 	}
 	if current.State != frontStateActive {
-		lock.Unlock()
+		unlock()
 		return FrontIdentity{}, ErrFrontFenced
 	}
 	if err := ctx.Err(); err != nil {
-		lock.Unlock()
+		unlock()
 		return FrontIdentity{}, err
 	}
 	if err := r.runs.Live(current.Identity); err != nil {
 		if errors.Is(err, rolerun.ErrStopping) {
 			// A stop of this Front is under way; that stop settles its state.
-			lock.Unlock()
+			unlock()
 			return FrontIdentity{}, fmt.Errorf("%w: %w", ErrFrontFenced, err)
 		}
 		if errors.Is(err, rolerun.ErrNotLive) {
 			current.State = frontStateFencedUnexpected
 			r.saveFront(current)
-			lock.Unlock()
+			unlock()
 			r.startObserver(current.Identity)
 			return FrontIdentity{}, fmt.Errorf("%w: %w", ErrFrontFenced, err)
 		}
-		lock.Unlock()
+		unlock()
 		if ctx.Err() != nil {
 			return FrontIdentity{}, ctx.Err()
 		}
 		return FrontIdentity{}, fmt.Errorf("%w: exact front liveness check: %w", ErrFrontFenced, err)
 	}
-	lock.Unlock()
+	unlock()
 	r.startObserver(current.Identity)
 	return current.Identity, nil
 }
@@ -429,11 +429,10 @@ func (r *Registry) Stop(ctx context.Context, sandboxID string) error {
 		return ErrFailureHandlerUnset
 	}
 
-	lock := r.sandboxLock(sandboxID)
-	lock.Lock()
+	unlock := r.sandboxLocks.Lock(sandboxID)
 	current, found := r.loadFront(sandboxID)
 	if !found {
-		lock.Unlock()
+		unlock()
 		return fmt.Errorf("%w: sandbox %q", ErrFrontNotFound, sandboxID)
 	}
 	switch current.State {
@@ -442,7 +441,7 @@ func (r *Registry) Stop(ctx context.Context, sandboxID string) error {
 		// Stop keeps that classification and still fences the exact identity,
 		// so the infra's Stop obtains the exit proof and the Manager confirms
 		// the infra's exit in this boot.
-		lock.Unlock()
+		unlock()
 		if _, err := r.fenceFront(ctx, current.Identity); err != nil {
 			return fmt.Errorf("%w: Stop fence of an unexpectedly exited front: %w", ErrFrontUncertain, err)
 		}
@@ -452,7 +451,7 @@ func (r *Registry) Stop(ctx context.Context, sandboxID string) error {
 		current.State = frontStateExpectedStopping
 		r.saveFront(current)
 	}
-	lock.Unlock()
+	unlock()
 
 	if _, err := r.fenceFront(ctx, current.Identity); err != nil {
 		return fmt.Errorf("%w: Stop fence: %w", ErrFrontUncertain, err)
@@ -467,9 +466,8 @@ func (r *Registry) Release(ctx context.Context, sandboxID string) error {
 	if err := bundle.ValidateID(sandboxID); err != nil {
 		return fmt.Errorf("%w: sandbox ID: %v", bundle.ErrInvalidIdentifier, err)
 	}
-	lock := r.sandboxLock(sandboxID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := r.sandboxLocks.Lock(sandboxID)
+	defer unlock()
 
 	_, retiredFound := r.loadRetired(sandboxID)
 	active, activeFound := r.loadFront(sandboxID)
@@ -628,9 +626,8 @@ func (r *Registry) observe(ctx context.Context, identity FrontIdentity) {
 }
 
 func (r *Registry) classifyUnexpectedExit(identity FrontIdentity) bool {
-	lock := r.sandboxLock(identity.SubjectID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := r.sandboxLocks.Lock(identity.SubjectID)
+	defer unlock()
 	current, found := r.loadFront(identity.SubjectID)
 	if !found || current.Identity != identity {
 		return false
@@ -643,17 +640,6 @@ func (r *Registry) classifyUnexpectedExit(identity FrontIdentity) bool {
 		r.saveFront(current)
 	}
 	return true
-}
-
-func (r *Registry) sandboxLock(sandboxID string) *sandboxLock {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	lock := r.sandboxLocks[sandboxID]
-	if lock == nil {
-		lock = newSandboxLock()
-		r.sandboxLocks[sandboxID] = lock
-	}
-	return lock
 }
 
 func (r *Registry) hasFailureHandler() bool {

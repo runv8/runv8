@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
-	"net/http"
 	"path/filepath"
 
 	"github.com/runv8/runv8/internal/bundle"
@@ -52,6 +52,15 @@ func awaitFrontEnd(ctx context.Context, accepting <-chan error) error {
 	}
 }
 
+// closeServing closes server and returns once served is closed, that is once
+// the accepting has ended. Close closes a listener that Serve has taken; one it
+// has not taken yet is closed by Serve itself.
+func closeServing(server io.Closer, served <-chan error) {
+	_ = server.Close()
+	for range served {
+	}
+}
+
 // StartFront starts a sandbox's Front as a run of the Manager and returns its
 // handle once it serves. The listener is opened inside the Pod's network
 // namespace by a locked OS thread that returns to its own namespace
@@ -68,7 +77,7 @@ func StartFront(ctx context.Context, cfg FrontConfig) (*rolerun.Handle, error) {
 		cfg.NetNSPath != "" && !filepath.IsAbs(cfg.NetNSPath) {
 		return nil, errInvalidFront
 	}
-	handle, err := cfg.Runner.Launch(ctx, rolerun.RoleFront, cfg.SandboxID, func(ctx context.Context, _ rolerun.Identity, ready func()) error {
+	handle, err := cfg.Runner.Launch(ctx, rolerun.RoleFront, cfg.SandboxID, func(ctx context.Context, identity rolerun.Identity, ready func()) error {
 		// accepting ends only with the HTTP accepting: a nil channel never
 		// receives, so a Front without a listener ends only when it is stopped.
 		var accepting <-chan error
@@ -89,9 +98,11 @@ func StartFront(ctx context.Context, cfg FrontConfig) (*rolerun.Handle, error) {
 			if listener == nil {
 				return errors.New("pod HTTP listener is nil")
 			}
-			var server *http.Server
-			server, accepting = serveHTTPWith(listener, &httpFront{sandboxID: cfg.SandboxID, direct: cfg.Invoke})
-			defer server.Close()
+			server, served := serveHTTPWith(&reportingListener{Listener: listener, runs: cfg.Runner, identity: identity, every: acceptReportInterval},
+				&httpFront{sandboxID: cfg.SandboxID, direct: cfg.Invoke})
+			accepting = served
+			// The run ends only after the accepting has ended.
+			defer closeServing(server, served)
 		}
 		ready()
 		return awaitFrontEnd(ctx, accepting)

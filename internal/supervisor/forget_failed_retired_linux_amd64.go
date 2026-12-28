@@ -16,9 +16,8 @@ func (s *Supervisor) ForgetFailedRetired(ctx context.Context, expected ProcessRe
 	if err := s.validateFailedRetired(ctx, expected); err != nil {
 		return err
 	}
-	lock := s.lockFor(expected.SpawnID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.state.locks.Lock(expected.SpawnID)
+	defer unlock()
 	current, err := s.loadExactFailedRetired(expected)
 	if errors.Is(err, ErrUnknownProcess) {
 		s.removeRecord(expected.SpawnID)
