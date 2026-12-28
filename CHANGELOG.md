@@ -12,6 +12,10 @@ breaks compatibility, is a minor release (0.2.0, for example).
 
 ### Fixed
 
+- With k3s 1.37.4 and its default settings, the containers of runv8 Pods did not start, and the
+  Pod's events said `linux.resources.unified refused`. Kubernetes 1.37 also sets `memory.min` and
+  `memory.low` for a container; runv8 now accepts them when they are 0. Any other value of the two
+  is still refused.
 - The Host is now built with V8 15.8.62.23 (rusty_v8 158.1.0). The V8 of 0.1.0, 15.2.124.1, lacks
   the fixes of many published vulnerabilities, two of which are known to have been exploited
   (CVE-2026-85046 and CVE-2026-87491). A module made to use such a vulnerability could run code of
@@ -184,9 +188,10 @@ breaks compatibility, is a minor release (0.2.0, for example).
   tests with 1 Pod and with 31 Pods.
 - The installer stops every runv8 Manager and Gateway on the node, so what the modules hold in
   memory is lost, and requests fail until the Pods are back. With the default restart policy,
-  kubelet creates their containers again. In four upgrades of a test node with three Pods, the
-  longest time between two successful requests to a Service with two shared Pods was 3.3 to 5.4
-  seconds.
+  kubelet creates their containers again. In ten upgrades of a test node with three Pods, over
+  both layouts, the longest time between two successful requests to a Service with two shared Pods
+  was 3.3 to 6.2 seconds in nine, and 11.3 seconds in one. Several restarts in a short time can
+  make it longer, because kubelet can then wait before it starts a container again.
 - Restart k3s if the last line of `install.sh` asks for it. With the same layout as before it
   normally does not.
 - To go back, build 0.1.0 with its rusty_v8 152.2.0 archive and run its installer with the same
