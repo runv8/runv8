@@ -1,0 +1,14 @@
+#!/bin/sh
+# runv8-delegate-memory <unit's cgroup> <command> [<argument>...]
+# Delegates the memory controller to the subtree the Manager runs processes in, then becomes the
+# command. It is the start of ExecStart= and cannot be an ExecStartPre=: a cgroup that gives a
+# controller to its children cannot take a process, and systemd 258 and later start the main
+# process in the unit's own cgroup and only then move it to DelegateSubgroup=. When ExecStart=
+# runs, the process is in that subgroup.
+set -eu
+S=${1:?"the unit's cgroup is required"}
+shift
+mkdir -p "$S/supervisor"
+echo +memory >"$S/cgroup.subtree_control"
+echo +memory >"$S/supervisor/cgroup.subtree_control"
+exec "$@"

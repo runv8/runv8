@@ -96,6 +96,8 @@ install -d -m 0755 /usr/local/libexec/runv8
 install -d -m 0755 /etc/runv8
 # Keep an existing policy (it holds the operator's mode); install the default only when none exists.
 [ -e /etc/runv8/policy.json ] || install -m 0600 deploy/policy.json /etc/runv8/policy.json
+# The start of ExecStart= in the units of both layouts that run Hosts.
+install -m 0755 deploy/runv8-delegate-memory /usr/local/libexec/runv8/runv8-delegate-memory
 case "$mode" in
 gateway)
 	install -m 0755 deploy/runv8-manager-prestart /usr/local/libexec/runv8/runv8-manager-prestart
