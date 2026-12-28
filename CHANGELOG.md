@@ -8,7 +8,7 @@ A release that holds only backward-compatible fixes and improvements, and adds n
 a patch release (0.1.1, for example). A release with a new feature, or with any change that
 breaks compatibility, is a minor release (0.2.0, for example).
 
-## Unreleased
+## 0.1.1 - 2026-12-28
 
 ### Fixed
 
