@@ -120,20 +120,15 @@ func (g *CallGate) WaitIdle(ctx context.Context, stop <-chan struct{}) error {
 // ErrGateWaitStopped ends a WaitIdle whose caller stopped waiting.
 var ErrGateWaitStopped = errors.New("call gate wait stopped")
 
-// Include unpublished and failed entries as well as retirable ones.
+// HasHostIdentity reports whether a published entry of the pool, a failed
+// start's included, names identity. The Manager asks before it forgets a Host,
+// which it does only after that Host's start was published, so a start in
+// progress is never that Host's.
 func (p *Pool) HasHostIdentity(identity supervisor.ProcessIdentity) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, entry := range p.groups {
-		if entry == nil {
-			continue
-		}
-		select {
-		case <-entry.done:
-		default:
-			return true // Publication owns these fields until done closes.
-		}
-		if entry.identity == identity {
+		if hostStartupPublished(entry) && entry.identity == identity {
 			return true
 		}
 	}

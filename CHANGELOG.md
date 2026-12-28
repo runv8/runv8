@@ -90,6 +90,11 @@ breaks compatibility, is a minor release (0.2.0, for example).
   being told that the Manager was not ready.
 - The Manager's memory no longer grows, for as long as it runs, by an internal lock for every
   Pod and every Host it has finished with.
+- With `group_by` set to `image`, the Manager could keep an entry in its memory for a module whose
+  Pods were all gone, until the Manager restarted. It now removes the entry once the last of those
+  Pods is gone and nothing else uses it.
+- While other Hosts kept starting, the Manager could put off the last cleanup of a Host that had
+  ended, and log `host.exit_failed` warnings for it. It no longer waits for them.
 - When a stopped container was deleted before its exit had been read, the lines lost at the very
   end of its output were not counted. `kubectl logs` now shows the `[runv8] dropped=N` line for
   them in that order too.

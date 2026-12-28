@@ -112,18 +112,20 @@ func (m *Manager) finishSandboxRetirementWithPrune(ctx context.Context, row sand
 		return err
 	}
 	// The retirement entry still excludes a replacement while the old
-	// sandbox's group assignment is removed. The group is read before that: a
-	// group of the sandbox's own, too, can have stayed closed through the prune
-	// (closed while the sandbox retired), and nothing asks about it again once
-	// the reopen rule below has opened it.
-	group := m.groupOf(row.SandboxID)
+	// sandbox's group assignment is removed. The groups are read before that,
+	// the sandbox's own and those its apps ran in: one can have stayed closed
+	// through the prune (closed while the sandbox retired, or an app's group
+	// closed after its Host was gone), and nothing asks about it again once the
+	// reopen rule below has opened it.
+	groups := m.sandboxGroupsLocked(row.SandboxID)
 	m.dynamicGroups.Delete(row.SandboxID)
 	m.imageSandboxes.Delete(row.SandboxID)
+	delete(m.sandboxGroups, row.SandboxID)
 	delete(m.sandboxRetirements, row.SandboxID)
 	m.logSandboxRetiredLocked(row)
 	m.dropUnnamedHostLivesLocked()
 	m.reopenSettledGroupsLocked()
-	if group != "" {
+	for _, group := range groups {
 		m.forgetUnusedGroupLocked(group)
 	}
 	return nil
