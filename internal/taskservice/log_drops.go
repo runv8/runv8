@@ -14,7 +14,7 @@ import (
 // The causes of console records the task service did not write
 // (task_service.log_dropped). The Pod's log reports the records lost on the
 // way by their missing numbers; these records say where the task service lost
-// some, and what no log took.
+// some, and what no FIFO took.
 type logDropCause int
 
 const (
@@ -22,7 +22,7 @@ const (
 	dropNoSink                         // an entry without a sink
 	dropSinkClosed                     // Sink.Write returned stdio.ErrClosed
 	dropOutOfOrder                     // Sink.Write returned stdio.ErrSequence: the Host's violation
-	dropNoLog                          // lost records whose report no log took
+	dropNoLog                          // lost records whose report no FIFO took
 	numLogDropCauses
 )
 

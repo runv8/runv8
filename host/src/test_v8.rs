@@ -49,6 +49,13 @@ pub(crate) struct Task {
 
 impl Task {
     pub(crate) fn initialize(source: String) -> Self {
+        let (task, initialized) = Self::load(source, 256 << 20);
+        initialized.expect("initialized");
+        task
+    }
+
+    /// A task with a heap of `heap_bytes`, and how its Initialize ended.
+    pub(crate) fn load(source: String, heap_bytes: u64) -> (Self, Result<(), EngineError>) {
         static TASKS: AtomicU64 = AtomicU64::new(0);
         DeadlineRegistry::initialize().expect("the deadline watchdog starts");
         let key = TaskKey {
@@ -61,7 +68,7 @@ impl Task {
         };
         let mut worker = Worker::new(0);
         worker
-            .prepare(key.clone(), source, 256 << 20, None)
+            .prepare(key.clone(), source, heap_bytes, None)
             .expect("prepared");
         let far = Instant::now() + FAR;
         let slot = worker
@@ -73,18 +80,26 @@ impl Task {
         else {
             panic!("initialization was not entered");
         };
-        worker
-            .initialize_after_entry(&key, entered)
-            .expect("initialized");
-        Self {
+        let initialized = worker.initialize_after_entry(&key, entered);
+        let task = Self {
             worker,
             key,
             calls: 0,
-        }
+        };
+        (task, initialized)
     }
 
     /// One Invoke of the task's `handle` with the input `{}`, and `budget` for the call.
     pub(crate) fn call(&mut self, budget: Duration) -> Result<Vec<u8>, EngineError> {
+        self.call_with(b"{}", budget)
+    }
+
+    /// One Invoke of the task's `handle` with `input`.
+    pub(crate) fn call_with(
+        &mut self,
+        input: &[u8],
+        budget: Duration,
+    ) -> Result<Vec<u8>, EngineError> {
         self.calls += 1;
         let gate = ExecutionStartGate::new();
         let Ok(GatedInvokeEntry::Entered(prepared)) = self.worker.prepare_gated_invoke_entry(
@@ -95,6 +110,6 @@ impl Task {
         ) else {
             panic!("the call was not entered");
         };
-        self.worker.invoke_after_entry(&self.key, b"{}", prepared)
+        self.worker.invoke_after_entry(&self.key, input, prepared)
     }
 }

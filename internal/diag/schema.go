@@ -241,7 +241,6 @@ const (
 	EventWireViolation           = "wire.violation"
 
 	EventTaskServiceStdioOpenFailed = "stdio.open_failed"
-	EventTaskServiceReaderCutoff    = "stdio.reader_cutoff"
 	EventTaskServiceWaitLimit       = "wait.limit_reached"
 )
 
@@ -259,7 +258,7 @@ var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, Even
 	EventHostStart, EventHostReady, EventHostStop, EventHostConfigRefused, EventHostConnectionClosed, EventHostConnectionLost,
 	EventHostSummary, EventHostCallForget, EventIsolateCreated, EventIsolateDestroyed, EventInvokeEntered, EventInvokeExited,
 	EventInvokeRejected, EventExecutionTimeoutClaimed, EventExecutionKilled, EventWireViolation,
-	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceReaderCutoff, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerSocketPathTooLong)
+	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerSocketPathTooLong)
 
 // Reason codes. A reason is a stable code from this fixed vocabulary.
 var reasons = set(
@@ -304,7 +303,7 @@ var reasons = set(
 	// launcher and task service
 	"invalid_argument", "unsupported_option", "duplicate_option", "missing_option", "bundle_invalid",
 	"bootstrap_refused", "pod_limits_declared", "pod_limits_required", "pod_limits_unknown", "modules_run_outside_pod_slices", "pod_slices_may_lose_cpuset", "delete_refused", "delete_response_invalid", "manager_unreachable", "address_mismatch", "publish_failed", "bundle", "register", "bind",
-	"stdio_open", "reader_absent", "stdio_open_timeout", "reader_gone", "waiter_limit", "request_write", "cancel_write",
+	"stdio_open", "waiter_limit", "request_write", "cancel_write",
 	"frame_read", "response_envelope", "event_envelope", "event_payload", "response_identity", "response_unmatched", "response_payload",
 	// Front and Host
 	"startup_failed", "unexpected_signal", "protocol_frame", "writer_stopped", "worker_panic", "heap_limit", "worker_init_failed", "watchdog_init_failed",

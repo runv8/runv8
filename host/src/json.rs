@@ -4,6 +4,73 @@ use crate::{EngineError, wire};
 
 const MAX_DEPTH: usize = 512;
 
+/// Why a value may not be sent as JSON: what the task is told of an `InvalidJson` output.
+#[derive(Clone, Copy)]
+pub(crate) enum NotJson {
+    /// The whole result has no JSON text.
+    Nothing,
+    /// An array holds what has no JSON text, or has a hole.
+    ArrayElement,
+    ArrayProperty,
+    Promise,
+    BigInt,
+    SymbolObject,
+    NotFinite,
+    Cycle,
+    TooDeep,
+    /// V8 did not give what it says the value is.
+    Unreadable,
+}
+
+impl NotJson {
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            Self::Nothing => "undefined, a function or a symbol, itself or from its toJSON",
+            Self::ArrayElement => {
+                "an array with a hole, or with undefined, a function or a symbol, itself or from its toJSON"
+            }
+            Self::ArrayProperty => "an array with extra properties",
+            Self::Promise => "a Promise (handle must return synchronously)",
+            Self::BigInt => "a BigInt",
+            Self::SymbolObject => "a Symbol object",
+            Self::NotFinite => "NaN or Infinity",
+            Self::Cycle => "a circular reference",
+            // `MAX_DEPTH`.
+            Self::TooDeep => "nested deeper than 512",
+            Self::Unreadable => "a value that cannot be read",
+        }
+    }
+}
+
+/// Why an output was not written.
+pub(crate) enum Unsent {
+    /// `InvalidJson`.
+    NotJson(NotJson),
+    /// Anything else: the task's code threw, the text is too large, or the deadline passed.
+    Failed(EngineError),
+}
+
+impl Unsent {
+    pub(crate) fn into_error(self) -> EngineError {
+        match self {
+            Self::NotJson(_) => EngineError::InvalidJson,
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+impl From<NotJson> for Unsent {
+    fn from(why: NotJson) -> Self {
+        Self::NotJson(why)
+    }
+}
+
+impl From<EngineError> for Unsent {
+    fn from(error: EngineError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 pub(crate) fn parse_input<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     input: &[u8],
@@ -27,7 +94,7 @@ pub(crate) fn serialize_output<'s>(
     value: v8::Local<'s, v8::Value>,
     reflect_own_keys: v8::Local<'s, v8::Function>,
     deadline: Instant,
-) -> Result<Vec<u8>, EngineError> {
+) -> Result<Vec<u8>, Unsent> {
     let mut writer = Writer {
         bytes: Vec::with_capacity(wire::MAX_JSON_BYTES.min(4096)),
         deadline,
@@ -126,11 +193,11 @@ fn own_keys<'s>(
     Ok(keys)
 }
 
-fn visit_key_indices(
+fn visit_key_indices<E: From<EngineError>>(
     length: u32,
     mut check: impl FnMut() -> Result<(), EngineError>,
-    mut visit: impl FnMut(u32) -> Result<(), EngineError>,
-) -> Result<(), EngineError> {
+    mut visit: impl FnMut(u32) -> Result<(), E>,
+) -> Result<(), E> {
     for index in 0..length {
         check()?;
         visit(index)?;
@@ -350,10 +417,10 @@ fn resolve<'s>(
     deadline: Instant,
     depth: usize,
     is_property: bool,
-) -> Result<Json<'s>, EngineError> {
+) -> Result<Json<'s>, Unsent> {
     check_deadline(deadline)?;
     if depth > MAX_DEPTH {
-        return Err(EngineError::InvalidJson);
+        return Err(NotJson::TooDeep.into());
     }
     if !value.is_object()
         || (value.is_function() && !is_property)
@@ -387,7 +454,7 @@ fn resolve<'s>(
 fn classify<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
-) -> Result<Json<'s>, EngineError> {
+) -> Result<Json<'s>, Unsent> {
     if value.is_undefined() || value.is_function() || value.is_symbol() {
         return Ok(Json::Absent);
     }
@@ -398,34 +465,36 @@ fn classify<'s>(
         return Ok(Json::Bool(value.is_true()));
     }
     if value.is_number() {
-        let number = value.number_value(scope).ok_or(EngineError::InvalidJson)?;
+        let number = value.number_value(scope).ok_or(NotJson::Unreadable)?;
         return if number.is_finite() {
             Ok(Json::Number(value))
         } else {
-            Err(EngineError::InvalidJson)
+            Err(NotJson::NotFinite.into())
         };
     }
     if value.is_string() {
         return v8::Local::<v8::String>::try_from(value)
             .map(Json::String)
-            .map_err(|_| EngineError::InvalidJson);
+            .map_err(|_| NotJson::Unreadable.into());
     }
-    if value.is_big_int()
-        || value.is_promise()
-        || value.is_big_int_object()
-        || value.is_symbol_object()
-    {
-        return Err(EngineError::InvalidJson);
+    if value.is_big_int() || value.is_big_int_object() {
+        return Err(NotJson::BigInt.into());
+    }
+    if value.is_promise() {
+        return Err(NotJson::Promise.into());
+    }
+    if value.is_symbol_object() {
+        return Err(NotJson::SymbolObject.into());
     }
     if value.is_array() {
         return v8::Local::<v8::Array>::try_from(value)
             .map(Json::Array)
-            .map_err(|_| EngineError::InvalidJson);
+            .map_err(|_| NotJson::Unreadable.into());
     }
     value
         .to_object(scope)
         .map(Json::Object)
-        .ok_or(EngineError::JsException)
+        .ok_or_else(|| EngineError::JsException.into())
 }
 
 /// The objects being written, innermost first, kept to find a cycle. Each is held by the handle
@@ -444,25 +513,27 @@ fn write_json<'s>(
     writer: &mut Writer,
     ancestors: Option<&Ancestor<'_, 's>>,
     depth: usize,
-) -> Result<(), EngineError> {
+) -> Result<(), Unsent> {
     let (object, array): (v8::Local<v8::Object>, _) = match json {
-        Json::Absent => return Err(EngineError::InvalidJson),
-        Json::Null => return writer.append(b"null"),
-        Json::Bool(true) => return writer.append(b"true"),
-        Json::Bool(false) => return writer.append(b"false"),
+        // Below the root, only an array and a proxy of one come here with nothing.
+        Json::Absent if depth == 0 => return Err(NotJson::Nothing.into()),
+        Json::Absent => return Err(NotJson::ArrayElement.into()),
+        Json::Null => return Ok(writer.append(b"null")?),
+        Json::Bool(true) => return Ok(writer.append(b"true")?),
+        Json::Bool(false) => return Ok(writer.append(b"false")?),
         Json::Number(value) => {
             let text = value.to_string(scope).ok_or(EngineError::JsException)?;
             let text = bounded_string(scope, text, writer.deadline)?;
-            return writer.append(text.as_bytes());
+            return Ok(writer.append(text.as_bytes())?);
         }
-        Json::String(string) => return writer.string(scope, string),
+        Json::String(string) => return Ok(writer.string(scope, string)?),
         Json::Array(array) => (array.into(), Some(array)),
         Json::Object(object) => (object, None),
     };
     if std::iter::successors(ancestors, |ancestor| ancestor.outer)
         .any(|ancestor| ancestor.object.strict_equals(object.into()))
     {
-        return Err(EngineError::InvalidJson);
+        return Err(NotJson::Cycle.into());
     }
     let ancestors = Ancestor {
         object,
@@ -481,9 +552,9 @@ fn write_array<'s>(
     writer: &mut Writer,
     ancestors: &Ancestor<'_, 's>,
     depth: usize,
-) -> Result<(), EngineError> {
+) -> Result<(), Unsent> {
     if array.length() as usize > wire::MAX_JSON_BYTES {
-        return Err(EngineError::TooLarge);
+        return Err(EngineError::TooLarge.into());
     }
     let object: v8::Local<v8::Object> = array.into();
     let deadline = writer.deadline;
@@ -497,10 +568,9 @@ fn write_array<'s>(
                 .get_index(scope, index)
                 .ok_or(EngineError::JsException)?;
             if key.is_symbol() {
-                return Err(EngineError::InvalidJson);
+                return Err(Unsent::from(NotJson::ArrayProperty));
             }
-            let key =
-                v8::Local::<v8::String>::try_from(key).map_err(|_| EngineError::InvalidJson)?;
+            let key = v8::Local::<v8::String>::try_from(key).map_err(|_| NotJson::Unreadable)?;
             if is_array_index_key(scope, key, array.length()) || is_length_key(scope, key) {
                 return Ok(());
             }
@@ -514,7 +584,7 @@ fn write_array<'s>(
                 })
                 .is_some_and(|flag| flag.is_true());
             if enumerable {
-                return Err(EngineError::InvalidJson);
+                return Err(NotJson::ArrayProperty.into());
             }
             Ok(())
         },
@@ -533,7 +603,7 @@ fn write_array<'s>(
             .has_own_property(scope, property.into())
             .ok_or(EngineError::JsException)?
         {
-            return Err(EngineError::InvalidJson);
+            return Err(NotJson::ArrayElement.into());
         }
         let item = object
             .get_index(scope, index)
@@ -551,7 +621,7 @@ fn write_array<'s>(
             depth + 1,
         )?;
     }
-    writer.append(b"]")
+    Ok(writer.append(b"]")?)
 }
 
 /// Whether `object` is a proxy, or a chain of them, around an array. V8 does not count it as an
@@ -571,7 +641,7 @@ fn write_object<'s>(
     writer: &mut Writer,
     ancestors: &Ancestor<'_, 's>,
     depth: usize,
-) -> Result<(), EngineError> {
+) -> Result<(), Unsent> {
     let deadline = writer.deadline;
     let array_proxy = is_array_proxy(scope, object);
     let keys = own_keys(scope, reflect_own_keys, object.into(), deadline)?;
@@ -588,13 +658,12 @@ fn write_object<'s>(
                 .ok_or(EngineError::JsException)?;
             if key.is_symbol() {
                 return if array_proxy {
-                    Err(EngineError::InvalidJson)
+                    Err(NotJson::ArrayProperty.into())
                 } else {
                     Ok(())
                 };
             }
-            let key =
-                v8::Local::<v8::String>::try_from(key).map_err(|_| EngineError::InvalidJson)?;
+            let key = v8::Local::<v8::String>::try_from(key).map_err(|_| NotJson::Unreadable)?;
             let descriptor = object
                 .get_own_property_descriptor(scope, key.into())
                 .ok_or(EngineError::JsException)?;
@@ -637,7 +706,7 @@ fn write_object<'s>(
             )
         },
     )?;
-    writer.append(b"}")
+    Ok(writer.append(b"}")?)
 }
 
 fn bounded_string<'s>(
@@ -884,7 +953,7 @@ mod tests {
         let made = match side {
             Side::Host => match serialize_output(scope, value, own_keys, Instant::now() + budget) {
                 Ok(bytes) => Made::Text(String::from_utf8(bytes).expect("UTF-8 output")),
-                Err(error) => Made::Refused(format!("{error:?}")),
+                Err(unsent) => Made::Refused(format!("{:?}", unsent.into_error())),
             },
             Side::Stringify => {
                 let receiver = v8::undefined(scope).into();

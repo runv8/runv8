@@ -185,28 +185,23 @@ func (s *Service) recordCreateRefusal(taskID string, sequence uint64, reason, st
 	s.diag.Emit(r)
 }
 
-func (s *Service) warnStdioOpen(taskID string, sequence uint64, result, reason, stream string, err error) {
+func (s *Service) warnStdioOpen(taskID string, sequence uint64, err error) {
 	r := diag.New(diag.LevelWarn, diag.EventTaskServiceStdioOpenFailed)
 	r.Set(diag.IDSandbox, s.sandboxID).Set(diag.IDTask, taskID).SetNum(diag.NumCreateSeq, int64(sequence))
-	r.Result, r.Reason, r.Scope, r.Next = result, reason, diag.ScopeTask, diag.NextNone
-	if stream != "" {
-		r.Str(diag.FieldStream, stream)
-	}
-	if err != nil {
-		classification := diag.Classify(err,
-			diag.Sentinel{Err: syscall.EMFILE, Class: diag.ClassResourceExhausted},
-			diag.Sentinel{Err: syscall.ENFILE, Class: diag.ClassResourceExhausted},
-			diag.Sentinel{Err: syscall.ENOMEM, Class: diag.ClassResourceExhausted},
-		)
-		// The public FIFO refusal also wraps operational errors. Only path
-		// validation failures should be reported as invalid configuration.
-		if errors.Is(err, stdio.ErrInvalidPaths) {
-			switch classification.Errno {
-			case "", "ENOENT", "ENOTDIR", "ELOOP", "ENAMETOOLONG":
-				classification.Class, classification.Type = diag.ClassInvalidConfig, ""
-			}
+	r.Result, r.Reason, r.Scope, r.Next = diag.ResultRefused, "stdio_open", diag.ScopeTask, diag.NextNone
+	classification := diag.Classify(err,
+		diag.Sentinel{Err: syscall.EMFILE, Class: diag.ClassResourceExhausted},
+		diag.Sentinel{Err: syscall.ENFILE, Class: diag.ClassResourceExhausted},
+		diag.Sentinel{Err: syscall.ENOMEM, Class: diag.ClassResourceExhausted},
+	)
+	// The public FIFO refusal also wraps operational errors. Only path
+	// validation failures should be reported as invalid configuration.
+	if errors.Is(err, stdio.ErrInvalidPaths) {
+		switch classification.Errno {
+		case "", "ENOENT", "ENOTDIR", "ELOOP", "ENAMETOOLONG":
+			classification.Class, classification.Type = diag.ClassInvalidConfig, ""
 		}
-		classification.Apply(&r)
 	}
+	classification.Apply(&r)
 	s.diag.Emit(r)
 }

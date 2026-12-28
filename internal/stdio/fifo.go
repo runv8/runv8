@@ -30,21 +30,6 @@ type Paths struct {
 	Terminal bool
 }
 
-// OpenFailure explains why a FIFO destination is unavailable after setup.
-type OpenFailure uint8
-
-const (
-	OpenWithoutReader OpenFailure = iota + 1 // the writer open observed ENXIO
-	OpenBudgetExpired                        // the open budget expired without evidence of a missing reader
-)
-
-// Observer reports destination failures by stream (stdout, stderr or both).
-// Its callbacks run outside the queue lock and must return without waiting for I/O.
-type Observer struct {
-	OpenFailed   func(stream string, failure OpenFailure)
-	ReaderCutOff func(stream string)
-}
-
 // LogEvent is the per-sink projection of a wire Log event after the service
 // has validated and routed its complete TaskKey. Message is one console call's
 // text without a terminator; Write appends the LF. Seq is the record's number
@@ -97,10 +82,13 @@ type Sink struct {
 	backend sinkBackend
 }
 
-// OpenWithObserver reports missing readers at open and permanent reader loss
-// after a successful open.
-func OpenWithObserver(ctx context.Context, paths Paths, observe Observer) (*Sink, error) {
-	backend, err := openBackend(ctx, paths, observe)
+// Open opens each destination FIFO once, for reading and writing, and never
+// reads it. Holding a read end of its own, the sink opens whether or not a
+// reader is there, and a write never fails for the lack of one: what is
+// written stays in the FIFO, and a reader that comes late, or comes back, gets
+// it. Once the FIFO is full, the lines it cannot take are lost and counted.
+func Open(ctx context.Context, paths Paths) (*Sink, error) {
+	backend, err := openBackend(ctx, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -112,13 +100,15 @@ func OpenWithObserver(ctx context.Context, paths Paths, observe Observer) (*Sink
 // is longer, followed by one LF; newlines inside the message are kept. They
 // are what a reader gets if the write is delivered whole within its budget.
 //
-// The sink is the one place that knows what reached the log. It keeps the
+// The sink is the one place that knows what reached the FIFOs. It keeps the
 // number of the last record it took: records whose numbers are skipped, or
 // that it cannot queue or write, are reported in the log as one line
 // "[runv8] dropped=N" just before the next line written, and at Finish up to
 // the task's last record. A number not after the last one taken is refused
-// with ErrSequence. So, whenever a log takes them, the lines written and the
-// reported counts add up to the task's last number.
+// with ErrSequence. So, as far as a FIFO takes them, the lines written and the
+// reported counts add up to the task's last number. What a FIFO took is lost,
+// without a count, if the sink ends while no reader has it open and none has
+// read it.
 func (s *Sink) Write(event LogEvent) error {
 	if s == nil || s.backend == nil {
 		return ErrClosed
@@ -131,10 +121,11 @@ func (s *Sink) Write(event LogEvent) error {
 // deadline, then reports the records lost and not yet reported - with those
 // after the last one taken up to last, when known - on the first destination
 // that takes the report, each tried within its own short budget, and closes
-// its descriptors, so a reader sees end of file once no other writer holds
-// the FIFO. Events still queued then are lost and reported. Finish does not
-// wait; Done reports the end, Unwritten what no log took. A later Finish, or a
-// Finish after Close, does nothing and keeps the first deadline.
+// its descriptors, so a reader gets what the FIFO still holds and then, once
+// no other writer holds the FIFO, sees end of file. Events still queued then
+// are lost and reported. Finish does not wait; Done reports the end, Unwritten
+// what no FIFO took. A later Finish, or a Finish after Close, does nothing and
+// keeps the first deadline.
 func (s *Sink) Finish(deadline time.Time, last uint64, known bool) {
 	if s == nil || s.backend == nil {
 		return
@@ -151,7 +142,7 @@ func (s *Sink) Passed() uint64 {
 }
 
 // Unwritten is, once Done is closed, the number of the task's records lost
-// that no log took: no destination could take the report.
+// that no FIFO took: no destination could take the report.
 func (s *Sink) Unwritten() uint64 {
 	if s == nil || s.backend == nil {
 		return 0

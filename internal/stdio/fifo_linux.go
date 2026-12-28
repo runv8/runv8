@@ -23,12 +23,15 @@ const (
 	queueCapacity   = 256
 	queueBytes      = 256 << 10
 
-	fifoOpenBudget  = 250 * time.Millisecond
 	fifoWriteBudget = 50 * time.Millisecond
 	// finalReserve is the end of the Finish deadline kept for the last
 	// report: lines stop being written this long before it.
 	finalReserve = 2 * fifoWriteBudget
 	pollInterval = 10 * time.Millisecond
+
+	// pipeAtomicBytes is PIPE_BUF: a non-blocking write to a FIFO of at most
+	// this many bytes is taken whole or not at all.
+	pipeAtomicBytes = 4096
 
 	linuxOPath = 0x200000
 
@@ -47,7 +50,7 @@ type pollFD struct {
 type fifoDestination struct {
 	parentFD int
 	pinnedFD int
-	writerFD int
+	writerFD int // the FIFO, open for reading and writing; never read
 	basename string
 	device   uint64
 	inode    uint64
@@ -63,9 +66,8 @@ type queuedEvent struct {
 }
 
 type linuxSink struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	readerCutOff func(string)
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	mu             sync.Mutex
 	closed         bool
@@ -84,7 +86,7 @@ type linuxSink struct {
 	// unreported is the records lost in delivery, reported before the next
 	// line delivered or at the end; the writer goroutine's alone.
 	unreported uint64
-	// unwritten is the records lost that no log took: set when the writer
+	// unwritten is the records lost that no FIFO took: set when the writer
 	// ends.
 	unwritten    uint64
 	wake         chan struct{}
@@ -104,7 +106,6 @@ type eventResult uint8
 const (
 	eventWritten eventResult = iota
 	eventUnavailable
-	eventReaderGone
 	eventWriteFailed
 	eventCanceled
 )
@@ -120,7 +121,7 @@ func (e invalidFIFOPath) Error() string        { return ErrInvalidPaths.Error() 
 func (e invalidFIFOPath) Is(target error) bool { return target == ErrInvalidPaths }
 func (e invalidFIFOPath) Unwrap() error        { return e.cause }
 
-func openBackend(ctx context.Context, paths Paths, observe Observer) (sinkBackend, error) {
+func openBackend(ctx context.Context, paths Paths) (sinkBackend, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: missing lifetime context", ErrInvalidPaths)
 	}
@@ -179,78 +180,21 @@ func openBackend(ctx context.Context, paths Paths, observe Observer) (sinkBacken
 		closeDestinations(destinations)
 		return nil, invalidFIFOPath{reason: "stderr destination is not a pinned FIFO", cause: err}
 	}
-	if err := ctx.Err(); err != nil {
-		closeDestinations(destinations)
-		return nil, err
-	}
-
-	deadline := time.Now().Add(fifoOpenBudget)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-	type acquired struct {
-		destination *fifoDestination
-		writerFD    int
-		failure     OpenFailure
-		err         error
-	}
-	results := make(chan acquired, len(destinations))
 	for _, destination := range destinations {
-		go func(destination *fifoDestination) {
-			fd, failure, err := acquireWriter(ctx, destination, deadline)
-			results <- acquired{destination: destination, writerFD: fd, failure: failure, err: err}
-		}(destination)
-	}
-	var acquireErr error
-	var stdoutFailure, stderrFailure OpenFailure
-	for range destinations {
-		result := <-results
-		if result.err != nil {
-			if acquireErr == nil {
-				acquireErr = result.err
-			}
-			if result.writerFD >= 0 {
-				_ = syscall.Close(result.writerFD)
-			}
-			continue
+		destination.writerFD, err = openWriter(destination)
+		if err != nil {
+			closeDestinations(destinations)
+			return nil, fmt.Errorf("%w: FIFO writer acquisition failed: %w", ErrInvalidPaths, err)
 		}
-		result.destination.writerFD = result.writerFD
-		result.destination.unavailable = result.writerFD < 0
-		if result.destination == stdout {
-			stdoutFailure = result.failure
-		}
-		if result.destination == stderr {
-			stderrFailure = result.failure
-		}
-	}
-	if acquireErr != nil {
-		closeDestinations(destinations)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return nil, fmt.Errorf("%w: FIFO writer acquisition failed: %w", ErrInvalidPaths, acquireErr)
 	}
 	if err := ctx.Err(); err != nil {
 		closeDestinations(destinations)
 		return nil, err
 	}
 
-	if observe.OpenFailed != nil {
-		if stdoutFailure != 0 && stdoutFailure == stderrFailure && stdout.device == stderr.device && stdout.inode == stderr.inode {
-			observe.OpenFailed("both", stdoutFailure)
-		} else {
-			if stdoutFailure != 0 {
-				observe.OpenFailed("stdout", stdoutFailure)
-			}
-			if stderrFailure != 0 {
-				observe.OpenFailed("stderr", stderrFailure)
-			}
-		}
-	}
 	lifetimeCtx, cancel := context.WithCancel(ctx)
 	sink := &linuxSink{
 		ctx:          lifetimeCtx,
-		readerCutOff: observe.ReaderCutOff,
 		cancel:       cancel,
 		wake:         make(chan struct{}, 1),
 		done:         make(chan struct{}),
@@ -371,67 +315,27 @@ func pinDestination(rootFD int, relative string) (*fifoDestination, error) {
 	}, nil
 }
 
-// acquireWriter classifies an unavailable destination without turning an
-// expired open budget into a fatal error for the sink.
-func acquireWriter(ctx context.Context, destination *fifoDestination, deadline time.Time) (int, OpenFailure, error) {
-	failure := OpenBudgetExpired
-	for {
-		if err := ctx.Err(); err != nil {
-			return -1, 0, err
-		}
-		if !time.Now().Before(deadline) {
-			return -1, failure, nil
-		}
-		if err := verifyPinnedName(destination); err != nil {
-			return -1, 0, err
-		}
-		if err := ctx.Err(); err != nil {
-			return -1, 0, err
-		}
-		if !time.Now().Before(deadline) {
-			return -1, failure, nil
-		}
-		fd, err := syscall.Openat(destination.parentFD, destination.basename, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		if err == syscall.ENXIO {
-			failure = OpenWithoutReader
-			if err := ctx.Err(); err != nil {
-				return -1, 0, err
-			}
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				return -1, failure, nil
-			}
-			wait := pollInterval
-			if remaining < wait {
-				wait = remaining
-			}
-			if err := waitContext(ctx, wait); err != nil {
-				return -1, 0, err
-			}
-			continue
-		}
-		if err != nil {
-			return -1, 0, err
-		}
-		var stat syscall.Stat_t
-		if err := syscall.Fstat(fd, &stat); err != nil {
-			_ = syscall.Close(fd)
-			return -1, 0, err
-		}
-		if stat.Mode&syscall.S_IFMT != syscall.S_IFIFO || uint64(stat.Dev) != destination.device || stat.Ino != destination.inode {
-			_ = syscall.Close(fd)
-			return -1, 0, ErrInvalidPaths
-		}
-		if err := ctx.Err(); err != nil {
-			_ = syscall.Close(fd)
-			return -1, 0, err
-		}
-		if !time.Now().Before(deadline) {
-			_ = syscall.Close(fd)
-			return -1, OpenBudgetExpired, nil
-		}
-		return fd, 0, nil
+// openWriter opens destination's pinned FIFO for reading and writing: Linux
+// opens a FIFO that way without waiting, whether or not it has a reader. What
+// it opens is the FIFO that was pinned.
+func openWriter(destination *fifoDestination) (int, error) {
+	if err := verifyPinnedName(destination); err != nil {
+		return -1, err
 	}
+	fd, err := syscall.Openat(destination.parentFD, destination.basename, syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	var stat syscall.Stat_t
+	if err := syscall.Fstat(fd, &stat); err != nil {
+		_ = syscall.Close(fd)
+		return -1, err
+	}
+	if stat.Mode&syscall.S_IFMT != syscall.S_IFIFO || uint64(stat.Dev) != destination.device || stat.Ino != destination.inode {
+		_ = syscall.Close(fd)
+		return -1, ErrInvalidPaths
+	}
+	return fd, nil
 }
 
 func verifyPinnedName(destination *fifoDestination) error {
@@ -448,20 +352,6 @@ func verifyPinnedName(destination *fifoDestination) error {
 		return ErrInvalidPaths
 	}
 	return nil
-}
-
-func waitContext(ctx context.Context, duration time.Duration) error {
-	if duration <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }
 
 func closeDestinations(destinations []*fifoDestination) {
@@ -511,7 +401,7 @@ func (s *linuxSink) write(event LogEvent) error {
 	if event.Level == api.LogStderr {
 		destination = s.stderr
 	}
-	if destination == nil || destination.unavailable || destination.writerFD < 0 {
+	if destination == nil || destination.unavailable {
 		s.stats.RejectedUnavailable++
 		s.carry = addCount(lost, 1)
 		return nil
@@ -667,9 +557,9 @@ func (s *linuxSink) drained() bool {
 // reportFinalDrops writes the last report: the records lost and not yet
 // reported, with those after the last one passed up to the task's last one
 // when Finish knows it. It goes on the first destination that takes it, each
-// tried within its own write budget and by the Finish deadline, so a full or
-// gone reader of one stream never keeps the report from the other. What no
-// destination takes is left unwritten, for the sink's owner to record.
+// tried within its own write budget and by the Finish deadline, so a full FIFO
+// of one stream never keeps the report from the other. What no destination
+// takes is left unwritten, for the sink's owner to record.
 func (s *linuxSink) reportFinalDrops() {
 	s.mu.Lock()
 	lost := addCount(s.unreported, s.carry)
@@ -688,7 +578,7 @@ func (s *linuxSink) reportFinalDrops() {
 		}
 		s.mu.Lock()
 		writerFD := destination.writerFD
-		available := !destination.unavailable && writerFD >= 0
+		available := !destination.unavailable
 		s.mu.Unlock()
 		if !available {
 			continue
@@ -698,16 +588,12 @@ func (s *linuxSink) reportFinalDrops() {
 			budget = limit
 		}
 		if verifyPinnedName(destination) != nil {
-			s.cutOff(destination, false)
+			s.cutOff(destination)
 			continue
 		}
-		err := writeMarker(s.ctx, writerFD, lost, budget)
-		if err == nil {
+		if writeAllNonblocking(s.ctx, writerFD, dropMarker(lost), budget) == nil {
 			lost = 0
 			break
-		}
-		if classifyWriteError(err) == eventReaderGone {
-			s.cutOff(destination, true)
 		}
 	}
 	s.mu.Lock()
@@ -715,8 +601,9 @@ func (s *linuxSink) reportFinalDrops() {
 	s.mu.Unlock()
 }
 
-func writeMarker(ctx context.Context, fd int, lost uint64, deadline time.Time) error {
-	return writeAllNonblocking(ctx, fd, []byte(fmt.Sprintf("[runv8] dropped=%d\n", lost)), deadline)
+// dropMarker is the report of lost records in the log.
+func dropMarker(lost uint64) []byte {
+	return []byte(fmt.Sprintf("[runv8] dropped=%d\n", lost))
 }
 
 // endDrain marks the sink closed and releases the writer context once the
@@ -724,7 +611,7 @@ func writeMarker(ctx context.Context, fd int, lost uint64, deadline time.Time) e
 func (s *linuxSink) endDrain() {
 	s.mu.Lock()
 	s.closed = true
-	// Whatever was lost and not reported by now no log took.
+	// Whatever was lost and not reported by now no FIFO took.
 	lost := addCount(s.carry, s.unreported)
 	if s.lastKnown && s.last > s.passed {
 		lost = addCount(lost, s.last-s.passed)
@@ -762,7 +649,9 @@ func (s *linuxSink) cancelQueued() {
 }
 
 // deliver writes the line, after the report of lost records just before it
-// when lost is not zero; reported says the report was written.
+// when lost is not zero; reported says the report was written. A report and a
+// line that fit one atomic write go together, so the FIFO takes both or
+// neither.
 func (s *linuxSink) deliver(event *queuedEvent, lost uint64) (eventResult, bool) {
 	reported := lost == 0
 	if err := s.ctx.Err(); err != nil {
@@ -773,7 +662,7 @@ func (s *linuxSink) deliver(event *queuedEvent, lost uint64) (eventResult, bool)
 		return eventUnavailable, reported
 	}
 	s.mu.Lock()
-	if destination.unavailable || destination.writerFD < 0 {
+	if destination.unavailable {
 		s.mu.Unlock()
 		return eventUnavailable, reported
 	}
@@ -796,14 +685,19 @@ func (s *linuxSink) deliver(event *queuedEvent, lost uint64) (eventResult, bool)
 			deadline = lineDeadline
 		}
 	}
+	content := event.message
 	if !reported {
-		if err := verifyPinnedName(destination); err != nil {
-			return eventUnavailable, false
+		if marker := dropMarker(lost); len(marker)+len(content) <= pipeAtomicBytes {
+			content = append(marker, content...)
+		} else {
+			if err := verifyPinnedName(destination); err != nil {
+				return eventUnavailable, false
+			}
+			if err := writeAllNonblocking(s.ctx, writerFD, marker, deadline); err != nil {
+				return classifyWriteError(err), false
+			}
+			reported = true
 		}
-		if err := writeMarker(s.ctx, writerFD, lost, deadline); err != nil {
-			return classifyWriteError(err), false
-		}
-		reported = true
 	}
 	if err := s.ctx.Err(); err != nil {
 		return eventCanceled, reported
@@ -811,18 +705,15 @@ func (s *linuxSink) deliver(event *queuedEvent, lost uint64) (eventResult, bool)
 	if err := verifyPinnedName(destination); err != nil {
 		return eventUnavailable, reported
 	}
-	if err := writeAllNonblocking(s.ctx, writerFD, event.message, deadline); err != nil {
+	if err := writeAllNonblocking(s.ctx, writerFD, content, deadline); err != nil {
 		return classifyWriteError(err), reported
 	}
-	return eventWritten, reported
+	return eventWritten, true
 }
 
 func classifyWriteError(err error) eventResult {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return eventCanceled
-	}
-	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.ENODEV) {
-		return eventReaderGone
 	}
 	return eventWriteFailed
 }
@@ -905,7 +796,7 @@ func (s *linuxSink) recordResult(event *queuedEvent, result eventResult) {
 	switch result {
 	case eventWritten:
 		s.stats.Written++
-	case eventUnavailable, eventReaderGone:
+	case eventUnavailable:
 		s.stats.DroppedUnavailable++
 	case eventWriteFailed:
 		s.stats.DroppedWrite++
@@ -913,14 +804,14 @@ func (s *linuxSink) recordResult(event *queuedEvent, result eventResult) {
 		s.stats.DroppedCanceled++
 	}
 	s.mu.Unlock()
-	if result == eventUnavailable || result == eventReaderGone {
-		s.cutOff(event.destination, result == eventReaderGone)
+	if result == eventUnavailable {
+		s.cutOff(event.destination)
 	}
 }
 
 // cutOff makes destination unavailable for good: nothing more is written to
-// it, report or line.
-func (s *linuxSink) cutOff(destination *fifoDestination, readerGone bool) {
+// it, report or line. It is done once its name is no longer the pinned FIFO.
+func (s *linuxSink) cutOff(destination *fifoDestination) {
 	s.mu.Lock()
 	destination.unavailable = true
 	closeFD := destination.writerFD
@@ -928,16 +819,6 @@ func (s *linuxSink) cutOff(destination *fifoDestination, readerGone bool) {
 	s.mu.Unlock()
 	if closeFD >= 0 {
 		_ = syscall.Close(closeFD)
-		if readerGone && s.readerCutOff != nil {
-			stream := "stdout"
-			if destination == s.stderr {
-				stream = "stderr"
-				if destination == s.stdout {
-					stream = "both"
-				}
-			}
-			s.readerCutOff(stream)
-		}
 	}
 }
 

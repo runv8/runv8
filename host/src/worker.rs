@@ -9,14 +9,29 @@ use std::time::{Duration, Instant};
 
 use crate::deadline::{DeadlineRegistry, DeadlineToken, ExecutionOutcome, ExecutionStartGate};
 use crate::diag_log::{CompletedInvoke, Emitter, IsolateEvent};
+use crate::json::{NotJson, Unsent};
 use crate::module;
+use crate::reason;
 use crate::{DestroyAck, DestroyCause, DestroyExecutionKind, EngineError, TaskKey};
+
+/// What a `TryCatch` caught of the task's. A terminated execution threw nothing of its own.
+macro_rules! caught {
+    ($try_catch:ident) => {
+        if $try_catch.has_terminated() {
+            None
+        } else {
+            $try_catch
+                .exception()
+                .map(|value| (value, $try_catch.message()))
+        }
+    };
+}
 
 static V8_INITIALIZED: OnceLock<()> = OnceLock::new();
 
 const MAX_CONSOLE_RECORDS: usize = 64;
 const MAX_CONSOLE_BYTES: usize = 8 * 1024;
-const MAX_CONSOLE_RECORD_BYTES: usize = 1024;
+pub(crate) const MAX_CONSOLE_RECORD_BYTES: usize = 1024;
 const MAX_CONSOLE_ARGUMENTS: usize = 32;
 /// What one task may log, over time: a sustained rate, and what may go at once
 /// after a quiet while. A record beyond it is dropped like one beyond a call's
@@ -366,8 +381,14 @@ impl Worker {
         let entry_cpu_ns = thread_cpu_ns();
         module::reset_dynamic_import_marker();
         self.begin_call_state(key, deadline);
+        let mut failure = None;
         let result = slot.create_empty_context().and_then(|_| {
-            slot.initialize_module(module.code_utf8.as_bytes(), &module.env, deadline)
+            slot.initialize_module(
+                module.code_utf8.as_bytes(),
+                &module.env,
+                deadline,
+                &mut failure,
+            )
         });
         let completion_observed_at = Instant::now();
         let cpu_used_ns = cpu_since(entry_cpu_ns);
@@ -382,6 +403,9 @@ impl Worker {
                 }
                 Err(error) => {
                     drop(slot);
+                    if let Some(line) = failure {
+                        record_failure(line);
+                    }
                     self.collect_call_logs(key);
                     self.record_terminal_ack(
                         key,
@@ -559,10 +583,12 @@ impl Worker {
         module::reset_dynamic_import_marker();
         self.begin_call_state(key, deadline);
         let mut exception_class = CompletedInvoke::Exception;
+        let mut failure = None;
         let result = self.tasks.get_mut(key).expect("task checked above").invoke(
             input,
             deadline,
             &mut exception_class,
+            &mut failure,
         );
         let completion_observed_at = Instant::now();
         let cpu_used_ns = cpu_since(entry_cpu_ns);
@@ -578,6 +604,12 @@ impl Worker {
             class,
             completion_observed_at.saturating_duration_since(entry_time),
         );
+        // A call that was stopped did not fail by what it threw or returned.
+        if outcome == ExecutionOutcome::Completed
+            && let Some(line) = failure
+        {
+            record_failure(line);
+        }
         self.collect_call_logs(key);
         match outcome {
             ExecutionOutcome::Completed => {
@@ -1043,6 +1075,7 @@ impl IsolateSlot {
         module_bytes: &[u8],
         env: &Option<HashMap<String, String>>,
         deadline: Instant,
+        failure: &mut Option<String>,
     ) -> Result<(), EngineError> {
         check_operation_deadline(deadline)?;
         let isolate = self.isolate.as_mut().ok_or(EngineError::UnknownTask)?;
@@ -1072,7 +1105,14 @@ impl IsolateSlot {
         } else {
             None
         };
-        let (module, handle) = module::compile(try_catch, module_bytes)?;
+        let (module, handle) = match module::compile(try_catch, module_bytes) {
+            Ok(loaded) => loaded,
+            Err((error, why)) => {
+                let caught = caught!(try_catch);
+                *failure = reason::not_loaded(try_catch, deadline, why, caught);
+                return Err(error);
+            }
+        };
         check_operation_deadline(deadline)?;
         if let Some(env_object) = env_object
             && accepts_environment(try_catch, handle)?
@@ -1089,6 +1129,7 @@ impl IsolateSlot {
         input: &[u8],
         deadline: Instant,
         exception_class: &mut CompletedInvoke,
+        failure: &mut Option<String>,
     ) -> Result<Vec<u8>, EngineError> {
         check_operation_deadline(deadline)?;
         let isolate = self.isolate.as_mut().ok_or(EngineError::UnknownTask)?;
@@ -1124,21 +1165,41 @@ impl IsolateSlot {
             {
                 *exception_class = CompletedInvoke::SyntaxError;
             }
+            let caught = caught!(try_catch);
+            *failure = reason::thrown(try_catch, deadline, reason::THREW, caught);
             return Err(EngineError::JsException);
         };
+        let imported = || reason::fixed(reason::FAILED, module::DYNAMIC_IMPORT);
         if module::dynamic_import_was_rejected() {
+            *failure = Some(imported());
             return Err(EngineError::UnsupportedImport);
         }
         check_operation_deadline(deadline)?;
         if output.is_promise() {
+            *failure = Some(reason::fixed(reason::NOT_JSON, NotJson::Promise.why()));
             return Err(EngineError::UnsupportedAsync);
         }
         let serialized =
             crate::json::serialize_output(try_catch, output, reflect_own_keys, deadline);
         if module::dynamic_import_was_rejected() {
+            *failure = Some(imported());
             return Err(EngineError::UnsupportedImport);
         }
-        serialized
+        serialized.map_err(|unsent| {
+            *failure = match &unsent {
+                Unsent::NotJson(why) => Some(reason::fixed(reason::NOT_JSON, why.why())),
+                Unsent::Failed(EngineError::TooLarge) => {
+                    Some(reason::fixed(reason::NOT_JSON, "larger than 1 MiB"))
+                }
+                // A `toJSON`, a getter or a trap threw.
+                Unsent::Failed(EngineError::JsException) => {
+                    let caught = caught!(try_catch);
+                    reason::thrown(try_catch, deadline, reason::THREW, caught)
+                }
+                Unsent::Failed(_) => None,
+            };
+            unsent.into_error()
+        })
     }
 }
 
@@ -1177,15 +1238,9 @@ fn record_console(
     args: v8::FunctionCallbackArguments,
     level: &'static str,
 ) {
-    // Every record is numbered when it is written, kept or not. One that
-    // cannot be kept is not formatted either: the gap in the numbers is the
-    // whole of its report.
-    let Some(seq) = CURRENT_CALL.with(|current| {
-        let mut current = current.borrow_mut();
-        let state = current.as_mut()?;
-        state.seq = state.seq.saturating_add(1);
-        state.admits().then_some(state.seq)
-    }) else {
+    // One that cannot be kept is not formatted either: the gap in the
+    // numbers is the whole of its report.
+    let Some(seq) = number_record() else {
         return;
     };
 
@@ -1203,6 +1258,30 @@ fn record_console(
         push_bounded(&mut message, " …", MAX_CONSOLE_RECORD_BYTES);
     }
 
+    keep_record(level, seq, message);
+}
+
+/// Adds the Host's line on why the call failed, numbered and bounded as a
+/// `console.error` of the task's would be.
+fn record_failure(line: String) {
+    if let Some(seq) = number_record() {
+        keep_record("stderr", seq, line);
+    }
+}
+
+/// Numbers the call's next console record. Every record is numbered when it is
+/// written, kept or not; the number is returned if the call may still keep it.
+fn number_record() -> Option<u64> {
+    CURRENT_CALL.with(|current| {
+        let mut current = current.borrow_mut();
+        let state = current.as_mut()?;
+        state.seq = state.seq.saturating_add(1);
+        state.admits().then_some(state.seq)
+    })
+}
+
+/// Keeps a numbered record, if the call still can.
+fn keep_record(level: &'static str, seq: u64, message: String) {
     CURRENT_CALL.with(|current| {
         let mut current = current.borrow_mut();
         let Some(state) = current.as_mut() else {
@@ -1246,7 +1325,7 @@ fn console_value(scope: &v8::PinScope<'_, '_>, value: v8::Local<v8::Value>) -> S
     string.to_rust_string_lossy(scope)
 }
 
-fn push_bounded(target: &mut String, value: &str, limit: usize) {
+pub(crate) fn push_bounded(target: &mut String, value: &str, limit: usize) {
     for ch in value.chars() {
         let width = ch.len_utf8();
         if width > limit.saturating_sub(target.len()) {
