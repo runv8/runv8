@@ -637,7 +637,7 @@ func endManagedTaskService(ctx context.Context, service *Service, listener *net.
 			_ = service.close()
 			return err
 		}
-		if err := server.Shutdown(shutdownCtx); err != nil {
+		if err := drainServer(shutdownCtx, server); err != nil {
 			_ = server.Close()
 		}
 		cancel()
@@ -727,7 +727,7 @@ func shutdownAfterManagerLoss(service *Service, listener *net.UnixListener, serv
 	if err := closeTaskServiceListener(ctx, service, listener, nil); err != nil {
 		return err
 	}
-	if err := server.Shutdown(ctx); err != nil {
+	if err := drainServer(ctx, server); err != nil {
 		_ = server.Close()
 	}
 	return nil
@@ -890,11 +890,11 @@ func retireOwnSocket(service *Service, listener *net.UnixListener, bound socketI
 			return err
 		}
 	}
-	// Serve keeps the listener registered until it has left its Accept loop,
-	// so Shutdown can close the listener closed above a second time and
-	// report net.ErrClosed. Shutdown returns a listener close error only after
-	// the connections drained; a drain that misses the deadline still fails.
-	if err := server.Shutdown(ctx); err != nil && !errors.Is(err, net.ErrClosed) {
+	// The listener was closed above, and Serve was given it as a
+	// taskServiceListener, so Shutdown has no error of closing it to report;
+	// net.ErrClosed would only say again that it is closed. A drain that misses
+	// the deadline fails.
+	if err := drainServer(ctx, server); err != nil && !errors.Is(err, net.ErrClosed) {
 		return err
 	}
 	return nil

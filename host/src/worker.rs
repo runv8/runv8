@@ -513,9 +513,12 @@ impl Worker {
             .get(key)
             .ok_or(EngineError::UnknownTask)?
             .isolate_handle()?;
+        // A call starts only with its whole time left before its caller's
+        // deadline: cut short by it, the call would end the task, and the
+        // calls waiting behind it, because this one had waited.
         let entry_time = Instant::now();
-        let deadline = operation_deadline(entry_time, caller_deadline);
-        if entry_time >= deadline {
+        let deadline = entry_time + OPERATION_LIMIT;
+        if deadline > caller_deadline {
             return Err(EngineError::QueueDeadlineExceeded);
         }
         let registry = DeadlineRegistry::global();
@@ -1203,9 +1206,13 @@ impl IsolateSlot {
     }
 }
 
+/// How long one Initialize or one Invoke may run.
+const OPERATION_LIMIT: Duration = Duration::from_secs(1);
+
+/// An Initialize's deadline: its time, cut short by its caller's deadline.
 fn operation_deadline(entry: Instant, caller: Instant) -> Instant {
     entry
-        .checked_add(Duration::from_secs(1))
+        .checked_add(OPERATION_LIMIT)
         .map_or(caller, |private| caller.min(private))
 }
 
@@ -1685,6 +1692,37 @@ mod tests {
                 assert_eq!(call_after_a_collection(&mut task), r#""let go""#, "{name}");
             });
         }
+    }
+
+    /// A call starts only if its whole second is left before its caller's
+    /// deadline: one with less is refused unrun, and the task stays.
+    #[test]
+    fn a_call_starts_only_with_its_whole_time_left() {
+        on_v8_thread(|| {
+            let mut task = Task::initialize(
+                "let runs = 0;
+                 export function handle() {
+                     runs += 1;
+                     const end = Date.now() + 400;
+                     while (Date.now() < end);
+                     return runs;
+                 }"
+                .to_owned(),
+            );
+            for left in [Duration::ZERO, Duration::from_millis(200), Duration::from_millis(900)] {
+                let gate = ExecutionStartGate::new();
+                let refused = task.worker.prepare_gated_invoke_entry(
+                    &task.key,
+                    Instant::now() + left,
+                    1,
+                    &gate,
+                );
+                assert!(matches!(refused, Err(EngineError::QueueDeadlineExceeded)), "{left:?}");
+            }
+            assert!(task.worker.take_destroy_acks().expect("receipts").is_empty());
+            let first = task.call(Duration::from_millis(1100)).expect("the call runs");
+            assert_eq!(first, b"1");
+        });
     }
 
     /// Letting go of what `WeakRef`s hold runs none of the task's microtasks.

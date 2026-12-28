@@ -1674,7 +1674,7 @@ func (m *Manager) abortedFrontEvidence(sandbox string, front FrontIdentity) (rol
 
 func (m *Manager) finalizeTaskLocked(task *taskRecord) error {
 	if prior, exists := m.tombstones[task.Key]; exists && !sameTombstoneTaskOutcome(prior, tombstoneForTask(task)) {
-		m.poisonLocked()
+		m.poisonLocked("finalize_failed", "finalized", ErrCorrupt)
 		m.closeGroupForTaskLocked(task, "finalize_failed")
 		return ErrCorrupt
 	}
@@ -1694,13 +1694,13 @@ func (m *Manager) finalizeTaskLocked(task *taskRecord) error {
 	}
 	rowOwner := m.ownerRows[task.Key.Generation.OwnerSession]
 	if rowOwner == nil {
-		m.poisonLocked()
+		m.poisonLocked("finalize_failed", "finalized", ErrCorrupt)
 		m.closeGroupForTaskLocked(task, "finalize_failed")
 		return ErrManagerNotReady
 	}
 	newHighWater, highWaterErr := m.finalizedHighWaterLocked(rowOwner)
 	if highWaterErr != nil {
-		m.poisonLocked()
+		m.poisonLocked("finalize_failed", "finalized", highWaterErr)
 		m.closeGroupForTaskLocked(task, "finalize_failed")
 		return highWaterErr
 	}
@@ -2045,7 +2045,12 @@ func (m *Manager) finishCreateLocked(task *taskRecord, err error) {
 
 // poisonLocked marks the Manager poisoned. Every caller waiting for its
 // record (a Create, a Start) is woken and fails, as on the Manager's close.
-func (m *Manager) poisonLocked() {
+// The first call records why (manager.admission_closed): reason and err say
+// what was wrong, stage where it was found.
+func (m *Manager) poisonLocked(reason, stage string, err error) {
+	if !m.poisoned {
+		m.logAdmissionClosedLocked(reason, stage, err)
+	}
 	m.poisoned = true
 	m.wakeAwaitedLocked(nil)
 }

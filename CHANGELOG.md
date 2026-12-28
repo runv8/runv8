@@ -12,8 +12,23 @@ breaks compatibility, is a minor release (0.2.0, for example).
 
 ### Fixed
 
+- After a Gateway was restarted with `systemctl restart`, new Pods of that Gateway were refused
+  for as long as it kept running, and if the restarted Gateway then ended with its unit `failed`,
+  they stayed refused until the unit was reset. Placement on that Gateway now works again after a
+  restart: if the placement Manager recorded an earlier run as ready but not its end, it stops the
+  restarted Gateway and starts it once more when it next places a Pod there.
+- Removing a Pod's sandbox could now and then take about 200 ms longer than usual, and during that
+  time new Pods and containers that would share a Host with it were refused and had to be tried
+  again. The sandbox's task service now checks more often whether its connections have drained.
+- A Host whose Manager ended just after starting it, before connecting to it, stayed running and
+  kept its memory; a dedicated Host could remain next to its replacement. When the Manager ends
+  before both of its connections to a Host it started are made, the Host now ends too, after
+  waiting about 30 seconds for the missing ones.
 - When the deletion of a Pod's sandbox that had not been started ran out of time while the
   sandbox was stopping, later deletions of it were refused. A later deletion now completes it.
+- A start of the single Manager or of `runv8-dedicated` could be reported as done at once, before
+  the Manager was listening and even when it then failed, because of the socket file that an
+  earlier run had left. The file is now removed before the Manager starts.
 - The Manager now closes a connection to its socket that does not send a complete request within
   10 seconds. Before, 256 such connections blocked further requests on that socket, such as the
   ones that start Pods.
@@ -56,6 +71,11 @@ breaks compatibility, is a minor release (0.2.0, for example).
   that created or dereferenced the `WeakRef` has ended. Before, such objects stayed in memory
   for as long as the container ran, and enough of them used up its heap, which ended the Host
   process.
+- A call that had waited behind other calls is no longer started with too little of its request's
+  5 seconds left to finish. If the request's time ended while the call ran, the container exited
+  with code 1 and the requests waiting behind it failed. A call is now started only if its full
+  1 second is left; otherwise it is not run and the container keeps running. The request is then
+  answered 504, or 502 if its 5 seconds end just before the refusal arrives.
 - A Manager or Gateway that stops now also stops the HTTP entrances it runs and waits for them, for
   a second at most. Before, they went on accepting requests until the process exited.
 - The program containerd runs to start a Pod or container waited for the Manager or a Gateway until
@@ -100,6 +120,13 @@ breaks compatibility, is a minor release (0.2.0, for example).
 - `install.sh` now says at the end when k3s has to be restarted, with the command; later runs ask
   again as long as the running k3s does not have the installed settings. A successful run also
   says when no restart is needed.
+- The installation guide says how to tell that a Manager or a Gateway has stopped taking Pods,
+  which service to stop or restart, and which Pods have their containers recreated.
+- The README has a Quick start from a fresh machine to a first answer from the example,
+  including how to fetch and check the rusty_v8 archive the build needs.
+- A Manager or Gateway that stops taking work because its records no longer agree had no log
+  record that says so. It now writes `manager.admission_closed` once, with what was wrong,
+  subject to the log's limits.
 - The Manager's log now counts the cgroup trees of the previous run that the Manager listed at
   start: those removed (`cgroup.empty_confirmed`) and those still populated
   (`cgroup.not_empty`), with reason `start_empty`. A count of zero is not logged.

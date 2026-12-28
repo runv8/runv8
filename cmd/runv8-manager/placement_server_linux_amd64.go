@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -90,38 +93,87 @@ func (h *placementHandler) lockGateway(ctx context.Context, id string) (gatewayL
 	return unlock, nil
 }
 
+// gatewayUnits is what selecting a Gateway asks of systemd.
+type gatewayUnits interface {
+	read(ctx context.Context, id string) (placement.GatewayUnitObservation, error)
+	start(ctx context.Context, id string) error
+	stop(ctx context.Context, id string) error
+}
+
+type systemdGatewayUnits struct{ conn *systemd.Conn }
+
+func (u systemdGatewayUnits) read(ctx context.Context, id string) (placement.GatewayUnitObservation, error) {
+	return placement.ReadGatewayUnit(ctx, u.conn, id)
+}
+
+func (u systemdGatewayUnits) start(ctx context.Context, id string) error {
+	_, _, _, _, err := placement.StartGatewayUnit(ctx, u.conn, id)
+	return err
+}
+
+func (u systemdGatewayUnits) stop(ctx context.Context, id string) error {
+	return placement.StopGatewayUnit(ctx, u.conn, id)
+}
+
 func (h *placementHandler) selectGateway(ctx context.Context, id string) (gatewayIdentity, error) {
 	conn, err := systemd.NewSystemConnectionContext(ctx)
 	if err != nil {
 		return gatewayIdentity{}, err
 	}
 	defer conn.Close()
+	return h.selectGatewayUnit(ctx, systemdGatewayUnits{conn}, id)
+}
+
+// selectGatewayUnit is selectGateway over units. The caller holds lockGateway of
+// the instance.
+func (h *placementHandler) selectGatewayUnit(ctx context.Context, units gatewayUnits, id string) (gatewayIdentity, error) {
 	previous, err := placement.LoadGatewayReady(h.assignmentsDir, h.runtimeDir, id)
 	if err != nil && !errors.Is(err, unix.ENOENT) {
 		return gatewayIdentity{}, err
 	}
 	hasPrevious := err == nil
-	observation, err := placement.ReadGatewayUnit(ctx, conn, id)
+	observation, err := units.read(ctx, id)
 	if err != nil {
 		var dbusErr dbus.Error
 		if hasPrevious || !errors.As(err, &dbusErr) || dbusErr.Name != "org.freedesktop.systemd1.NoSuchUnit" {
 			return gatewayIdentity{}, err
 		}
-		if _, _, _, _, err := placement.StartGatewayUnit(ctx, conn, id); err != nil {
+		if err := units.start(ctx, id); err != nil {
 			return gatewayIdentity{}, err
 		}
-		observation, err = placement.ReadGatewayUnit(ctx, conn, id)
+		observation, err = units.read(ctx, id)
 		if err != nil {
 			return gatewayIdentity{}, err
 		}
 	}
-	if observation.Running {
-		if hasPrevious && previous != observation.InvocationID {
-			if err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, id, previous); err != nil {
+	if observation.Running && hasPrevious && previous != observation.InvocationID {
+		err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, id, previous)
+		switch {
+		case errors.Is(err, unix.ENOENT):
+			// The end of previous was not seen, as after `systemctl restart`, and
+			// the cgroup of the running invocation hides whether anything of
+			// previous is left. The running one was never recorded as ready, so no
+			// sandbox of these records is its own. Once it is shown to take sandboxes
+			// from these records only, it is stopped, and the stopped unit is taken
+			// below like any other.
+			if err := h.gatewayTakesFromHere(observation); err != nil {
 				return gatewayIdentity{}, err
 			}
+			if err := units.stop(ctx, id); err != nil {
+				return gatewayIdentity{}, err
+			}
+			observation, err = units.read(ctx, id)
+			if err != nil {
+				return gatewayIdentity{}, err
+			}
+			if observation.Running {
+				return gatewayIdentity{}, errors.New("gateway unit was started again")
+			}
+		case err != nil:
+			return gatewayIdentity{}, err
 		}
-	} else {
+	}
+	if !observation.Running {
 		if observation.ActiveState != "inactive" && observation.ActiveState != "failed" {
 			return gatewayIdentity{}, fmt.Errorf("gateway unit state is uncertain")
 		}
@@ -133,10 +185,10 @@ func (h *placementHandler) selectGateway(ctx context.Context, id string) (gatewa
 				return gatewayIdentity{}, err
 			}
 		}
-		if _, _, _, _, err := placement.StartGatewayUnit(ctx, conn, id); err != nil {
+		if err := units.start(ctx, id); err != nil {
 			return gatewayIdentity{}, err
 		}
-		observation, err = placement.ReadGatewayUnit(ctx, conn, id)
+		observation, err = units.read(ctx, id)
 		if err != nil || !observation.Running {
 			return gatewayIdentity{}, fmt.Errorf("gateway running observation unavailable: %v", err)
 		}
@@ -148,6 +200,50 @@ func (h *placementHandler) selectGateway(ctx context.Context, id string) (gatewa
 		return gatewayIdentity{}, err
 	}
 	return gatewayIdentity{observation.Name, observation.MainPID, observation.ControlGroup, observation.InvocationID}, nil
+}
+
+// gatewayTakesFromHere shows that the running invocation of a gateway unit takes
+// its sandboxes from the assignments directory of this Manager. A unit's name is
+// the same for every placement Manager; that directory holds both the ready
+// record, written before an invocation is given its first sandbox, and the
+// assignments, without which a Gateway takes none. The environment read is the
+// main process's own, which stands for that run even after the unit file
+// changed; INVOCATION_ID in the same read shows that the process is of the
+// observed invocation. The directory is compared as the process sees it: in
+// another mount namespace the same path can be another directory.
+func (h *placementHandler) gatewayTakesFromHere(observation placement.GatewayUnitObservation) error {
+	process := filepath.Join("/proc", strconv.FormatUint(uint64(observation.MainPID), 10))
+	data, err := os.ReadFile(filepath.Join(process, "environ"))
+	if err != nil {
+		return fmt.Errorf("read gateway environment: %w", err)
+	}
+	var invocation, directory []string
+	for _, entry := range strings.Split(string(data), "\x00") {
+		switch name, value, _ := strings.Cut(entry, "="); name {
+		case "INVOCATION_ID":
+			invocation = append(invocation, value)
+		case "RUNV8_GATEWAY_PLACEMENT_DIR":
+			directory = append(directory, value)
+		}
+	}
+	if !slices.Equal(invocation, []string{hex.EncodeToString(observation.InvocationID[:])}) {
+		return errors.New("gateway process is not shown to be of the observed invocation")
+	}
+	if len(directory) != 1 || !filepath.IsAbs(directory[0]) {
+		return errors.New("gateway does not show where it takes its sandboxes from")
+	}
+	theirs, err := os.Stat(filepath.Join(process, "root", directory[0], "assignments"))
+	if err != nil {
+		return fmt.Errorf("read gateway assignments directory: %w", err)
+	}
+	ours, err := os.Stat(h.assignmentsDir)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(theirs, ours) {
+		return errors.New("gateway takes its sandboxes from another placement Manager")
+	}
+	return nil
 }
 
 // confirmGatewayStopped is the one place a gateway invocation's end is proven.
@@ -164,8 +260,8 @@ func (h *placementHandler) confirmGatewayStopped(instance string, old, ready [16
 	if observation.Running {
 		return errors.New("gateway invocation is still running")
 	}
-	// Storing the proof checks that the unit is stopped and that a non-zero
-	// invocation it reports is old.
+	// Storing the proof checks that the unit is stopped, and takes a unit that
+	// reports another invocation than old only when old is the recorded one.
 	if observation.InvocationID == [16]byte{} && !(hasReady && ready == old) {
 		return fmt.Errorf("gateway stop of the old invocation is not shown: %w", err)
 	}

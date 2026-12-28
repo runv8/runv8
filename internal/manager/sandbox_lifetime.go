@@ -57,7 +57,7 @@ func (m *Manager) ensureSandboxIncarnationLocked(sandbox, family string) (uint64
 		return prior.row.Incarnation, nil
 	}
 	if m.sandboxHighWater == math.MaxUint64 {
-		m.poisonLocked()
+		m.poisonLocked("resource_exhausted", "reserve", ErrResourceExhausted)
 		return 0, ErrResourceExhausted
 	}
 	next := m.sandboxHighWater + 1

@@ -93,7 +93,7 @@ func (m *Manager) recordDeleteRequestLocked(target deleteTarget, source deleteSo
 	prior, exists := m.deleteRequests[target.key]
 	if exists {
 		if prior.SandboxID != target.sandbox || prior.SandboxIncarnation != target.incarnation || target.identity == nil || prior.BundleIdentity != *target.identity {
-			m.poisonLocked()
+			m.poisonLocked("record_corrupt", "intent_recorded", ErrCorrupt)
 			return prior, ErrCorrupt
 		}
 		if (source != deleteSourceCLI || prior.Source == deleteSourceCLI) && (!taskServiceLoss || prior.TaskServiceLoss) {
@@ -299,7 +299,7 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 			owner.expired = true
 			row := m.ownerRows[owner.session]
 			if row == nil {
-				m.poisonLocked()
+				m.poisonLocked("record_corrupt", "received", ErrCorrupt)
 				return nil, nil, ErrCorrupt
 			}
 			row.Expired = true

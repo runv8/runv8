@@ -30,14 +30,18 @@ func gatewayStopEvidenceName(instance string, invocation [16]byte) (string, []by
 // The caller must hold exclusion for this unit against starts and other lifecycle
 // changes, and supply the previously known invocation, not infer it from the
 // stopped observation. A zero observation invocation is allowed because systemd
-// may clear it. Exclusion must cover observation, confirmation, and publication.
-// A sync failure after publication leaves the record in place; retry is safe.
+// may clear it. Another invocation is allowed only when the supplied one is the
+// one recorded as ready: that one was seen running, so the one the unit reports
+// now is later (systemd begins it only once the earlier one has stopped), and the
+// cgroup that both ran in is empty. Exclusion must cover observation,
+// confirmation, and publication. A sync failure after publication leaves the
+// record in place; retry is safe.
 func StoreGatewayStopEvidence(path, root, instance string, invocation [16]byte, observation GatewayUnitObservation) error {
 	name, data, err := gatewayStopEvidenceName(instance, invocation)
 	if err != nil {
 		return err
 	}
-	if observation.Name != "runv8-gw@"+instance+".service" || (observation.InvocationID != [16]byte{} && observation.InvocationID != invocation) {
+	if observation.Name != "runv8-gw@"+instance+".service" {
 		return fmt.Errorf("gateway observation identity mismatch: %w", unix.EINVAL)
 	}
 	if err := ConfirmGatewayUnitStopped(observation); err != nil {
@@ -51,6 +55,15 @@ func StoreGatewayStopEvidence(path, root, instance string, invocation [16]byte, 
 		return err
 	}
 	defer unix.Close(dir)
+	if observation.InvocationID != [16]byte{} && observation.InvocationID != invocation {
+		readyName, id, err := gatewayReadyName(instance)
+		if err != nil {
+			return err
+		}
+		if ready, err := loadGatewayReady(dir, readyName, id, false); err != nil || ready != invocation {
+			return fmt.Errorf("gateway observation identity mismatch: %w", unix.EINVAL)
+		}
+	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err

@@ -4,6 +4,9 @@
 set -eu
 S=/sys/fs/cgroup/system.slice/runv8-manager.service
 install -d -m 0700 -o root -g root /run/runv8
+# A Manager that did not stop cleanly leaves its socket file, and the unit's ExecStartPost takes
+# the file as the sign that the Manager has started: remove it, so only this start's can be there.
+rm -f /run/runv8/manager.sock
 # The Manager reads its policy only from below its runtime directory.
 install -m 0600 /etc/runv8/policy.json /run/runv8/policy.json
 # containerd creates these on first use; the Manager needs them to exist when it starts.

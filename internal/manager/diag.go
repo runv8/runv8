@@ -526,6 +526,15 @@ func (m *Manager) fenceGroupLocked(group, reason, scope string, subject groupDou
 	m.emitLocked(r)
 }
 
+// logAdmissionClosedLocked writes manager.admission_closed (poisonLocked).
+func (m *Manager) logAdmissionClosedLocked(reason, stage string, err error) {
+	r := diag.New(diag.LevelError, diag.EventManagerAdmissionClosed)
+	r.Result, r.Reason, r.Scope, r.Next = diag.ResultRefused, reason, diag.ScopeProcess, diag.NextOperator
+	r.Str(diag.FieldStage, stage)
+	diag.Classify(err, managerSentinels...).Apply(&r)
+	m.emitLocked(r)
+}
+
 // groupWaitsForHostLocked reports whether group's close still names a Host
 // incarnation whose end is not gone.
 func (m *Manager) groupWaitsForHostLocked(group string) bool {
