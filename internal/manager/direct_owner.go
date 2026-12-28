@@ -138,39 +138,16 @@ func (s *IPCServer) newDirectOwner(ctx context.Context, sandboxID string) (*Dire
 		registered: make(chan struct{}), drained: make(chan struct{}), done: make(chan struct{}),
 		sandbox: sandboxID, inflight: 1, logs: logbuf.New[api.TaskKey](directLogLimits),
 	}
-	if err := s.lockServerContext(ctx); err != nil {
-		cancel()
-		return nil, err
-	}
+	s.stopMu.Lock()
 	if s.closed || s.ctx.Err() != nil {
-		s.mu.Unlock()
+		s.stopMu.Unlock()
 		cancel()
 		return nil, net.ErrClosed
 	}
 	s.wg.Add(1)
 	s.activeConns[h] = struct{}{}
-	s.mu.Unlock()
+	s.stopMu.Unlock()
 	return h, nil
-}
-
-// lockServerContext takes IPCServer.mu unless the caller ends first: another
-// registration can hold it while it waits for Manager.mu.
-func (s *IPCServer) lockServerContext(ctx context.Context) error {
-	for {
-		if err := callerEnded(ctx); err != nil {
-			return err
-		}
-		if s.mu.TryLock() {
-			return nil
-		}
-		timer := time.NewTimer(time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
 }
 
 // refuseRetiringSandbox refuses a registration for a sandbox whose retirement
@@ -559,9 +536,9 @@ func (h *DirectOwner) unregister() {
 		s.mu.Unlock()
 	}
 	<-h.drained
-	s.mu.Lock()
+	s.stopMu.Lock()
 	delete(s.activeConns, h)
-	s.mu.Unlock()
+	s.stopMu.Unlock()
 	close(h.done)
 }
 

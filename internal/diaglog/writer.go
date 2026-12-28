@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	// QueueCap is the queue bound; ReservedSlots of it are kept for WARN and
-	// ERROR.
+	// QueueCap is the queue bound; ReservedSlots of it are kept for WARN,
+	// ERROR and group.fence_cleared.
 	QueueCap      = 64
 	ReservedSlots = 16
 	// SummaryInterval is the least time between two diag.dropped records.
@@ -34,7 +34,7 @@ const (
 // Rates are the token bucket settings of one process.
 type Rates struct {
 	Rate, Burst                 float64 // INFO, WARN and ERROR
-	ReservedRate, ReservedBurst float64 // WARN, ERROR and Task service summaries
+	ReservedRate, ReservedBurst float64 // WARN, ERROR, group reopenings and Task service summaries
 	DebugRate, DebugBurst       float64
 }
 
@@ -163,7 +163,9 @@ func (w *Writer) Emit(r diag.Record) {
 	now := time.Now()
 	w.stats.Emitted[r.Level]++
 	taskServiceSummary := r.Level == diag.LevelInfo && r.Event == diag.EventTaskServiceSummary && w.header.Component == diag.ComponentTaskService
-	urgent := r.Level >= diag.LevelWarn
+	// A group's reopening is admitted as its closing is (a WARN), so that a
+	// busy log does not keep the one and lose the other.
+	urgent := r.Level >= diag.LevelWarn || r.Event == diag.EventGroupFenceClear
 	limit := QueueCap - ReservedSlots
 	if urgent {
 		limit = QueueCap
@@ -175,7 +177,7 @@ func (w *Writer) Emit(r diag.Record) {
 	ok := false
 	switch {
 	case r.Event == diag.EventGroupBlocked:
-		ok = true // rate-limited per group by the Manager; must not be dropped
+		ok = w.general.take(now) // repeated, so it leaves the reserved tokens alone
 	case r.Level == diag.LevelDebug:
 		ok = w.debugBucket.take(now)
 	case taskServiceSummary:

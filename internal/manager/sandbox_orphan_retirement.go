@@ -57,7 +57,7 @@ func (s *IPCServer) beginOrphanSandboxRetirement(sandbox string) bool {
 	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.stopped() {
 		return false
 	}
 	// Keep the bootstrap identity stable through the retirement decision.
@@ -78,7 +78,7 @@ func (s *IPCServer) beginOrphanSandboxRetirement(sandbox string) bool {
 	m := s.manager
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if s.closed || !m.ready || m.poisoned || m.sandboxRetirements[sandbox].SandboxID != "" {
+	if s.stopped() || !m.ready || m.poisoned || m.sandboxRetirements[sandbox].SandboxID != "" {
 		return false
 	}
 	if !m.orphanSandboxHistoryAbsentLocked(sandbox) {

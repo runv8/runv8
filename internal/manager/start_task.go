@@ -19,9 +19,10 @@ import (
 // outcome fails it through failStartLocked, which asks the end (Start
 // failed, kill) when no end is wanted yet.
 
-// startPublished is the one test that an app task's Start published RUNNING.
-// A second Start, an Invoke's admission, the Front's choice of its task and
-// the state a caller is shown (shownState) read it.
+// startPublished is the one test that a task's Start published RUNNING.
+// An app task's second Start, an Invoke's admission, the Front's choice of its
+// task and the state a caller is shown (shownState) read it, and Delete reads
+// it of an infra task (infraDeletable).
 func startPublished(task *taskRecord) bool {
 	return task.startClosed && task.startErr == nil
 }

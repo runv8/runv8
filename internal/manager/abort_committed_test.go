@@ -3,9 +3,12 @@ package manager
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/hostproto"
@@ -19,6 +22,13 @@ type runFronts struct {
 	SandboxResolver
 	runs          *rolerun.Runner
 	entered, hold chan struct{}
+
+	// end, when set, keeps a stopped Front's run from returning until it is
+	// closed. stops, when set, receives as each Stop is entered; with
+	// waitsInStop, Stop then waits for the run, as the Registry's Stop does.
+	end         chan struct{}
+	stops       chan struct{}
+	waitsInStop bool
 
 	mu      sync.Mutex
 	handle  *rolerun.Handle
@@ -35,6 +45,9 @@ func (f *runFronts) Ensure(context.Context, string, *podcgroup.Target) (FrontIde
 	handle, err := f.runs.Start(context.Background(), rolerun.RoleFront, "sb", func(ctx context.Context, _ rolerun.Identity, ready func()) error {
 		ready()
 		<-ctx.Done()
+		if f.end != nil {
+			<-f.end
+		}
 		return nil
 	})
 	if err != nil {
@@ -50,7 +63,19 @@ func (f *runFronts) Resolve(context.Context, string) (FrontIdentity, error) {
 	return f.handle.Identity(), nil
 }
 
-func (f *runFronts) Stop(context.Context, string) error { return nil }
+func (f *runFronts) Stop(ctx context.Context, _ string) error {
+	if f.stops != nil {
+		f.stops <- struct{}{}
+	}
+	if !f.waitsInStop {
+		return nil
+	}
+	f.mu.Lock()
+	identity := f.handle.Identity()
+	f.mu.Unlock()
+	_, err := f.runs.Stop(ctx, identity)
+	return err
+}
 
 func (f *runFronts) Release(ctx context.Context, _ string) error {
 	f.mu.Lock()
@@ -209,5 +234,214 @@ func TestAbortCreateBeforeTheCommitWaitsForTheCreateToFail(t *testing.T) {
 	m.mu.Unlock()
 	if published || !finalized {
 		t.Fatalf("aborted Create: published %v finalized %v", published, finalized)
+	}
+}
+
+// heldStop is a created infra task of infraEndpoint whose Front's run, once
+// stopped, returns only when end is called.
+type heldStop struct {
+	m      *Manager
+	fronts *runFronts
+	ctx    context.Context // of the task's owner
+	key    hostproto.TaskKey
+	end    func()
+}
+
+func newHeldStop(t *testing.T, waitsInStop bool) heldStop {
+	t.Helper()
+	m, h, request := infraEndpoint(t)
+	fronts := m.deps.Sandboxes.(*runFronts)
+	release := make(chan struct{})
+	fronts.end, fronts.stops, fronts.waitsInStop = release, make(chan struct{}, 8), waitsInStop
+	end := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(end)
+	generation, err := h.Create(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Create = %v", err)
+	}
+	return heldStop{m: m, fronts: fronts, ctx: ContextWithOwner(context.Background(), *h.owner),
+		key: hostproto.TaskKey{TaskID: "t1", Generation: hostproto.Generation(generation)}, end: end}
+}
+
+// call runs one call of the task's owner; its context ends a call that would
+// otherwise wait for ever.
+func (s heldStop) call(t *testing.T, call func(context.Context) error) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	t.Cleanup(cancel)
+	result := make(chan error, 1)
+	go func() { result <- call(ctx) }()
+	return cancel, result
+}
+
+// enterStop starts a call that stops the task's Front and returns once it is
+// inside that stop.
+func (s heldStop) enterStop(t *testing.T, call func(context.Context) error) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	cancel, result := s.call(t, call)
+	select {
+	case <-s.fronts.stops:
+	case err := <-result:
+		t.Fatalf("the call ended before it stopped the Front: %v", err)
+	}
+	return cancel, result
+}
+
+func (s heldStop) delete(ctx context.Context) error { return s.m.Delete(ctx, s.key) }
+
+func (s heldStop) kill(ctx context.Context) error {
+	return s.m.Stop(ctx, s.key, StopRequest{Signal: uint32(syscall.SIGKILL)})
+}
+
+func (s heldStop) refusesDelete(t *testing.T, when string) {
+	t.Helper()
+	_, result := s.call(t, s.delete)
+	if err := <-result; !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("Delete %s = %v, want ErrFailedPrecondition", when, err)
+	}
+}
+
+// A Delete of a never started infra task whose caller leaves while the Front is
+// still stopping records no exit, and the Front's later end, one that was asked
+// for, is reported by no one. A later Delete takes the evidence of that run.
+func TestDeleteEndsAnInfraTaskAfterACancelledDelete(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		waitsInStop bool
+		endsFirst   bool // the Front ends before the next Delete
+	}{
+		{name: "left in Sandboxes.Stop, Front ended", waitsInStop: true, endsFirst: true},
+		{name: "left in Runs.Stop, Front ended", endsFirst: true},
+		{name: "left in Sandboxes.Stop, Front still stopping", waitsInStop: true},
+		{name: "left in Runs.Stop, Front still stopping"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newHeldStop(t, test.waitsInStop)
+			waited := make(chan error, 1)
+			go func() {
+				_, err := s.m.Wait(s.ctx, s.key)
+				waited <- err
+			}()
+			leave := func() {
+				cancel, result := s.enterStop(t, s.delete)
+				cancel()
+				if err := <-result; !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled Delete = %v", err)
+				}
+			}
+			leave()
+
+			var result <-chan error
+			if test.endsFirst {
+				s.end()
+				<-s.fronts.handle.Done()
+				_, result = s.call(t, s.delete)
+			} else {
+				leave()
+				_, result = s.enterStop(t, s.delete)
+				s.end()
+			}
+			if err := <-result; err != nil {
+				t.Fatalf("Delete after a cancelled Delete = %v", err)
+			}
+			if err := <-waited; err != nil {
+				t.Fatalf("Wait = %v", err)
+			}
+			if err := s.m.FinalizeTask(s.ctx, s.key); err != nil {
+				t.Fatalf("FinalizeTask = %v", err)
+			}
+		})
+	}
+}
+
+// After a cancelled Delete the next ones are still refused while the sandbox
+// has an unsettled app task, and of two that come at once one deletes the task.
+func TestDeleteAfterACancelledDeleteChildrenAndConcurrentCalls(t *testing.T) {
+	s := newHeldStop(t, true)
+	cancel, result := s.enterStop(t, s.delete)
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Delete = %v", err)
+	}
+
+	child := lostFrontKey("app", 2)
+	s.m.mu.Lock()
+	s.m.tasks[child] = &taskRecord{Key: child, SandboxID: "sb", Kind: TaskApp}
+	s.m.mu.Unlock()
+	s.refusesDelete(t, "with an app task left")
+	s.m.mu.Lock()
+	delete(s.m.tasks, child)
+	s.m.mu.Unlock()
+
+	_, first := s.enterStop(t, s.delete)
+	_, second := s.call(t, s.delete)
+	// The second waits for the sandbox transition the first holds.
+	for queued := false; !queued; runtime.Gosched() {
+		select {
+		case err := <-second:
+			t.Fatalf("second Delete = %v before the first ended", err)
+		default:
+		}
+		s.m.mu.Lock()
+		queued = s.m.sandboxTransitions["sb"].refs == 2
+		s.m.mu.Unlock()
+	}
+	s.end()
+	if err := <-first; err != nil {
+		t.Fatalf("first Delete = %v", err)
+	}
+	// The second is refused, as the second of two Deletes of a CREATED task is:
+	// it finds the exit confirmed when it takes the transition, or the task
+	// already finalized by the sandbox's deletion worker. Its retry is OK.
+	if err := <-second; !errors.Is(err, ErrFailedPrecondition) && !errors.Is(err, ErrTaskFinalized) {
+		t.Fatalf("second Delete = %v", err)
+	}
+	if err := s.m.Delete(s.ctx, s.key); err != nil {
+		t.Fatalf("Delete of the deleted task = %v", err)
+	}
+}
+
+// A started infra task is ended by Stop alone: Delete refuses it while a Stop
+// is under way, and also after a Stop whose caller left, which leaves the state
+// and signal a cancelled Delete leaves on an unstarted one.
+func TestDeleteRefusesAStartedInfraTaskBeingStopped(t *testing.T) {
+	s := newHeldStop(t, true)
+	if err := s.m.Start(s.ctx, s.key); err != nil {
+		t.Fatalf("Start = %v", err)
+	}
+	cancel, result := s.enterStop(t, s.kill)
+	s.refusesDelete(t, "during the Stop")
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Stop = %v", err)
+	}
+	s.refusesDelete(t, "after the cancelled Stop")
+
+	_, result = s.enterStop(t, s.kill)
+	s.end()
+	if err := <-result; err != nil {
+		t.Fatalf("Stop = %v", err)
+	}
+	if err := s.m.Delete(s.ctx, s.key); err != nil {
+		t.Fatalf("Delete of the stopped task = %v", err)
+	}
+}
+
+// An infra task whose Front is still starting is left to that start's cleanup.
+func TestDeleteRefusesAnInfraTaskWhoseFrontIsStillStarting(t *testing.T) {
+	m, h, request := infraEndpoint(t)
+	m.deps.Sandboxes = frontsThatAnswer{ensure: func() (FrontIdentity, error) {
+		return FrontIdentity{}, pendingFrontStart{}
+	}}
+	if _, err := h.Create(context.Background(), request); err == nil {
+		t.Fatal("Create succeeded without a Front")
+	}
+	ctx := ContextWithOwner(context.Background(), *h.owner)
+	key := hostproto.TaskKey{TaskID: "t1", Generation: hostproto.Generation{BootID: "boot", OwnerSession: "sess", CreateSequence: 1}}
+	if err := m.Stop(ctx, key, StopRequest{Signal: uint32(syscall.SIGKILL)}); !errors.Is(err, ErrUncertainCleanup) {
+		t.Fatalf("Stop = %v, want ErrUncertainCleanup", err)
+	}
+	if err := m.Delete(ctx, key); !errors.Is(err, ErrFailedPrecondition) {
+		t.Fatalf("Delete = %v, want ErrFailedPrecondition", err)
 	}
 }

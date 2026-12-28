@@ -171,9 +171,11 @@ func (m *Manager) hostRSSSampleCurrentLocked(group string, identity supervisor.P
 
 // hostRSSLateForCaller adds the caller's own context error to a late-sample
 // error when that context has ended, so the request is answered as cancelled
-// or past its deadline; otherwise the late error stands alone.
+// or past its deadline; otherwise the late error stands alone. An error that
+// already carries it is returned as it is: an attempt and the loop around it
+// both ask.
 func hostRSSLateForCaller(caller context.Context, err error) error {
-	if callerErr := caller.Err(); callerErr != nil {
+	if callerErr := caller.Err(); callerErr != nil && !errors.Is(err, callerErr) {
 		return fmt.Errorf("%w: %w", err, callerErr)
 	}
 	return err

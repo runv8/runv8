@@ -1,9 +1,9 @@
 #!/bin/sh
 # Fast static gate for the product tree: formatting of every Go file git knows (tracked, or new and
 # not ignored), build and vet of all the Go packages for linux/amd64, their import boundaries
-# (tools/boundaries.sh), cargo check of the Host, the module path, and the checks on recover()
-# and defer below. Exits non-zero when any check fails (all checks run; the summary lists every
-# failure).
+# (tools/boundaries.sh), cargo check of the Host, the module path, the Host's task limit on both
+# sides, and the checks on recover() and defer below. Exits non-zero when any check fails (all
+# checks run; the summary lists every failure).
 #
 # Environment: RUSTY_V8_ARCHIVE as for `make build`; CARGO (default cargo).
 set -u
@@ -27,6 +27,12 @@ ${CARGO:-cargo} check --quiet --locked --manifest-path host/Cargo.toml --target-
 if grep -rnF --include='*.go' -e ProcessRecordKind cmd internal | grep -v '^internal/supervisor/' >&2; then
 	fail supervisor-records
 fi
+
+# The Manager places at most as many tasks on a Host as the Host takes: the two
+# constants are written apart, in Go and in Rust.
+go_tasks=$(sed -n 's/^[[:space:]]*MaxTasksPerHost:[[:space:]]*\([0-9][0-9]*\),$/\1/p' cmd/runv8-manager/limits_linux_amd64.go)
+host_tasks=$(sed -n 's/^const MAX_TASKS: usize = \([0-9][0-9]*\);$/\1/p' host/src/host_runtime.rs)
+[ -n "$go_tasks" ] && [ "$go_tasks" = "$host_tasks" ] || fail max-tasks
 
 # No product code calls the builtin recover(). The Create and Delete transitions
 # of the Manager do not return when they panic: the steps at their end that take

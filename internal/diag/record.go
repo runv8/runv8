@@ -181,6 +181,11 @@ var fieldValues = map[Field]map[string]bool{
 		// An app task's end: an End written, a receipt checked, and the
 		// record's states a request waits in.
 		"end_sent", "receipt", "open", "preparing", "prepared", "live", "ending", "ended", "settled",
+		// Where a task service's start failed (taskservice.ManagedError).
+		"args", "bundle", "register", "bind", "serve",
+		// Where a dedicated Host's start failed: its unit's submission and
+		// commit (supervisor.SpawnDedicated).
+		"start",
 		// A refused Create's stages (api.Stage*) that no list above has.
 		api.StageAdmission, api.StageBeforeHost, api.StageBeforePrepare, api.StageDispatch),
 	FieldPhase: set("create_intent", "assigned", "prepare_issued", "start_issued", "started", "invoke_issued",
@@ -194,7 +199,7 @@ var fieldValues = map[Field]map[string]bool{
 	FieldClass: classes,
 	FieldOption: set("-namespace", "-id", "-address", "-publish-binary", "-bundle", "-debug", "start", "delete", "invalid",
 		"--recover-only", "--debug", "--manager-ready-fd", "--runtime-dir", "--manager-socket", "--supervisor-cgroup-subtree",
-		"--gateway", "--placement", "--gateway-scope",
+		"--gateway", "--placement", "--gateway-scope", "--dedicated", "--dedicated-host-user",
 		"--cgroup-driver", "--cgroup-root", "--policy-file", "--host-executable", "--host-user",
 		"--host-memory-max-bytes", "--worker-count", "--log", "--log-format", "--bundle-roots", "--stdio-roots", "--rootfs-roots",
 		"--dead-delete-timeout", "--abandoned-sandbox-after", "--host-startup-budget"),
@@ -436,9 +441,10 @@ func vocab(value string, ok func(string) bool) string {
 }
 
 // Ops are the API and wire methods and the fixed internal operations.
+// execute, connection and read are the Host's.
 var internalOps = set("Invoke", "prepare", "initialize", "invoke", "end", "forget", "stats",
 	"start", "delete", "ready", "stop", "spawn", "fence", "acknowledge", "retire", "bootstrap", "write",
-	"exit", "unknown")
+	"exit", "execute", "connection", "read", "unknown")
 
 func validOp(value string) bool {
 	return internalOps[value] || api.CallKindForMethod(value) != 0

@@ -128,8 +128,10 @@ const (
 	// EventTaskEnd: an app task's end reached a checkpoint (stage); reason is
 	// its cause and mode the end wanted.
 	EventTaskEnd = "task.end"
-	// EventTaskEndFailed: a step of a task's end did not complete and is
-	// tried again; logged when its failure changes.
+	// EventTaskEndFailed: a step of a task's end did not complete; next is
+	// retry when the call was set to be asked again, none otherwise. An end
+	// overdue or the Host's own end can come before that, and has its own
+	// record. Logged when its failure changes.
 	EventTaskEndFailed = "task.end_failed"
 	// EventTaskEndWaiting: a request that waits for a task's end answered
 	// before the end completed; once for each thing the end waits for.
@@ -266,7 +268,7 @@ var reasons = set(
 	"proc_fallback",
 	// start and exit stages of the Manager
 	"args", "writer_lock", "policy_file", "start_empty", "boot_id", "supervisor_init", "hostpool_init", "front_init",
-	"recovery", "socket_owner", "ipc_bind", "serve", "log_open", "bundle_filesystems", "pod_cgroup_init",
+	"recovery", "socket_owner", "ipc_bind", "activation_bind", "serve", "log_open", "bundle_filesystems", "pod_cgroup_init",
 	// Supervisor deadlines.
 	"deadline",
 	// Classified Manager operation answers.
@@ -309,7 +311,8 @@ var reasons = set(
 	"startup_failed", "unexpected_signal", "protocol_frame", "writer_stopped", "worker_panic", "heap_limit", "worker_init_failed", "watchdog_init_failed",
 	// Host wire, admission, and execution.
 	"allocation_failed", "deadline_exceeded", "empty_frame", "eof", "frame_too_large", "in_flight_limit",
-	"invalid_json", "invalid_payload", "invalid_utf8", "peer_disconnected", "queue_full", "request_id", "task_killed", "unknown_method",
+	"invalid_json", "invalid_payload", "invalid_request", "invalid_utf8", "peer_disconnected", "queue_full", "request_id", "task_killed", "unknown_method",
+	"unsupported_version",
 	// the Host's io::ErrorKind classes
 	"not_found", "already_exists", "address_in_use", "invalid_input", "invalid_data", "unexpected_eof",
 	"broken_pipe", "connection_reset", "timed_out", "out_of_memory", "unsupported",

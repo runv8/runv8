@@ -9,10 +9,21 @@ import "context"
 // finishServing runs once the connection's request has returned: the
 // connection leaves the server's tracking and is joined.
 func (c *rpcConn) finishServing() {
-	c.server.mu.Lock()
+	c.server.stopMu.Lock()
 	delete(c.server.activeConns, c)
-	c.server.mu.Unlock()
+	c.server.stopMu.Unlock()
 	close(c.serveDone)
+}
+
+// endpoints are the connections the server tracks now.
+func (s *IPCServer) endpoints() []ipcEndpoint {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	endpoints := make([]ipcEndpoint, 0, len(s.activeConns))
+	for conn := range s.activeConns {
+		endpoints = append(endpoints, conn)
+	}
+	return endpoints
 }
 
 // The caller has barred new sandbox admission (the sandbox's entry in the
@@ -53,7 +64,7 @@ func (s *IPCServer) quiesceSandboxIPC(ctx context.Context, sandbox string) error
 		state.mu.Unlock()
 	}
 	var connections []ipcEndpoint
-	for conn := range s.activeConns {
+	for _, conn := range s.endpoints() {
 		if conn.ownedBy(sandbox) {
 			connections = append(connections, conn)
 			done = append(done, conn.joined())

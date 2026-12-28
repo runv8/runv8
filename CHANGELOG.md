@@ -12,6 +12,8 @@ breaks compatibility, is a minor release (0.2.0, for example).
 
 ### Fixed
 
+- When the deletion of a Pod's sandbox that had not been started ran out of time while the
+  sandbox was stopping, later deletions of it were refused. A later deletion now completes it.
 - The Manager now closes a connection to its socket that does not send a complete request within
   10 seconds. Before, 256 such connections blocked further requests on that socket, such as the
   ones that start Pods.
@@ -25,6 +27,24 @@ breaks compatibility, is a minor release (0.2.0, for example).
 - When creating a Pod's sandbox failed at its very end (the request was canceled or timed out
   just as the sandbox was made, or the task's address file could not be written), the task
   service kept refusing containerd's Delete and Shutdown of it. Both now clean it up as usual.
+- Some diagnostic records said `invalid` instead of a value: the Manager's exit record when a
+  Gateway could not bind its activation socket, the task service's record of a request it could
+  not read (which now has no method), the stage at which the unit of a dedicated Host could not
+  be started, and the `--dedicated` and `--dedicated-host-user` option names in a refused start.
+- The record of a Pod refused with `rss_unavailable` now has `class` `deadline_exceeded` when no
+  new measurement of the Host's memory use was available before the deadline, and no `class` when
+  it could not be measured.
+- A `task.end_failed` record could say `next` `retry` although the call was not set to be sent
+  again (for example after a `Prepare` that was not written, or when the Host was already being
+  ended). It now says `none` then.
+- On a busy node the Manager's record of a group reopening (`group.fence_cleared`) could be
+  dropped while the record of its closing was kept; both are now admitted alike.
+  `group.blocked` records now count against the log's rate limit.
+- A closed group that was doubted again for another reason about the same task, sandbox or Host
+  logged nothing; it now writes `group.fence_set` once for each such subject and reason while the
+  group stays closed, subject to the log's limits.
+- When a Pod's task service failed to start, the diagnostics did not say where. Its `role.ended`
+  record now has the `stage` that failed (`bundle`, `register`, `bind` or `serve`).
 - An object in what `handle` returns may have symbol keys, which are skipped, and enumerable
   properties whose value, after its `toJSON` if it has one, is `undefined`, a function or a
   symbol, which are left out of the JSON. Before, such a property failed the request with a 500.
@@ -38,6 +58,13 @@ breaks compatibility, is a minor release (0.2.0, for example).
   process.
 - A Manager or Gateway that stops now also stops the HTTP entrances it runs and waits for them, for
   a second at most. Before, they went on accepting requests until the process exited.
+- The program containerd runs to start a Pod or container waited for the Manager or a Gateway until
+  containerd killed it, and recorded nothing. It now waits for 100 seconds in all, then fails the
+  start with a `launcher.start` record whose reason is `deadline`. A CRI request that ends before
+  that still ends it without a record.
+- A Manager or Gateway told to stop could wait with no limit before it stopped accepting requests,
+  if a Pod's start in it held one internal lock while it waited for another. It now stops accepting
+  requests without waiting for them; the rest of the stop has the same time limit as before.
 - A Pod sandbox whose TaskService is stopping or has ended is no longer given its address; the
   start fails instead. Before, a start asked again just after the TaskService ended could go on
   being told that the Manager was not ready.

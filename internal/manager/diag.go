@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -391,13 +393,13 @@ const (
 )
 
 // groupDoubt is what the closes of one group left in doubt: the tasks and
-// sandboxes that task and sandbox doubts name, and every doubted
-// subject (a scope, with the task or sandbox it names) with the reason that
-// first named it.
+// sandboxes that task and sandbox doubts name, and every doubted subject (a
+// scope, with the task or sandbox it names) with each reason that named it, as
+// subject(reason).
 type groupDoubt struct {
 	tasks     map[hostproto.TaskKey]bool
 	sandboxes map[string]bool
-	subjects  map[string]string
+	subjects  map[string]bool
 	// hosts holds the Host incarnations a Host or idle close names until
 	// each one's end is gone (host_end.go).
 	hosts map[string]bool
@@ -459,7 +461,8 @@ func (m *Manager) closeGroupForSandboxLocked(group, sandbox, reason string) {
 }
 
 // fenceGroupLocked closes admission until the reopen rule opens it, records
-// the doubt, and reports each doubted subject once (group.fence_set). The
+// the doubt, and reports each doubted subject once per reason
+// (group.fence_set); the group's own reason stays the first. The
 // first sighting of a group (observe.go) registers it open through
 // setGroupClosedLocked, which fences nothing.
 func (m *Manager) fenceGroupLocked(group, reason, scope string, subject groupDoubtSubject) {
@@ -477,7 +480,7 @@ func (m *Manager) fenceGroupLocked(group, reason, scope string, subject groupDou
 	doubt := m.groupDoubts[group]
 	if doubt == nil {
 		doubt = &groupDoubt{tasks: make(map[hostproto.TaskKey]bool), sandboxes: make(map[string]bool),
-			subjects: make(map[string]string), hosts: make(map[string]bool)}
+			subjects: make(map[string]bool), hosts: make(map[string]bool)}
 		m.groupDoubts[group] = doubt
 	}
 	if subject.task != (hostproto.TaskKey{}) {
@@ -489,8 +492,9 @@ func (m *Manager) fenceGroupLocked(group, reason, scope string, subject groupDou
 	if subject.host != "" {
 		doubt.hosts[subject.host] = true
 	}
-	// One fence_set per doubted subject: each task or sandbox a doubt names
-	// is announced, also when its scope is already closed for another one.
+	// One fence_set per doubted subject and reason: each task or sandbox a
+	// doubt names is announced, also when its scope is already closed for
+	// another one.
 	label := scope
 	switch {
 	case subject.task != (hostproto.TaskKey{}):
@@ -502,10 +506,11 @@ func (m *Manager) fenceGroupLocked(group, reason, scope string, subject groupDou
 	case subject.host != "":
 		label = scope + ":" + subject.host
 	}
-	if _, announced := doubt.subjects[label]; announced {
+	line := label + "(" + reason + ")"
+	if doubt.subjects[line] {
 		return
 	}
-	doubt.subjects[label] = reason
+	doubt.subjects[line] = true
 	r := diag.New(diag.LevelWarn, diag.EventGroupFenceSet)
 	r.Result, r.Reason, r.Scope, r.Next = diag.ResultRefused, reason, scope, diag.NextOperator
 	r.Set(diag.IDGroup, group)
@@ -549,12 +554,7 @@ func (m *Manager) groupScopeListLocked(group string) string {
 	if doubt == nil {
 		return ""
 	}
-	subjects := make([]string, 0, len(doubt.subjects))
-	for label, reason := range doubt.subjects {
-		subjects = append(subjects, label+"("+reason+")")
-	}
-	sort.Strings(subjects)
-	return strings.Join(subjects, ",")
+	return strings.Join(slices.Sorted(maps.Keys(doubt.subjects)), ",")
 }
 
 // reopenSettledGroupsLocked is the single reopen rule. A closed group opens
@@ -637,7 +637,7 @@ func (m *Manager) admissionBlockerLocked(group string, pool interface{ GroupHost
 }
 
 // logGroupBlockedLocked says why a closed group stays closed: at most one line
-// per group per 5 s, exempt from the diag rate limit (diaglog).
+// per group per 5 s, and within the diag rate limit (diaglog).
 func (m *Manager) logGroupBlockedLocked(b groupBlocker) {
 	now := time.Now()
 	if last, ok := m.groupBlockedLogged[b.group]; ok && now.Sub(last) < 5*time.Second {
@@ -945,10 +945,15 @@ func (m *Manager) logTaskEnd(task *taskRecord, stage, reason string) {
 // logTaskEndFailed records a control call of task's end that changed
 // nothing, or an answer the Host cannot give. step is the call's method (its
 // stage: end_sent, forget_sent, prepare), or the stage itself (receipt, wait)
-// for a receipt that does not fit or an end overdue.
-func (m *Manager) logTaskEndFailed(task *taskRecord, step hostproto.Method, err error) {
+// for a receipt that does not fit or an end overdue. again is whether the same
+// call was set to be asked again, as decided where that is chosen: next says
+// so.
+func (m *Manager) logTaskEndFailed(task *taskRecord, step hostproto.Method, err error, again bool) {
 	r := diag.New(diag.LevelWarn, diag.EventTaskEndFailed)
-	r.Result, r.Reason, r.Scope, r.Next = diag.ResultFailed, task.end.cause, diag.ScopeTask, diag.NextRetry
+	r.Result, r.Reason, r.Scope, r.Next = diag.ResultFailed, task.end.cause, diag.ScopeTask, diag.NextNone
+	if again {
+		r.Next = diag.NextRetry
+	}
 	taskFields(&r, task)
 	switch step {
 	case hostproto.MethodEnd:

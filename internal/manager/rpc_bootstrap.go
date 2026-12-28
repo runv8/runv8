@@ -51,7 +51,7 @@ func (s *IPCServer) dispatchBootstrap(ctx context.Context, request api.Bootstrap
 		return api.BootstrapEnsureTaskServiceResponse{}, err
 	}
 	s.mu.Lock()
-	if s.closed || s.bootstrap[request.SandboxID] != state {
+	if s.stopped() || s.bootstrap[request.SandboxID] != state {
 		s.mu.Unlock()
 		return api.BootstrapEnsureTaskServiceResponse{}, ErrManagerNotReady
 	}
@@ -172,7 +172,7 @@ func (s *IPCServer) ensureTaskService(ctx context.Context, request BootstrapEnsu
 		group, byImage = decision.Group, decision.ByImage
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.stopped() {
 		s.mu.Unlock()
 		return BootstrapEnsureTaskServiceResponse{}, ErrManagerNotReady
 	}
@@ -234,7 +234,7 @@ func (s *IPCServer) ensureTaskService(ctx context.Context, request BootstrapEnsu
 		return BootstrapEnsureTaskServiceResponse{}, err
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.stopped() {
 		s.mu.Unlock()
 		return BootstrapEnsureTaskServiceResponse{}, ErrManagerNotReady
 	}
@@ -441,7 +441,7 @@ func (s *IPCServer) ensureTaskService(ctx context.Context, request BootstrapEnsu
 	endpoint := s.bootstrapEndpointAcceptingLocked(state.ownerSession, state.ownerLease)
 	// Live refuses an address whose TaskService is ending: a stop of its run is
 	// under way, or it has ended, and its endpoint may not be closed yet.
-	valid := !s.closed && s.bootstrap[request.SandboxID] == state && state.sandboxID == request.SandboxID && endpoint != nil &&
+	valid := !s.stopped() && s.bootstrap[request.SandboxID] == state && state.sandboxID == request.SandboxID && endpoint != nil &&
 		m.deps.Runs.Live(identity) == nil &&
 		state.uncertain == nil && state.registered && state.published && state.registeredIdentity == identity &&
 		state.record.Identity == identity && !state.record.Retiring && m.ready && !m.poisoned &&
@@ -553,7 +553,7 @@ func (s *IPCServer) cachedBootstrapResult(ctx context.Context, state *taskServic
 	owner := m.owners[ownerSession]
 	lifetime := m.sandboxLifetimes[state.sandboxID]
 	endpoint := s.bootstrapEndpointAcceptingLocked(ownerSession, ownerLease)
-	valid := !s.closed && s.bootstrap[state.sandboxID] == state && ctx.Err() == nil && m.ready && !m.poisoned && endpoint != nil &&
+	valid := !s.stopped() && s.bootstrap[state.sandboxID] == state && ctx.Err() == nil && m.ready && !m.poisoned && endpoint != nil &&
 		state.uncertain == nil && state.registered && state.published && state.identity == identity &&
 		state.registeredIdentity == identity && state.record == recordValue && !recordValue.Retiring &&
 		state.ownerSession == ownerSession && state.ownerLease == ownerLease && !rpcLeaseClosed(ownerLease) &&
@@ -773,10 +773,7 @@ func (s *IPCServer) runningSandboxTaskService(ctx context.Context, state *taskSe
 	if err != nil {
 		return BootstrapEnsureTaskServiceResponse{}, err
 	}
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	if s.stopped() {
 		return BootstrapEnsureTaskServiceResponse{}, ErrManagerNotReady
 	}
 	response, lost, err := s.cachedBootstrapResult(ctx, state, address)

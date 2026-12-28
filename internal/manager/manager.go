@@ -156,8 +156,9 @@ type taskRecord struct {
 	// cause of the end it asks; both are dropped when the Create closes.
 	createCtx   context.Context
 	createLease OwnerLease
-	// startClosed and startErr are an app task's Start decided: published
-	// (startPublished) or failed (start_task.go).
+	// startClosed and startErr are a task's Start decided: published
+	// (startPublished) or, for an app task, failed (start_task.go). An infra
+	// task's Start, once admitted, only publishes.
 	startClosed bool
 	startErr    error
 	// settle, end, finalizeWanted and finalizeErr are an app task's record
@@ -738,7 +739,9 @@ func (m *Manager) Start(ctx context.Context, key hostproto.TaskKey) error {
 	m.setTaskLifecycleLocked(task, StateRunning, task.Finalized)
 	task.UpdatedAt = time.Now().UTC()
 	m.taskChangedLocked(task)
-	m.signalTaskLocked(task)
+	// The publication is what tells a started infra task that is being
+	// stopped from an unstarted one (infraDeletable).
+	m.closeStartLocked(task, nil)
 	m.unlockRPC()
 	return nil
 }
@@ -1384,7 +1387,7 @@ func (m *Manager) deleteTask(ctx context.Context, key hostproto.TaskKey, held *f
 	}
 	target := deleteTargetForTask(task)
 	if task.Kind == TaskInfra && !taskExitConfirmed(task) {
-		if task.State != StateCreated || m.hasUnsettledChildrenLocked(task.SandboxID, key) {
+		if !infraDeletable(task) || m.hasUnsettledChildrenLocked(task.SandboxID, key) {
 			m.unlockRPC()
 			return ErrFailedPrecondition
 		}
@@ -1402,7 +1405,7 @@ func (m *Manager) deleteTask(ctx context.Context, key hostproto.TaskKey, held *f
 			if err != nil {
 				return err
 			}
-			if task.State != StateCreated || taskExitConfirmed(task) || m.hasUnsettledChildrenLocked(sandbox, key) {
+			if !infraDeletable(task) || taskExitConfirmed(task) || m.hasUnsettledChildrenLocked(sandbox, key) {
 				return ErrFailedPrecondition
 			}
 			// Reserve the stop while still locked; Start does not use the sandbox
@@ -1995,6 +1998,22 @@ func stoppable(task *taskRecord) bool {
 		return true
 	case StateCreated:
 		return task.Kind == TaskApp && createPublished(task)
+	}
+	return false
+}
+
+// infraDeletable is the one test of the states in which Delete ends an infra
+// task with no confirmed exit: CREATED, and the stop such a Delete (or the
+// fence after its task service's loss) began on one and did not finish, its
+// caller having left before the end of the Front's run was recorded: STOPPING
+// with KILL, its Create published and no Start. A started infra task is ended
+// by Stop alone.
+func infraDeletable(task *taskRecord) bool {
+	switch task.State {
+	case StateCreated:
+		return true
+	case StateStopping:
+		return task.StopSignal == uint32(syscall.SIGKILL) && createPublished(task) && !startPublished(task)
 	}
 	return false
 }
