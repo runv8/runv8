@@ -13,6 +13,8 @@ together when one of them uses up the Host's memory (see
 [Sharing a Host](#sharing-a-host-what-to-expect)). A Pod that needs its own memory limit uses
 `runv8-dedicated`.
 
+The changes of each version, and the limits that are known, are in [`CHANGELOG.md`](CHANGELOG.md).
+
 ## Install layouts
 
 `deploy/install.sh` installs one of two layouts on a single-node k3s (installed files,
