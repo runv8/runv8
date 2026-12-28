@@ -100,7 +100,7 @@ func (m *Manager) beginAbandonedSandboxDeletionLocked(sandbox string, lifetime *
 	}
 	for _, target := range targets {
 		if target.incarnation != lifetime.row.Incarnation || target.exit == nil || !target.exit.Confirmed || !validBundleMetadata(target.identity, target.family) {
-			m.poisonLocked()
+			m.poisonLocked("record_corrupt", "intent", ErrCorrupt)
 			return false, ErrCorrupt
 		}
 		if _, exists := m.deleteRequests[target.key]; !exists {
@@ -152,7 +152,7 @@ func (m *Manager) startSandboxRetention() {
 				m.scheduleFinalSandboxRetirementLocked(sandbox)
 				began, err := m.beginAbandonedSandboxDeletionLocked(sandbox, lifetime, now)
 				if err != nil {
-					m.poisonLocked()
+					m.poisonLocked("record_corrupt", "intent", err)
 					break
 				}
 				if began {

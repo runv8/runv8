@@ -33,7 +33,7 @@ func (m *Manager) writeHostExitBatchLocked(ctx context.Context, identity supervi
 	}
 	batch, found := m.hostExitLocked(identity.SpawnID)
 	if found && batch.Identity != identity {
-		m.poisonLocked()
+		m.poisonLocked("record_corrupt", "record_exit_batch", ErrCorrupt)
 		return false, ErrCorrupt
 	}
 	keys := make(map[hostproto.TaskKey]struct{}, len(batch.Tasks))

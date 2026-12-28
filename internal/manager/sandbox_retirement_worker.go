@@ -111,7 +111,7 @@ func (m *Manager) runFinalSandboxRetirement(sandbox string) {
 				func() {
 					m.mu.Lock()
 					defer m.mu.Unlock()
-					m.poisonLocked()
+					m.poisonLocked("record_corrupt", "cleanup", err)
 				}()
 				return
 			}

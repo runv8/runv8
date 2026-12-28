@@ -15,6 +15,55 @@ together when one of them uses up the Host's memory (see
 
 The changes of each version, and the limits that are known, are in [`CHANGELOG.md`](CHANGELOG.md).
 
+## Quick start
+
+On a fresh x86-64 RHEL or AlmaLinux 10 machine, as a user with `sudo` and network access, paste
+these four blocks in order: tools (git, a C/C++ toolchain, GNU Make, Go 1.24.2, Rust 1.91.0), the
+rusty_v8 archive the Host links, k3s and runv8, and the example (2 Pods behind a Service). A block
+stops at its first command that fails; go on to the next one only when none did. If firewalld is
+running, first set it up as the
+[k3s requirements](https://docs.k3s.io/installation/requirements) say.
+
+```sh
+sudo dnf install -y git gcc gcc-c++ make tar gzip &&
+  cd "$HOME" &&
+  curl -fLO https://go.dev/dl/go1.24.2.linux-amd64.tar.gz &&
+  echo "68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad  go1.24.2.linux-amd64.tar.gz" | sha256sum --check &&
+  sudo tar -C /usr/local -xzf go1.24.2.linux-amd64.tar.gz &&
+  export PATH="/usr/local/go/bin:$PATH" &&
+  curl --proto '=https' --tlsv1.2 -sSfL -o rustup-init.sh https://sh.rustup.rs &&
+  sh rustup-init.sh -y --profile minimal --default-toolchain 1.91.0 &&
+  . "$HOME/.cargo/env"
+```
+
+```sh
+curl -fL -o librusty_v8.a.gz https://github.com/denoland/rusty_v8/releases/download/v152.2.0/librusty_v8_release_x86_64-unknown-linux-gnu.a.gz &&
+  echo "b6683e9afcb77fbd8cb2c3acf45d34d52029ab216b332522c95179c12f0fed3c  librusty_v8.a.gz" | sha256sum --check &&
+  gzip --decompress --stdout librusty_v8.a.gz > librusty_v8.a &&
+  export RUSTY_V8_ARCHIVE="$HOME/librusty_v8.a"
+```
+
+```sh
+curl -fsSL -o install-k3s.sh https://get.k3s.io &&
+  sh install-k3s.sh &&
+  git clone https://github.com/runv8/runv8.git &&
+  cd runv8 &&
+  make &&
+  sudo sh deploy/install.sh &&
+  sudo systemctl restart k3s
+```
+
+```sh
+sudo ./bin/runv8-image -t runv8-http:1 --import examples/http.js &&
+  sudo /usr/local/bin/k3s kubectl apply -f examples/http.yaml &&
+  sudo /usr/local/bin/k3s kubectl rollout status deployment/runv8-http --timeout=120s &&
+  service_ip=$(sudo /usr/local/bin/k3s kubectl get svc runv8-http -o jsonpath='{.spec.clusterIP}') &&
+  curl -f "http://$service_ip/hello"
+```
+
+The last command prints a line that starts with `hello from runv8: GET`.
+[`examples/README.md`](examples/README.md) goes on from here.
+
 ## Install layouts
 
 `deploy/install.sh` installs one of two layouts on a single-node k3s (installed files,

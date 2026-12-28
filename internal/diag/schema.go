@@ -111,6 +111,11 @@ const (
 	EventManagerStopEnd     = "manager.stop_end"
 	EventManagerExit        = "manager.exit"
 	EventManagerLogFallback = "manager.log_fallback"
+	// EventManagerAdmissionClosed: the Manager found that it can no longer
+	// trust its records and takes no more work until it is restarted. Written
+	// once, for the first cause: reason and class say what was wrong, stage
+	// where it was found.
+	EventManagerAdmissionClosed = "manager.admission_closed"
 
 	EventTaskServiceCall       = "task_service.call"
 	EventTaskServiceHandler    = "task_service.handler"
@@ -260,7 +265,7 @@ var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, Even
 	EventHostStart, EventHostReady, EventHostStop, EventHostConfigRefused, EventHostConnectionClosed, EventHostConnectionLost,
 	EventHostSummary, EventHostCallForget, EventIsolateCreated, EventIsolateDestroyed, EventInvokeEntered, EventInvokeExited,
 	EventInvokeRejected, EventExecutionTimeoutClaimed, EventExecutionKilled, EventWireViolation,
-	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerSocketPathTooLong)
+	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerSocketPathTooLong, EventManagerAdmissionClosed)
 
 // Reason codes. A reason is a stable code from this fixed vocabulary.
 var reasons = set(

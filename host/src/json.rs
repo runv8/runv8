@@ -1014,7 +1014,7 @@ mod tests {
     fn invoke(source: String) -> (Result<Vec<u8>, EngineError>, Option<u64>) {
         on_v8_thread(move || {
             let mut task = Task::initialize(source);
-            let result = task.call(Duration::from_millis(500));
+            let result = task.call(FAR);
             let acks = task
                 .worker
                 .take_destroy_acks()

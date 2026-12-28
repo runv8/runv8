@@ -49,6 +49,11 @@ const ERROR_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
 // stops reading runs it out; then the stream ends.
 const TRANSPORT_WRITE_CAP: Duration = Duration::from_secs(1);
 const MANAGED_READY_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
+// How long a Host that a Manager started waits for the two connections, from
+// shortly before its READY. The Manager connects within its startup budget (5 s
+// at most) or not at all, and nothing else may know of a Host it left
+// unconnected.
+const MANAGER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 struct HostError {
@@ -3564,8 +3569,47 @@ fn response_dispatch_loop(
     }
 }
 
-fn accept_one(listener: UnixListener, control_connection: bool, host: Arc<Host>) -> io::Result<()> {
-    let (stream, _) = listener.accept()?;
+// Takes one connection from a blocking listener, so the stream is blocking too.
+// With a deadline it fails with TimedOut once that has passed and none is
+// waiting; one that is waiting then is still taken.
+fn accept_by(listener: &UnixListener, deadline: Option<Instant>) -> io::Result<UnixStream> {
+    while let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // Rounded up, so that the last wait does not spin.
+        let millis = i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+        let mut descriptor = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `descriptor` is one initialized pollfd and poll does not retain it.
+        match unsafe { libc::poll(&mut descriptor, 1, millis) } {
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            0 if remaining.is_zero() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "host connection deadline elapsed",
+                ));
+            }
+            0 => {}
+            _ => break,
+        }
+    }
+    Ok(listener.accept()?.0)
+}
+
+fn accept_one(
+    listener: UnixListener,
+    deadline: Option<Instant>,
+    control_connection: bool,
+    host: Arc<Host>,
+) -> io::Result<()> {
+    let stream = accept_by(&listener, deadline)?;
     serve_connection(stream, control_connection, host)
 }
 
@@ -4073,14 +4117,19 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
     host.diagnostics = Some(diagnostics);
     let host = Arc::new(host);
 
+    // Only a Host that a Manager started (it asks for READY) gives up on a
+    // connection that does not come; one started by hand waits for it.
+    let connect_by = options
+        .managed_ready_fd
+        .then(|| Instant::now() + MANAGER_CONNECT_TIMEOUT);
     let control_host = Arc::clone(&host);
     let control_thread = thread::Builder::new()
         .name("runv8-control-reader".to_owned())
-        .spawn(move || accept_one(control_listener, true, control_host))?;
+        .spawn(move || accept_one(control_listener, connect_by, true, control_host))?;
     let invoke_host = Arc::clone(&host);
     let invoke_thread = thread::Builder::new()
         .name("runv8-invoke-reader".to_owned())
-        .spawn(move || accept_one(invoke_listener, false, invoke_host))?;
+        .spawn(move || accept_one(invoke_listener, connect_by, false, invoke_host))?;
 
     signal_managed_ready(managed_ready)?;
     log.emit(Event::Ready);
@@ -4170,5 +4219,57 @@ mod managed_listener_arguments {
     fn listeners_need_the_ready_descriptor() {
         let args = ["--control-socket", "/run/c.sock", "--invoke-socket", "/run/i.sock", "--managed-listeners=10,11"];
         assert!(parse(&args).is_err());
+    }
+}
+
+#[cfg(test)]
+mod connection_wait {
+    use super::*;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::SocketAddr;
+
+    // An abstract address per test leaves nothing in the file system.
+    fn listen(test: &str) -> (UnixListener, SocketAddr) {
+        let name = format!("runv8-{test}-{}", std::process::id());
+        let address = SocketAddr::from_abstract_name(name).expect("abstract address");
+        let listener = UnixListener::bind_addr(&address).expect("bind");
+        (listener, address)
+    }
+
+    fn is_blocking(stream: &UnixStream) -> bool {
+        // SAFETY: F_GETFL only inspects the descriptor the stream owns.
+        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+        flags != -1 && flags & libc::O_NONBLOCK == 0
+    }
+
+    #[test]
+    fn no_connection_ends_the_wait_at_the_deadline() {
+        let (listener, _address) = listen("connect-none");
+        let wait = Duration::from_millis(50);
+        let started = Instant::now();
+        let error = accept_by(&listener, Some(started + wait)).expect_err("nothing connected");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= wait);
+    }
+
+    #[test]
+    fn a_connection_waiting_at_the_deadline_is_taken() {
+        let (listener, address) = listen("connect-waiting");
+        let _peer = UnixStream::connect_addr(&address).expect("connect");
+        let stream = accept_by(&listener, Some(Instant::now())).expect("accept");
+        assert!(is_blocking(&stream));
+    }
+
+    #[test]
+    fn a_connection_made_during_the_wait_is_taken() {
+        let (listener, address) = listen("connect-during");
+        let peer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            UnixStream::connect_addr(&address).expect("connect")
+        });
+        let stream =
+            accept_by(&listener, Some(Instant::now() + Duration::from_secs(10))).expect("accept");
+        assert!(is_blocking(&stream));
+        drop(peer.join().expect("peer thread"));
     }
 }

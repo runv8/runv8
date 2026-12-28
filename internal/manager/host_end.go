@@ -544,7 +544,7 @@ func (m *Manager) endHostOnce(lifecycle context.Context, life *hostLife) (string
 			// The Supervisor's record contradicts the Manager's: an integrity
 			// stop, as for any record contradiction.
 			m.mu.Lock()
-			m.poisonLocked()
+			m.poisonLocked("record_corrupt", "receipt_forgotten", err)
 			m.mu.Unlock()
 		}
 		return hostEndStepNames[hostStepReceiptForgotten], err
@@ -627,7 +627,7 @@ func (m *Manager) endHostLocked(lifecycle context.Context, life *hostLife) (stri
 				if errors.Is(err, ErrCorrupt) {
 					// The records naming the Host contradict each other: an
 					// integrity stop.
-					m.poisonLocked()
+					m.poisonLocked("record_corrupt", "batch_decided", err)
 				}
 				m.mu.Unlock()
 				return hostEndStepNames[hostStepBatchDecided], err

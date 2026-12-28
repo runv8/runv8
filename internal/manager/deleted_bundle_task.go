@@ -138,7 +138,7 @@ func (m *Manager) finalizedBundleTaskAccessLocked(owner *ownerCapability, key ho
 // valid one; an invalid tombstone poisons the Manager.
 func (m *Manager) putTombstoneLocked(row tombstoneRow) error {
 	if !m.validDeletedBundleTombstone(row) {
-		m.poisonLocked()
+		m.poisonLocked("record_corrupt", "write", ErrCorrupt)
 		return ErrCorrupt
 	}
 	m.tombstones[row.Key] = row

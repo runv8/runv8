@@ -26,7 +26,7 @@ func (m *Manager) retireFinalSandbox(ctx context.Context, sandbox string, lifeti
 	}
 	m.mu.Lock()
 	if err := m.validateOrphanRetirementHistory(m.sandboxRetirements[sandbox]); err != nil {
-		m.poisonLocked()
+		m.poisonLocked("record_corrupt", "validate", err)
 		m.mu.Unlock()
 		return err
 	}
@@ -195,7 +195,7 @@ func (m *Manager) retireFinalSandbox(ctx context.Context, sandbox string, lifeti
 			m.sandboxRetirements[sandbox] = manifest
 		}
 		if err != nil {
-			m.poisonLocked()
+			m.poisonLocked("cleanup_uncertain", "cleanup", err)
 		}
 	}
 	m.mu.Unlock()

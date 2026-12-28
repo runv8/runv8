@@ -635,7 +635,7 @@ mod tests {
                 "return {toJSON() { for (;;); }}",
             ] {
                 let mut task = Task::initialize(format!("export function handle() {{ {body} }}"));
-                let result = task.call(std::time::Duration::from_millis(200));
+                let result = task.call(FAR);
                 assert!(
                     matches!(result, Err(EngineError::DeadlineExceeded)),
                     "{body}: {result:?}"

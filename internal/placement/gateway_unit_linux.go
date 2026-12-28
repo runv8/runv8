@@ -87,6 +87,29 @@ func VerifyGatewayInvocation(ctx context.Context, instance, generation string) e
 	return ctx.Err()
 }
 
+// StopGatewayUnit asks systemd to stop the instance and waits for that job. A
+// job that ended does not show the unit stopped: the caller observes it. The
+// caller owns conn. Cancellation does not cancel a job already sent to systemd.
+func StopGatewayUnit(ctx context.Context, conn *systemd.Conn, id string) error {
+	if conn == nil || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+		return fmt.Errorf("invalid gateway connection or instance ID")
+	}
+	name := "runv8-gw@" + id + ".service"
+	result := make(chan string, 1)
+	if _, err := conn.StopUnitContext(ctx, name, "fail", result); err != nil {
+		return fmt.Errorf("stop %s: %w", name, err)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case status := <-result:
+		if status != "done" {
+			return fmt.Errorf("stop %s: job result %q", name, status)
+		}
+	}
+	return nil
+}
+
 // StartGatewayUnit starts the instance and returns its observed process identity.
 // The caller owns conn. Cancellation does not cancel a job already sent to systemd.
 func StartGatewayUnit(ctx context.Context, conn *systemd.Conn, id string) (string, uint32, string, [16]byte, error) {
