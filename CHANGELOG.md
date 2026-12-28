@@ -25,6 +25,17 @@ breaks compatibility, is a minor release (0.2.0, for example).
 - When creating a Pod's sandbox failed at its very end (the request was canceled or timed out
   just as the sandbox was made, or the task's address file could not be written), the task
   service kept refusing containerd's Delete and Shutdown of it. Both now clean it up as usual.
+- An object in what `handle` returns may have symbol keys, which are skipped, and enumerable
+  properties whose value, after its `toJSON` if it has one, is `undefined`, a function or a
+  symbol, which are left out of the JSON. Before, such a property failed the request with a 500.
+  Such a value in an array or as the whole result is still an error, and so are `NaN`,
+  `Infinity`, a BigInt, a Promise and a cycle.
+- `console.log` and `console.error` of a very long string no longer copy the whole string in
+  memory only to write `[large string]` for it.
+- An object held only by a `WeakRef` can be freed once the module's evaluation, or the request,
+  that created or dereferenced the `WeakRef` has ended. Before, such objects stayed in memory
+  for as long as the container ran, and enough of them used up its heap, which ended the Host
+  process.
 
 ### Improved
 

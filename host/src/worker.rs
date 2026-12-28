@@ -1047,8 +1047,8 @@ impl IsolateSlot {
         check_operation_deadline(deadline)?;
         let isolate = self.isolate.as_mut().ok_or(EngineError::UnknownTask)?;
         let globals = self.globals.as_mut().ok_or(EngineError::UnknownTask)?;
-        let mut entered = Entered::new(&mut **isolate);
-        v8::scope_with_context!(let context_scope, entered.isolate(), &globals.context);
+        let mut run = TaskRun::new(&mut **isolate);
+        v8::scope_with_context!(let context_scope, run.isolate(), &globals.context);
         v8::tc_scope!(let try_catch, context_scope);
         check_operation_deadline(deadline)?;
         let env_object = if let Some(env) = env {
@@ -1098,8 +1098,8 @@ impl IsolateSlot {
             .as_ref()
             .ok_or(EngineError::TaskAlreadyInitialized)?;
         let reflect_own_keys = &globals.reflect_own_keys;
-        let mut entered = Entered::new(&mut **isolate);
-        v8::scope_with_context!(let context_scope, entered.isolate(), &globals.context);
+        let mut run = TaskRun::new(&mut **isolate);
+        v8::scope_with_context!(let context_scope, run.isolate(), &globals.context);
         v8::tc_scope!(let try_catch, context_scope);
         let reflect_own_keys = v8::Local::new(try_catch, reflect_own_keys);
         let input = crate::json::parse_input(try_catch, input, reflect_own_keys, deadline)?;
@@ -1235,7 +1235,12 @@ fn console_value(scope: &v8::PinScope<'_, '_>, value: v8::Local<v8::Value>) -> S
     let Some(string) = value.to_string(scope) else {
         return "[value]".to_owned();
     };
-    if string.utf8_length(scope) > MAX_CONSOLE_RECORD_BYTES {
+    // Each UTF-16 code unit takes at least one byte of UTF-8, so a longer
+    // string is over the bound without being measured. Measuring one makes V8
+    // flatten it: a copy of the whole string, however long.
+    if string.length() > MAX_CONSOLE_RECORD_BYTES
+        || string.utf8_length(scope) > MAX_CONSOLE_RECORD_BYTES
+    {
         return "[large string]".to_owned();
     }
     string.to_rust_string_lossy(scope)
@@ -1279,6 +1284,33 @@ impl Drop for IsolateSlot {
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.isolate(IsolateEvent::Destroyed);
         }
+    }
+}
+
+/// An entered isolate in which the task's JavaScript runs: a module's
+/// evaluation, or a call with the serialization of its output.
+///
+/// A `WeakRef` that is made or dereferenced holds its target strongly until the
+/// run of JavaScript it is in ends. Under the explicit microtask policy V8 ends
+/// one only at a microtask checkpoint, which the Host never makes, so dropping
+/// this ends it: on every way out of the run, before the isolate is exited.
+struct TaskRun<'a>(Entered<'a>);
+
+impl<'a> TaskRun<'a> {
+    fn new(isolate: &'a mut v8::Isolate) -> Self {
+        Self(Entered::new(isolate))
+    }
+
+    fn isolate(&mut self) -> &mut v8::Isolate {
+        self.0.isolate()
+    }
+}
+
+impl Drop for TaskRun<'_> {
+    fn drop(&mut self) {
+        // This only forgets V8's list of those targets. It runs no JavaScript
+        // and no microtask, and is safe while execution is being terminated.
+        self.isolate().clear_kept_objects();
     }
 }
 
@@ -1458,6 +1490,141 @@ mod console_admission_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_v8::{FAR, Task, on_v8_thread};
+
+    /// What the console writes for the value of `source`, and by how many bytes
+    /// the heap grew while it did.
+    fn console_text(source: &'static str) -> (String, usize) {
+        on_v8_thread(move || {
+            let isolate = &mut v8::Isolate::new(Default::default());
+            v8::scope!(let scope, isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let code = v8::String::new(scope, source).expect("source string");
+            let value = v8::Script::compile(scope, code, None)
+                .and_then(|script| script.run(scope))
+                .expect("the script runs");
+            let before = scope.get_heap_statistics().used_heap_size();
+            let text = console_value(scope, value);
+            let after = scope.get_heap_statistics().used_heap_size();
+            (text, after.saturating_sub(before))
+        })
+    }
+
+    /// The bound of a record is in UTF-8 bytes, whatever the string's length in
+    /// UTF-16 code units.
+    #[test]
+    fn a_string_is_written_up_to_the_record_bound_in_utf8_bytes() {
+        let cases: [(&'static str, Option<String>); 12] = [
+            // the string, what is written of it unless it is too large
+            ("'a'.repeat(1024)", Some("a".repeat(1024))),
+            ("'a'.repeat(1025)", None),
+            ("'é'.repeat(512)", Some("é".repeat(512))),
+            ("'é'.repeat(511) + 'abc'", None),
+            ("'é'.repeat(1024)", None),
+            ("'漢'.repeat(341) + 'a'", Some("漢".repeat(341) + "a")),
+            ("'漢'.repeat(341) + 'ab'", None),
+            ("'😀'.repeat(256)", Some("😀".repeat(256))),
+            ("'😀'.repeat(256) + 'a'", None),
+            // A lone surrogate is written as U+FFFD, three bytes.
+            ("'\\ud800'.repeat(341) + 'a'", Some("\u{fffd}".repeat(341) + "a")),
+            ("'\\udc00'.repeat(341) + 'ab'", None),
+            ("'a'.repeat(1023) + 'é'", None),
+        ];
+        for (source, written) in cases {
+            let expected = written.unwrap_or_else(|| "[large string]".to_owned());
+            assert_eq!(console_text(source).0, expected, "{source}");
+        }
+    }
+
+    /// V8 holds a concatenated string in pieces; counting its UTF-8 bytes would
+    /// first copy all of it into one.
+    #[test]
+    fn a_long_concatenated_string_is_refused_without_being_copied() {
+        let (text, grown) = console_text("'x'.repeat(64 << 20)");
+        assert_eq!(text, "[large string]");
+        assert!(grown < 1 << 20, "the heap grew by {grown} bytes");
+    }
+
+    /// What the next call of `task` finds after a full collection, which frees
+    /// whatever nothing holds strongly any more.
+    fn call_after_a_collection(task: &mut Task) -> String {
+        let slot = task.worker.tasks.get_mut(&task.key).expect("the task");
+        let isolate = slot.isolate.as_mut().expect("its isolate");
+        Entered::new(&mut **isolate).isolate().low_memory_notification();
+        let output = task.call(FAR).expect("the call that looks");
+        String::from_utf8(output).expect("UTF-8 output")
+    }
+
+    /// A `WeakRef` holds its target until the run of JavaScript that made or
+    /// dereferenced it ends, not for as long as the task lives.
+    #[test]
+    fn what_a_weak_ref_holds_is_let_go_when_initialize_or_a_call_ends() {
+        // name, top level, what a call before the one that looks does (none: the
+        // first call looks), whether that call succeeds
+        let cases = [
+            ("made by initialization", "ref = new WeakRef({});", "", true),
+            ("made by a call", "", "ref = new WeakRef({}); return 1", true),
+            (
+                "made by a call that throws",
+                "",
+                "ref = new WeakRef({}); throw new Error()",
+                false,
+            ),
+            (
+                "made while the output is written",
+                "",
+                "return {get a() { ref = new WeakRef({}); return 1 }}",
+                true,
+            ),
+            (
+                "made by a call whose output is refused",
+                "",
+                "ref = new WeakRef({}); return 1n",
+                false,
+            ),
+            (
+                "dereferenced by a call",
+                "let strong = {}; ref = new WeakRef(strong);",
+                "ref.deref(); strong = null; return 1",
+                true,
+            ),
+        ];
+        for (name, top_level, first, succeeds) in cases {
+            let source = format!(
+                "let ref, calls = 0; {top_level}
+                 export function handle() {{
+                     if (!calls++) {{ {first} }}
+                     return ref.deref() === undefined ? 'let go' : 'held';
+                 }}"
+            );
+            on_v8_thread(move || {
+                let mut task = Task::initialize(source);
+                if !first.is_empty() {
+                    assert_eq!(task.call(FAR).is_ok(), succeeds, "{name}");
+                }
+                assert_eq!(call_after_a_collection(&mut task), r#""let go""#, "{name}");
+            });
+        }
+    }
+
+    /// Letting go of what `WeakRef`s hold runs none of the task's microtasks.
+    #[test]
+    fn ending_a_call_runs_no_microtask() {
+        on_v8_thread(|| {
+            let mut task = Task::initialize(
+                "let ran = false, calls = 0;
+                 export function handle() {
+                     if (calls++) return ran;
+                     Promise.resolve().then(() => { ran = true });
+                     return 1;
+                 }"
+                .to_owned(),
+            );
+            task.call(FAR).expect("the call that queues");
+            assert_eq!(task.call(FAR).expect("the call that looks"), b"false");
+        });
+    }
 
     /// The thread's CPU time grows while it computes and not while it waits,
     /// which is what tells it from the time a call took.
