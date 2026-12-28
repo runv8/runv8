@@ -91,6 +91,11 @@ type Config struct {
 	WorkingDirectoryRoots map[Role][]string `json:"-"`
 	HostMemoryMaxBytes    uint64            `json:"host_memory_max_bytes"`
 	CleanupTimeout        time.Duration     `json:"cleanup_timeout"`
+	// EmptyingCgroups names cgroups directly below CgroupSubtree that an earlier
+	// run left and that the Manager is still emptying. RejectUnknownPopulated
+	// does not count them. A spawn never takes one of these names: each spawn
+	// names its cgroup after a new random ID.
+	EmptyingCgroups []string `json:"-"`
 	// Diag receives the supervisor's lifecycle records; nil records nothing.
 	Diag *diaglog.Writer `json:"-"`
 	// ChildStderr is the children's stderr: the Manager's log destination,

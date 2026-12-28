@@ -79,8 +79,14 @@ func (readiness *managerReadinessFD) Close() error {
 }
 
 // managerRunCleanup preserves descriptor, socket, and runtime-writer ownership
-// until the RPC serve loop and every tracked worker have joined.
+// until the RPC serve loop and every tracked worker have joined, and the writer
+// lock also until a dump being written has.
 const managerTeardownTimeout = 5 * time.Second
+
+// managerDumpJoinTimeout bounds, within the teardown timeout, the wait for a
+// dump being written. It is short because nothing else of this process is
+// waiting on the dump, while the next Manager waits for this one to end.
+const managerDumpJoinTimeout = time.Second
 
 type managerRunCleanup struct {
 	logs                  *managerLog
@@ -100,6 +106,8 @@ type managerRunCleanup struct {
 	closePodCgroups       func() error
 	beginJournalRecovery  func()
 	waitJournalRecovery   func(context.Context) error
+	beginDumpStop         func()
+	waitDump              func(context.Context) error
 	closeDedicatedJournal func() error
 	closeWriterLock       func() error
 	teardownTimeout       time.Duration
@@ -129,10 +137,13 @@ func (cleanup managerRunCleanup) finish(runErr error) (result error) {
 	if cleanup.beginJournalRecovery != nil {
 		cleanup.beginJournalRecovery()
 	}
+	if cleanup.beginDumpStop != nil {
+		cleanup.beginDumpStop()
+	}
 
 	var teardownCtx context.Context
 	var cancelTeardown context.CancelFunc
-	if cleanup.waitServer != nil || cleanup.waitRegistry != nil || cleanup.waitManagerClose != nil || cleanup.waitRunner != nil || cleanup.waitJournalRecovery != nil || cleanup.cleanupOwnedSocket != nil {
+	if cleanup.waitServer != nil || cleanup.waitRegistry != nil || cleanup.waitManagerClose != nil || cleanup.waitRunner != nil || cleanup.waitJournalRecovery != nil || cleanup.waitDump != nil || cleanup.cleanupOwnedSocket != nil {
 		teardownTimeout := cleanup.teardownTimeout
 		if teardownTimeout <= 0 {
 			teardownTimeout = managerTeardownTimeout
@@ -201,6 +212,17 @@ func (cleanup managerRunCleanup) finish(runErr error) (result error) {
 	if cleanup.closeDedicatedJournal != nil {
 		if err := cleanup.closeDedicatedJournal(); err != nil {
 			return errors.Join(runErr, fmt.Errorf("close dedicated journal: %w", err))
+		}
+	}
+	// A dump uses neither the socket nor the journal, but an unjoined one may
+	// still write into the runtime directory: then only the writer lock is kept
+	// until process exit.
+	if cleanup.waitDump != nil {
+		dumpCtx, cancelDump := context.WithTimeout(teardownCtx, managerDumpJoinTimeout)
+		err := cleanup.waitDump(dumpCtx)
+		cancelDump()
+		if err != nil {
+			return errors.Join(runErr, fmt.Errorf("wait for the dump being written: %w", err))
 		}
 	}
 	if cleanup.closeWriterLock != nil {

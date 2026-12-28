@@ -20,6 +20,11 @@ breaks compatibility, is a minor release (0.2.0, for example).
 - When `install.sh` could not register the RuntimeClasses (for example because the k3s API was
   not up yet), it stopped there and left the Manager of `runv8-dedicated` Pods stopped. It now
   still starts the services, and says at the end what failed.
+- Single Manager: a shared Host of the previous run that was told to stop but takes more than a
+  second to end no longer keeps the Manager from starting.
+- When creating a Pod's sandbox failed at its very end (the request was canceled or timed out
+  just as the sandbox was made, or the task's address file could not be written), the task
+  service kept refusing containerd's Delete and Shutdown of it. Both now clean it up as usual.
 
 ### Improved
 
@@ -29,6 +34,9 @@ breaks compatibility, is a minor release (0.2.0, for example).
 - `install.sh` now says at the end when k3s has to be restarted, with the command; later runs ask
   again as long as the running k3s does not have the installed settings. A successful run also
   says when no restart is needed.
+- The Manager's log now counts the cgroup trees of the previous run that the Manager listed at
+  start: those removed (`cgroup.empty_confirmed`) and those still populated
+  (`cgroup.not_empty`), with reason `start_empty`. A count of zero is not logged.
 
 ## 0.1.0 - 2026-12-20
 
