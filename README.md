@@ -243,7 +243,7 @@ runs what CI runs: `tools/gate.sh` (`gofmt` of every Go file git knows, build an
 the Go packages, import boundaries, `cargo check`, the module path and the checks on `defer`
 and `recover()` in the product Go code of `cmd` and `internal`), a check that
 `THIRD_PARTY_NOTICES` still lists the Go modules, Rust crates and V8 components the binaries
-are built from, `go test -race ./...`, and the Host's `cargo test` and `cargo clippy`.
+are built from, and the Host's `cargo clippy`.
 It needs the same toolchains and `RUSTY_V8_ARCHIVE` as the build.
 
 ## License

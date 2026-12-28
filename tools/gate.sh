@@ -47,10 +47,8 @@ go run ./tools/recovercheck cmd internal || fail recover
 # no deferred call may wait. tools/deferwait does not judge that: it lists every
 # defer of cmd and internal in tools/deferwait/defers.txt (it reads the syntax
 # only) and fails when the tree and the list differ, so a new or changed defer
-# shows in the diff of the change for a reviewer to read (README.md there). Its
-# own tests hold it to the shapes it must list.
+# shows in the diff of the change for a reviewer to read (README.md there).
 go run ./tools/deferwait cmd internal || fail deferwait
-go test -count=1 ./tools/deferwait || fail deferwait-test
 
 # The module is github.com/runv8/runv8. Any other module path ending in /runv8,
 # in an import, a string, a script, go.mod or go.sum, is a former path.

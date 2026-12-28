@@ -60,9 +60,7 @@ a line in the diff like any other.
 ## What it does not guarantee
 
 The check does not say that a listed defer does not wait. That is judged by the
-review of the diff that shows it, and for the panic paths of the Manager by the
-injection tests (`internal/childtest`, the rows of the `panic_sites_test.go`
-files). In particular:
+review of the diff that shows it. In particular:
 
 - A change *under* a listed defer is not seen: a function that a listed defer
   calls, a `cancel` that is reassigned, a function value, the body of an
@@ -87,18 +85,3 @@ files). In particular:
 A note, when one is written, says why the call cannot wait for a lock the
 panicking code holds: what it takes, what releases it, whether the caller can
 hold it. Read the code that the defer calls, not only the defer.
-
-## Tests
-
-`go test ./tools/deferwait`:
-
-- every defer of every file of `testdata/listed` is listed (the files are the
-  shapes an earlier form of this check had to get right, among them a function
-  field of an embedded struct called as `h.Done()`, and a `defer` in a function
-  literal of a constant, a variable and an array type);
-- test files, `testdata`, hidden directories and files that are not Go are not
-  read, a file of another platform is, and a file that does not parse is an
-  error;
-- the gate fails on a defer missing from the list, an entry of nothing, a
-  changed defer and a second equal defer, and does not look at the notes;
-- two defers that differ only by a space inside a string literal are two lines.

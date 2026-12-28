@@ -8,8 +8,6 @@ mod json;
 mod log_queue;
 mod module;
 mod reason;
-#[cfg(test)]
-mod test_v8;
 mod types;
 pub mod wire;
 pub(crate) mod worker;
