@@ -580,7 +580,10 @@ func (r *Runner) logStarted(identity Identity) {
 	r.diag.Emit(record)
 }
 
-func (r *Runner) logStartFailed(identity Identity, reason string, _ error) {
+// logStartFailed records a run that ended before Ready, with the stage a
+// failed start's error names, if any; a canceled start failed at no stage. The
+// error's text is never written.
+func (r *Runner) logStartFailed(identity Identity, reason string, cause error) {
 	if r.diag == nil {
 		return
 	}
@@ -588,6 +591,10 @@ func (r *Runner) logStartFailed(identity Identity, reason string, _ error) {
 	record.Op, record.Result, record.Reason = "start", diag.ResultFailed, reason
 	record.Scope, record.Next = diag.ScopeSandbox, diag.NextNone
 	subject(&record, identity)
+	var staged interface{ FailedStage() string }
+	if reason == "start_failed" && errors.As(cause, &staged) {
+		record.Str(diag.FieldStage, staged.FailedStage())
+	}
 	r.diag.Emit(record)
 }
 

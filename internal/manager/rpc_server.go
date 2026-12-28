@@ -29,15 +29,24 @@ type IPCServer struct {
 	// launch is the launcher socket's transport; the server is its handler.
 	launch *launchsvc.Server
 
-	mu           sync.Mutex
+	// mu guards ownerConns and bootstrap. It is held while Manager.mu is
+	// waited for.
+	mu         sync.Mutex
+	ownerConns map[string]ownerEndpoint
+	bootstrap  map[string]*taskServiceBootstrapState
+	wg         sync.WaitGroup
+	ctx        context.Context
+	cancel     context.CancelFunc
+
+	// stopMu guards what Stop and WaitStopped use: closed, serveStarted,
+	// activeConns, stopDone, serveDone and joined. It may be taken with any
+	// other lock of the server or the Manager held. While it is held, none of
+	// those is taken but the two gates that BeginClose closes, so Stop and
+	// WaitStopped return while mu or Manager.mu is held.
+	stopMu       sync.Mutex
 	closed       bool
 	serveStarted bool
-	ownerConns   map[string]ownerEndpoint
 	activeConns  map[ipcEndpoint]struct{}
-	bootstrap    map[string]*taskServiceBootstrapState
-	wg           sync.WaitGroup
-	ctx          context.Context
-	cancel       context.CancelFunc
 
 	stopOnce        sync.Once
 	stopDone        chan struct{}
@@ -149,7 +158,7 @@ func NewIPCServer(manager *Manager) (*IPCServer, error) {
 		ownerConns: make(map[string]ownerEndpoint), activeConns: make(map[ipcEndpoint]struct{}), bootstrap: make(map[string]*taskServiceBootstrapState),
 		ctx: ctx, cancel: cancel,
 	}
-	server.launch = launchsvc.NewServer(server, &server.mu, server.stoppedLocked, listener, info)
+	server.launch = launchsvc.NewServer(server, &server.stopMu, server.stoppedLocked, listener, info)
 	if err := manager.attachRetirementIPC(server); err != nil {
 		_ = server.Close()
 		return nil, err
@@ -226,7 +235,7 @@ func newIPCServerTransport(manager *Manager, listener *net.UnixListener) *IPCSer
 		ownerConns: make(map[string]ownerEndpoint), activeConns: make(map[ipcEndpoint]struct{}), bootstrap: make(map[string]*taskServiceBootstrapState),
 		ctx: ctx, cancel: cancel,
 	}
-	server.launch = launchsvc.NewServer(server, &server.mu, server.stoppedLocked, listener, nil)
+	server.launch = launchsvc.NewServer(server, &server.stopMu, server.stoppedLocked, listener, nil)
 	return server
 }
 
@@ -237,15 +246,15 @@ func (s *IPCServer) ServeWithReady(ctx context.Context, ready func() error) erro
 	if s == nil || s.launch == nil || s.launch.Listener == nil || ctx == nil {
 		return ErrInvalidConfig
 	}
-	s.mu.Lock()
+	s.stopMu.Lock()
 	if s.closed || s.serveStarted {
-		s.mu.Unlock()
+		s.stopMu.Unlock()
 		return ErrFailedPrecondition
 	}
 	s.serveStarted = true
 	s.serveDone = make(chan struct{})
 	serveDone := s.serveDone
-	s.mu.Unlock()
+	s.stopMu.Unlock()
 	stop := make(chan struct{})
 	go func() {
 		select {
@@ -255,9 +264,9 @@ func (s *IPCServer) ServeWithReady(ctx context.Context, ready func() error) erro
 		case <-stop:
 		}
 	}()
-	// Close takes the server's lock and waits for its connections: it runs only
-	// after serve returns, so a panic in the accept loop, which may hold the
-	// lock, ends the process with its own stack instead of waiting on it.
+	// Close takes the server's locks and waits for its connections: it runs only
+	// after serve returns, so a panic in the accept loop, which may hold
+	// stopMu, ends the process with its own stack instead of waiting on it.
 	err := s.serve(ctx, ready)
 	close(stop)
 	_ = s.Close()
@@ -301,29 +310,30 @@ func (s *IPCServer) Close() error {
 }
 
 // Stop initiates transport shutdown. It does not join workers or remove an
-// externally owned socket pathname.
+// externally owned socket pathname, and it does not wait for a request that
+// holds s.mu or waits for Manager.mu: WaitStopped joins those.
 func (s *IPCServer) Stop() error {
 	if s == nil {
 		return nil
 	}
-	s.mu.Lock()
+	s.stopMu.Lock()
 	if s.stopDone == nil {
 		s.stopDone = make(chan struct{})
 	}
 	stopDone := s.stopDone
-	s.mu.Unlock()
+	s.stopMu.Unlock()
 	s.stopOnce.Do(func() {
 		defer close(stopDone)
 		r := diag.New(diag.LevelInfo, diag.EventManagerStopBegin)
 		r.Op, r.Result = "stop", diag.ResultOK
 		s.manager.emit(nil, r)
-		s.mu.Lock()
+		s.stopMu.Lock()
 		s.closed = true
 		if s.serveStarted {
 			// A serving server's stop is the Manager stopping itself. Its
 			// lifetime ends before any connection, bootstrap or lease does:
 			// from then on no lease's end is an owner loss, no end is asked
-			// and the list writes nothing. It ends under s.mu, so nothing
+			// and the list writes nothing. It ends under s.stopMu, so nothing
 			// that reads s.closed can stop a connection before it has ended.
 			// A server that never served (a failed start) leaves the Manager
 			// to its owner's cleanup.
@@ -336,7 +346,7 @@ func (s *IPCServer) Stop() error {
 		for conn := range s.activeConns {
 			connections = append(connections, conn)
 		}
-		s.mu.Unlock()
+		s.stopMu.Unlock()
 		if err := s.launch.CloseListener(); err != nil {
 			s.stopErr = err
 		}
@@ -352,14 +362,14 @@ func (s *IPCServer) WaitStopped(ctx context.Context) error {
 	if s == nil || ctx == nil {
 		return ErrInvalidConfig
 	}
-	s.mu.Lock()
+	s.stopMu.Lock()
 	if !s.closed {
-		s.mu.Unlock()
+		s.stopMu.Unlock()
 		return ErrFailedPrecondition
 	}
 	stopDone := s.stopDone
 	if stopDone == nil {
-		s.mu.Unlock()
+		s.stopMu.Unlock()
 		return ErrFailedPrecondition
 	}
 	if s.joined == nil {
@@ -382,7 +392,7 @@ func (s *IPCServer) WaitStopped(ctx context.Context) error {
 		}()
 	}
 	joined := s.joined
-	s.mu.Unlock()
+	s.stopMu.Unlock()
 	select {
 	case <-joined:
 		return nil
@@ -399,10 +409,10 @@ func (s *IPCServer) CleanupOwnedSocket(ctx context.Context) error {
 	if !s.launch.HasSocketOwner() {
 		return ErrFailedPrecondition
 	}
-	s.mu.Lock()
+	s.stopMu.Lock()
 	joined := s.joined
 	stopped := s.closed
-	s.mu.Unlock()
+	s.stopMu.Unlock()
 	if !stopped || joined == nil {
 		return ErrFailedPrecondition
 	}
@@ -418,23 +428,30 @@ func (s *IPCServer) CleanupOwnedSocket(ctx context.Context) error {
 }
 
 // stoppedLocked reports whether Stop has begun; the launcher transport calls it
-// with s.mu held.
+// with s.stopMu held.
 func (s *IPCServer) stoppedLocked() bool { return s.closed }
+
+// stopped is stoppedLocked for a caller that does not hold s.stopMu.
+func (s *IPCServer) stopped() bool {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	return s.closed
+}
 
 // open takes a launcher connection into the server: it is tracked with the
 // other endpoints until its call closes. A stopped server refuses it.
 func (s *IPCServer) Open(conn *launchsvc.Conn) (launchsvc.Call, bool) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	c := &rpcConn{server: s, conn: conn, ctx: ctx, cancel: cancel, peer: conn.Peer, id: s.nextConnID.Add(1), serveDone: make(chan struct{})}
-	s.mu.Lock()
+	s.stopMu.Lock()
 	if s.closed || s.ctx.Err() != nil {
-		s.mu.Unlock()
+		s.stopMu.Unlock()
 		c.stop()
 		c.finishServing()
 		return nil, false
 	}
 	s.activeConns[c] = struct{}{}
-	s.mu.Unlock()
+	s.stopMu.Unlock()
 	return c, true
 }
 
@@ -535,7 +552,7 @@ func (s *IPCServer) registerOwnerConn(conn ownerEndpoint, sandbox, session strin
 	s.manager.mu.Lock()
 	defer s.manager.mu.Unlock()
 	lifetime := s.manager.sandboxLifetimes[sandbox]
-	if s.closed || s.manager.sandboxRetirements[sandbox].SandboxID != "" || lifetime != nil && lifetime.row.Retiring {
+	if s.stopped() || s.manager.sandboxRetirements[sandbox].SandboxID != "" || lifetime != nil && lifetime.row.Retiring {
 		return ErrFailedPrecondition
 	}
 	s.ownerConns[session] = conn

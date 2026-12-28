@@ -790,8 +790,9 @@ func (m *Manager) applyTaskCall(task *taskRecord, life *hostLife, method hostpro
 		// the Prepare window (the gate's refusal, a full write queue). A
 		// refusal for a failed transport is the Host's own end's event, read
 		// here as by every caller. Its record names the outcome and the
-		// client's error by class.
-		m.noteTaskEndFailureLocked(task, method, unanswered(callNotWritten, result.Cause))
+		// client's error by class, and is written once both have decided
+		// whether this Host is asked again.
+		again := false
 		if method == hostproto.MethodPrepare {
 			refusal := api.HostRefusal{Reason: api.HostRefusalNotSent}
 			if errors.Is(result.Cause, hostpool.ErrHostRefused) {
@@ -799,11 +800,12 @@ func (m *Manager) applyTaskCall(task *taskRecord, life *hostLife, method hostpro
 			}
 			refuseTaskPrepareLocked(task, refusal)
 		} else {
-			m.retryTaskCallLocked(task, method, mode)
+			again = m.retryTaskCallLocked(task, method, mode)
 		}
 		m.raiseIfTransportFailedLocked(task, "host_lost", task.backend)
+		m.noteTaskEndFailureLocked(task, method, unanswered(callNotWritten, result.Cause), again && life.state == hostLive)
 	case hostpool.CallStreamFailed:
-		m.noteTaskEndFailureLocked(task, method, unanswered(callStreamFailed, result.Cause))
+		m.noteTaskEndFailureLocked(task, method, unanswered(callStreamFailed, result.Cause), false)
 		if life.state == hostLive {
 			m.raiseHostDoubtLocked(task.Host, task.Group, "host_lost")
 		}
@@ -866,8 +868,9 @@ func (m *Manager) applyTaskAnswerLocked(task *taskRecord, method hostproto.Metho
 	}
 	if answer := response.Error; answer != nil {
 		if (answer.Code == "worker_busy" || answer.Code == "task_busy") && answer.Receipt == nil {
-			m.noteTaskEndFailureLocked(task, method, hostBusyAnswer{code: answer.Code})
-			m.retryTaskCallLocked(task, method, mode)
+			again := m.retryTaskCallLocked(task, method, mode)
+			life := m.hostLifeOfLocked(task.Host)
+			m.noteTaskEndFailureLocked(task, method, hostBusyAnswer{code: answer.Code}, again && life != nil && life.state == hostLive)
 			return
 		}
 		m.raiseTaskHostDoubtLocked(task, "host_answer_impossible", string(method), fmt.Errorf("%s answered %s", method, answer.Code))
@@ -907,15 +910,18 @@ func (m *Manager) applyTaskAnswerLocked(task *taskRecord, method hostproto.Metho
 // nothing: 10 ms, doubling to 1 s (a Prepare: to 100 ms, within its
 // window of 1 s). An End answered once the task is ended
 // only clears out. An End of a mode below the end now wanted sets none: the
-// higher End is written in this hold.
-func (m *Manager) retryTaskCallLocked(task *taskRecord, method hostproto.Method, mode taskEndWant) {
+// higher End is written in this hold. It reports whether the list will ask
+// the call again, as far as the record says (the Host life is the caller's):
+// an End is not once the task is ended or its receipt is held (row 7).
+func (m *Manager) retryTaskCallLocked(task *taskRecord, method hostproto.Method, mode taskEndWant) bool {
 	if method == hostproto.MethodEnd && task.settle == settleEnded {
-		return
+		return false
 	}
 	end := &task.end
+	again := method != hostproto.MethodEnd || end.receipt == nil
 	if method == hostproto.MethodEnd && end.want > mode {
 		end.retryAt, end.retryDelay = time.Time{}, 0
-		return
+		return again
 	}
 	if end.retryDelay == 0 {
 		end.retryDelay = taskRetryFirst
@@ -926,6 +932,7 @@ func (m *Manager) retryTaskCallLocked(task *taskRecord, method hostproto.Method,
 		limit = taskPrepareRetryMax
 	}
 	end.retryDelay = min(2*end.retryDelay, limit)
+	return again
 }
 
 // receiveTaskReceiptLocked is receive(r): r is the complete receipt of the
@@ -1078,11 +1085,12 @@ func (m *Manager) raiseTaskHostDoubtLocked(task *taskRecord, cause, stage string
 	if cause == "host_answer_impossible" && !errors.Is(err, errHostAnswerImpossible) {
 		err = fmt.Errorf("%w: %w", errHostAnswerImpossible, err)
 	}
-	m.noteTaskEndFailureLocked(task, hostproto.Method(stage), err)
+	// A doubted Host is asked nothing again: its end settles the task.
+	m.noteTaskEndFailureLocked(task, hostproto.Method(stage), err, false)
 	m.raiseHostDoubtLocked(task.Host, task.Group, cause)
 }
 
-func (m *Manager) noteTaskEndFailureLocked(task *taskRecord, method hostproto.Method, err error) {
+func (m *Manager) noteTaskEndFailureLocked(task *taskRecord, method hostproto.Method, err error, again bool) {
 	failure := string(method)
 	if err != nil {
 		failure += ": " + err.Error()
@@ -1091,7 +1099,7 @@ func (m *Manager) noteTaskEndFailureLocked(task *taskRecord, method hostproto.Me
 		return
 	}
 	task.end.lastFailure = failure
-	m.logTaskEndFailed(task, method, err)
+	m.logTaskEndFailed(task, method, err, again)
 }
 
 // finalizeSettledTaskLocked finalizes a settled task for whoever asked. A

@@ -200,6 +200,7 @@ internal/manager/host_logs.go	manager.(*Manager).liveHostLogKeys	"defer m.mu.Unl
 internal/manager/host_startup.go	manager.(*Manager).awaitHostStartup	"defer timer.Stop()"
 internal/manager/host_startup.go	manager.(*Manager).awaitHostStartup	"defer m.mu.Unlock()"
 internal/manager/invoke_task.go	manager.(*Manager).applyInvokeCall	"defer m.mu.Unlock()"
+internal/manager/ipc_quiescence.go	manager.(*IPCServer).endpoints	"defer s.stopMu.Unlock()"
 internal/manager/manager.go	manager.NewManagerWithStartupContext	"defer startupCancel()"
 internal/manager/manager.go	manager.NewManagerWithStartupContext	"defer func() {\n\tif !startupSucceeded {\n\t\tlifecycleCancel()\n\t}\n}()"
 internal/manager/manager.go	manager.(*Manager).registerOwner	"defer func() {\n\tif !registered && ownerNetNS != nil {\n\t\t_ = ownerNetNS.Close()\n\t}\n}()"
@@ -247,6 +248,7 @@ internal/manager/rpc_bootstrap.go	manager.(*IPCServer).registerOwner	"defer stat
 internal/manager/rpc_server.go	manager.(*taskServiceBootstrapState).closeNamespace	"defer state.mu.Unlock()"
 internal/manager/rpc_server.go	manager.(*IPCServer).closeBootstrapNamespaces	"defer s.mu.Unlock()"
 internal/manager/rpc_server.go	manager.(*IPCServer).Stop	"defer close(stopDone)"
+internal/manager/rpc_server.go	manager.(*IPCServer).stopped	"defer s.stopMu.Unlock()"
 internal/manager/rpc_server.go	manager.(*rpcConn).dispatch	"defer cancel()"
 internal/manager/rpc_server.go	manager.(*Manager).DirectFrontInvoke	"defer cancel()"
 internal/manager/rpc_server.go	manager.(*IPCServer).registerOwnerConn	"defer s.mu.Unlock()"
@@ -542,8 +544,9 @@ internal/taskservice/manager_client.go	taskservice.(*snapshotQueuedClient).State
 internal/taskservice/manager_client.go	taskservice.(*snapshotQueuedClient).LookupTask	"defer slot.release()"	snapshotSlot.release receives the token the snapshot gate gave this slot; it is there, so it does not wait
 internal/taskservice/manager_client.go	taskservice.(*snapshotQueuedClient).Stats	"defer slot.release()"	snapshotSlot.release receives the token the snapshot gate gave this slot; it is there, so it does not wait
 internal/taskservice/manager_client.go	taskservice.(*snapshotQueuedClient).ReadPodCgroup	"defer slot.release()"	snapshotSlot.release receives the token the snapshot gate gave this slot; it is there, so it does not wait
-internal/taskservice/recovery.go	taskservice.BootstrapLaunch	"defer bundleFD.Close()"
-internal/taskservice/recovery.go	taskservice.BootstrapLaunch	"defer publication.Close()"
+internal/taskservice/recovery.go	taskservice.bootstrapLaunchWithin	"defer cancel()"
+internal/taskservice/recovery.go	taskservice.bootstrapLaunchWithin	"defer bundleFD.Close()"
+internal/taskservice/recovery.go	taskservice.bootstrapLaunchWithin	"defer publication.Close()"
 internal/taskservice/recovery.go	taskservice.StartTaskService	"defer func() { _ = service.manager.Close() }()"	closes the Manager client: observedManagerClient.Close reads whether the session is done (default branch) and notes it, then closes the client; the client registered here is DirectOwner's (its Close is a Once that takes DirectOwner.mu for short sections, closes the log buffer and cancels a context)
 internal/taskservice/recovery.go	taskservice.shutdownAfterManagerLoss	"defer cancel()"
 internal/taskservice/recovery.go	taskservice.retireOwnSocket	"defer cancel()"

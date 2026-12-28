@@ -68,7 +68,9 @@ type LaunchError struct {
 	Reason string
 	Option string
 	// Stage is the closed stage of a refusal whose reason the Manager
-	// named (api.Stage*), "" otherwise.
+	// named (api.Stage*), or, for a start whose deadline passed, the call that
+	// was not answered: "placement" (the placement Manager) or "bootstrap" (the
+	// Manager or Gateway that serves the Pod). "" otherwise.
 	Stage string
 	// Refusal: Reason is a closed reason the Manager named.
 	Refusal bool
@@ -99,15 +101,16 @@ func podLimitsLaunchError(err error) error {
 }
 
 // ManagedError is a managed task service's failure with the stage it failed in
-// (args, bundle, register, bind, serve); the stage, never the text, is
-// written.
+// (args, bundle, register, bind, serve). The run's end record writes the stage
+// of a failed start, never the text.
 type ManagedError struct {
 	Stage string
 	Err   error
 }
 
-func (e *ManagedError) Error() string { return e.Err.Error() }
-func (e *ManagedError) Unwrap() error { return e.Err }
+func (e *ManagedError) Error() string       { return e.Err.Error() }
+func (e *ManagedError) Unwrap() error       { return e.Err }
+func (e *ManagedError) FailedStage() string { return e.Stage }
 
 func managedError(stage string, err error) error {
 	var existing *ManagedError
@@ -117,11 +120,29 @@ func managedError(stage string, err error) error {
 	return &ManagedError{Stage: stage, Err: err}
 }
 
+// launchStartTimeout is how long after its beginning one `start` stops waiting
+// for an answer, whoever is to give it: the placement Manager, then a Gateway,
+// or one Manager. An address answered in time is published whatever the time.
+// containerd puts no limit of its own on `start`: it kills the launcher, with
+// nothing recorded, when the CRI request ends. kubelet gives that request 2
+// minutes for a container and 4 for a sandbox by default, so this is below
+// both, and the launcher can still say what it was waiting for.
+const launchStartTimeout = 100 * time.Second
+
 // BootstrapLaunch is Bootstrap with the launcher's level and stage times.
 func BootstrapLaunch(ctx context.Context, args []string, bundleDir string) (LaunchResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	return bootstrapLaunchWithin(ctx, launchStartTimeout, currentRoute(), args, bundleDir)
+}
+
+// bootstrapLaunchWithin is BootstrapLaunch over route, waiting for answers
+// until one deadline, timeout from now. A request that was sent is not sent
+// again because the deadline passed.
+func bootstrapLaunchWithin(ctx context.Context, timeout time.Duration, route launcherRoute, args []string, bundleDir string) (LaunchResult, error) {
+	wait, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var result LaunchResult
 	stageStart := time.Now()
 	stage := func(name string) {
@@ -175,7 +196,6 @@ func BootstrapLaunch(ctx context.Context, args []string, bundleDir string) (Laun
 		return result, launchError("bundle_invalid", errors.New("startup bundle has an unsupported container type"))
 	}
 	result.TaskID, result.SandboxID = parsed.taskID, sandboxID
-	route := currentRoute()
 	runtimeDir, managerSocket := route.runtimeDir, route.managerSocket
 	if err := validatePrivateDirectory(runtimeDir); err != nil {
 		return result, launchError("manager_unreachable", fmt.Errorf("validate configured runtime root: %w", err))
@@ -193,45 +213,82 @@ func BootstrapLaunch(ctx context.Context, args []string, bundleDir string) (Laun
 	}
 	stage("validate")
 	var sent bool
+	// asked is the stage of the last call: whose answer the launcher waits for.
+	var asked string
+	// earlier is the failed request that the last call follows, if any. It
+	// stands when the deadline kept that call from being sent.
+	var earlier struct {
+		asked string
+		err   error
+	}
 	call := func() (api.BootstrapEnsureTaskServiceResponse, error) {
-		sent = false
+		sent, earlier.err = false, nil
+		asked = "bootstrap"
+		if placementEnabled && !direct {
+			asked = "placement"
+		}
 		if !direct {
 			if err := validateManagerSocket(runtimeDir, managerSocket); err != nil {
 				return api.BootstrapEnsureTaskServiceResponse{}, launchError("manager_unreachable", fmt.Errorf("validate configured manager socket: %w", err))
 			}
-			return bootstrapEnsureTaskService(ctx, managerSocket, sandboxID, validatedBundle, parsed.debug, route.placement, "", "", nil, &sent)
+			return bootstrapEnsureTaskService(wait, managerSocket, sandboxID, validatedBundle, parsed.debug, route.placement, "", "", nil, &sent)
 		}
 		if err := validateAssignmentSocket(runtimeDir, assignment); err != nil {
 			return api.BootstrapEnsureTaskServiceResponse{}, err
 		}
 		identity := socketIdentity{device: assignment.SocketDev, inode: assignment.SocketIno}
-		return bootstrapEnsureTaskService(ctx, assignment.SocketPath, sandboxID, validatedBundle, parsed.debug, route.placement, assignment.AssignmentID, assignment.GatewayGeneration, &identity, &sent)
+		return bootstrapEnsureTaskService(wait, assignment.SocketPath, sandboxID, validatedBundle, parsed.debug, route.placement, assignment.AssignmentID, assignment.GatewayGeneration, &identity, &sent)
+	}
+	// callAfter is call after a request that failed with last.
+	callAfter := func(last error) (api.BootstrapEnsureTaskServiceResponse, error) {
+		lastAsked := asked
+		response, err := call()
+		earlier.asked, earlier.err = lastAsked, last
+		return response, err
 	}
 	response, err := call()
-	if placementEnabled && ctx.Err() == nil && err != nil {
+	if placementEnabled && wait.Err() == nil && err != nil {
 		if direct && (deleteDeadErrorCode(err) == api.CodeUnavailable || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)) {
 			direct = false
-			response, err = call()
+			response, err = callAfter(err)
 			if err == nil && !response.Placed {
 				err = errors.New("placement manager did not return a placement")
 			}
 		}
-		if !direct && sent && ctx.Err() == nil && err != nil && (deleteDeadErrorCode(err) == api.CodeUnavailable || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)) {
-			assignment, err = placement.LoadSandboxAssignment(filepath.Join(runtimeDir, "assignments"), runtimeDir, sandboxID)
-			if err == nil {
-				direct = true
-				response, err = call()
+		if !direct && sent && wait.Err() == nil && err != nil && (deleteDeadErrorCode(err) == api.CodeUnavailable || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)) {
+			// Without an assignment to go on with, the failure stays the
+			// request's.
+			if current, loadErr := placement.LoadSandboxAssignment(filepath.Join(runtimeDir, "assignments"), runtimeDir, sandboxID); loadErr == nil {
+				assignment, direct = current, true
+				response, err = callAfter(err)
 			}
 		}
 	}
 	if err == nil && response.Placed {
 		assignment, err = placement.LoadSandboxAssignment(filepath.Join(runtimeDir, "assignments"), runtimeDir, sandboxID)
-		if err == nil {
-			direct = true
-			response, err = call()
+		if err != nil {
+			return result, bootstrapRefusal(err)
 		}
+		direct = true
+		response, err = call()
 	}
 	if err != nil {
+		// The clock says whether the deadline has passed: a connection can
+		// report it just before wait does.
+		deadline, _ := wait.Deadline()
+		late := !time.Now().Before(deadline)
+		if late && !sent && earlier.err != nil {
+			asked, err = earlier.asked, earlier.err
+		}
+		// An answer that was read says more than the deadline that passed
+		// since.
+		var coded *rpcCodeError
+		if late && !errors.As(err, &coded) {
+			if !errors.Is(err, context.DeadlineExceeded) {
+				err = fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+			}
+			return result, &LaunchError{Reason: "deadline", Stage: asked, Code: api.CodeDeadlineExceeded, Err: fmt.Errorf("no answer to the %s call before the start's deadline: %w", asked, err)}
+		}
 		var launch *LaunchError
 		if errors.As(err, &launch) {
 			return result, err

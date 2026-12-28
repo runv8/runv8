@@ -58,7 +58,7 @@ func (e incarnationExhausted) Error() string { return e.err.Error() }
 func (e incarnationExhausted) Unwrap() error { return e.err }
 
 type createDecision struct {
-	reason, next, scope, stage, blocker, hostCode string
+	reason, next, scope, stage, blocker, hostCode, class string
 }
 
 // conclude is the Create's one exit: it classifies the outcome, records its
@@ -118,6 +118,12 @@ func (c *createCall) classify(err error) (error, createDecision, bool) {
 			decision.scope = diag.ScopeProcess
 		case api.ReasonCleanupUncertain:
 			decision.next = diag.NextOperator
+		case api.ReasonRSSUnavailable:
+			// The reason covers a late measurement and a failed one; the
+			// record tells them apart.
+			if errors.Is(err, hostpool.ErrRSSLate) {
+				decision.class = diag.ClassDeadlineExceeded
+			}
 		}
 		return err, decision, true
 	}
@@ -161,6 +167,9 @@ func (c *createCall) emitDecision(d createDecision) {
 	}
 	if d.hostCode != "" {
 		r.Str(diag.FieldCode, d.hostCode)
+	}
+	if d.class != "" {
+		r.Str(diag.FieldClass, d.class)
 	}
 	m.emit(c.ctx, r)
 }

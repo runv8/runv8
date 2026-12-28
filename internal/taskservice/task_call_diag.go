@@ -63,7 +63,11 @@ func (o *taskCallObservation) record(p taskCallPending, stage string) diag.Recor
 	r.Set(diag.IDSandbox, o.service.sandboxID).Set(diag.IDTask, p.task)
 	r.SetNum(diag.NumConn, int64(o.conn)).SetNum(diag.NumSeq, int64(p.seq))
 	r.SetNum(diag.NumPeerPID, int64(o.peerPID)).SetNum(diag.NumPeerStart, int64(o.peerStart))
-	r.Str(diag.FieldMethod, p.method).Str(diag.FieldStage, stage)
+	// A frame that could not be read names no method: the field is left out.
+	if p.method != "" {
+		r.Str(diag.FieldMethod, p.method)
+	}
+	r.Str(diag.FieldStage, stage)
 	target := "task"
 	if p.exec {
 		target = "exec"
