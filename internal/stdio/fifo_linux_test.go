@@ -184,10 +184,19 @@ func TestLinesBeyondTheFIFOAreCounted(t *testing.T) {
 func TestEndedSinkEndsTheOutput(t *testing.T) {
 	for _, test := range []struct {
 		name string
-		end  func(*Sink)
+		end  func(*testing.T, *Sink)
 	}{
-		{"finish", func(s *Sink) { s.Finish(time.Now().Add(10*time.Second), 1, true); <-s.Done() }},
-		{"close", func(s *Sink) { _ = s.Close() }},
+		// The reader reads nothing until the sink has ended: the end does not
+		// wait for it until the Finish deadline.
+		{"finish", func(t *testing.T, s *Sink) {
+			s.Finish(time.Now().Add(time.Minute), 1, true)
+			select {
+			case <-s.Done():
+			case <-time.After(30 * time.Second):
+				t.Fatal("the sink waits for a reader that does not read")
+			}
+		}},
+		{"close", func(_ *testing.T, s *Sink) { _ = s.Close() }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			paths := testFIFO(t)
@@ -195,10 +204,52 @@ func TestEndedSinkEndsTheOutput(t *testing.T) {
 			sink := openSink(t, paths)
 			writeLine(t, sink, api.LogStdout, 1, "one")
 			waitCounters(t, sink, func(c Counters) bool { return c.Written == 1 })
-			test.end(sink)
+			test.end(t, sink)
 			content, err := io.ReadAll(reader)
 			if err != nil || string(content) != "one\n" {
 				t.Fatalf("output = %q (%v), want %q and its end", content, err, "one\n")
+			}
+		})
+	}
+}
+
+// A finished sink gives its readers readWait to take what is left in either
+// output before it ends them.
+func TestFinishWaitsForEitherOutputToBeRead(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		level api.LogLevel
+	}{
+		{"stdout", api.LogStdout},
+		{"stderr", api.LogStderr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			paths := testFIFO(t)
+			paths.Stderr = filepath.Join(paths.Root, "err")
+			if err := syscall.Mkfifo(paths.Stderr, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			stdout, stderr := openReader(t, paths.Stdout), openReader(t, paths.Stderr)
+			sink := openSink(t, paths)
+			writeLine(t, sink, test.level, 1, "one")
+			start := time.Now()
+			sink.Finish(start.Add(time.Minute), 1, true)
+			select {
+			case <-sink.Done():
+			case <-time.After(30 * time.Second):
+				t.Fatal("the sink waits for a reader that does not read")
+			}
+			if waited := time.Since(start); waited < readWait {
+				t.Fatalf("the sink ended %v after Finish with a line unread, want %v or more", waited, readWait)
+			}
+			written, empty := stdout, stderr
+			if test.level == api.LogStderr {
+				written, empty = stderr, stdout
+			}
+			for reader, want := range map[*os.File]string{written: "one\n", empty: ""} {
+				if got, err := io.ReadAll(reader); err != nil || string(got) != want {
+					t.Fatalf("output = %q (%v), want %q", got, err, want)
+				}
 			}
 		})
 	}

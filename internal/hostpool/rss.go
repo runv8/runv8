@@ -65,9 +65,12 @@ func (p *Pool) SampleHostRSS(ctx context.Context, identity supervisor.ProcessIde
 	if err := CheckRSSDeadline(sampleCtx, deadline, time.Now); err != nil {
 		return RSSSample{}, err
 	}
-	if err := validateCachedHostIdentity(sampleCtx, p, identity); err != nil {
+	cached, err := cachedReadyHost(sampleCtx, p, identity)
+	if err != nil {
 		return RSSSample{}, err
 	}
+	// The sample itself proves the process: it reads its start time before and
+	// after its resident pages. Around it, the pool must hold the same entry.
 	bytes, err := sampleLinuxProcessRSS(sampleCtx, identity, "/proc", os.ReadFile, time.Now)
 	if err != nil {
 		return RSSSample{}, err
@@ -75,8 +78,12 @@ func (p *Pool) SampleHostRSS(ctx context.Context, identity supervisor.ProcessIde
 	if err := CheckRSSDeadline(sampleCtx, deadline, time.Now); err != nil {
 		return RSSSample{}, err
 	}
-	if err := validateCachedHostIdentity(sampleCtx, p, identity); err != nil {
+	current, err := cachedReadyHost(sampleCtx, p, identity)
+	if err != nil {
 		return RSSSample{}, err
+	}
+	if current != cached {
+		return RSSSample{}, fmt.Errorf("RoleHost READY cache entry changed during the RSS sample: %w", ErrHostProcessGone)
 	}
 	completedAt := time.Now()
 	if !completedAt.Before(deadline) {
@@ -194,40 +201,23 @@ func cachedReadyBindingLocked(
 	return entry, ReadyBindingCheck{Status: ReadyBindingExactReadyLive, Identity: identity}, nil
 }
 
-func validateCachedHostIdentity(ctx context.Context, pool *Pool, identity supervisor.ProcessIdentity) error {
-	if pool == nil || ctx == nil {
-		return fmt.Errorf("invalid cached Host identity check: %w", ErrRSSUnavailable)
-	}
+// cachedReadyHost returns the one READY entry the pool holds for the identity.
+// It reads nothing of the process.
+func cachedReadyHost(ctx context.Context, pool *Pool, identity supervisor.ProcessIdentity) (*hostStartup, error) {
 	if identity.Validate() != nil || identity.Role != supervisor.RoleHost || identity.ManagerBootID != pool.config.ManagerBootID {
-		return fmt.Errorf("invalid or foreign RoleHost identity: %w", ErrRSSUnavailable)
-	}
-	if _, ok := ctx.Deadline(); !ok {
-		return fmt.Errorf("cached Host identity check requires an absolute deadline: %w", ErrRSSUnavailable)
+		return nil, fmt.Errorf("invalid or foreign RoleHost identity: %w", ErrRSSUnavailable)
 	}
 	if err := lockHostPoolUntil(ctx, &pool.mu); err != nil {
-		return fmt.Errorf("lock READY host cache: %w", err)
+		return nil, fmt.Errorf("lock READY host cache: %w", err)
 	}
+	defer pool.mu.Unlock()
 	matched := findCachedHostByIdentityLocked(pool, identity)
-	pool.mu.Unlock()
 	if matched == nil {
 		// The pool no longer holds this incarnation as its READY Host: it was
 		// released or replaced.
-		return fmt.Errorf("RoleHost identity is not one uniquely cached READY host: %w", ErrHostProcessGone)
+		return nil, fmt.Errorf("RoleHost identity is not one uniquely cached READY host: %w", ErrHostProcessGone)
 	}
-	if err := verifyLiveProcessIncarnation(ctx, identity); err != nil {
-		return err
-	}
-	if err := lockHostPoolUntil(ctx, &pool.mu); err != nil {
-		return fmt.Errorf("relock READY host cache: %w", err)
-	}
-	defer pool.mu.Unlock()
-	if err := CheckRSSDeadline(ctx, ctxDeadline(ctx), time.Now); err != nil {
-		return err
-	}
-	if findCachedHostByIdentityLocked(pool, identity) != matched {
-		return fmt.Errorf("RoleHost READY cache entry changed during identity check: %w", ErrHostProcessGone)
-	}
-	return nil
+	return matched, nil
 }
 
 func findCachedHostByIdentityLocked(pool *Pool, identity supervisor.ProcessIdentity) *hostStartup {
@@ -273,11 +263,6 @@ func sameHostBackendObject(left, right Backend) bool {
 		return false
 	}
 	return reflect.ValueOf(left).Pointer() == reflect.ValueOf(right).Pointer()
-}
-
-func verifyLiveProcessIncarnation(ctx context.Context, identity supervisor.ProcessIdentity) error {
-	_, err := observeProcessIncarnation(ctx, identity, os.ReadFile)
-	return err
 }
 
 func observeProcessIncarnation(

@@ -4,7 +4,6 @@ package supervisor
 
 import (
 	"bytes"
-	"encoding/json"
 	"sort"
 )
 
@@ -84,20 +83,15 @@ func (s *Supervisor) Processes(role Role, subject string) ([]ProcessRecord, erro
 	return processes, nil
 }
 
-// DumpRecords gives every record by name, supervisor-process.<spawn ID>.json
-// -> its JSON object, under the table's lock. It is for the Manager's
-// diagnostic dump only.
-func (s *Supervisor) DumpRecords() map[string][]byte {
+// DumpRecords gives put a copy of every record, under its kind and SpawnID,
+// under the table's lock. It is for the Manager's diagnostic dump only.
+func (s *Supervisor) DumpRecords(put func(kind, id string, value any)) {
 	if s == nil || s.state == nil {
-		return nil
+		return
 	}
 	s.state.mu.Lock()
 	defer s.state.mu.Unlock()
-	out := make(map[string][]byte, len(s.state.records))
 	for spawnID, process := range s.state.records {
-		if data, err := json.Marshal(process); err == nil {
-			out[ProcessRecordKind+"."+spawnID+".json"] = data
-		}
+		put(ProcessRecordKind, spawnID, copiedRecord(process))
 	}
-	return out
 }

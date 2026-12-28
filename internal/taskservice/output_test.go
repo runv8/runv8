@@ -203,6 +203,85 @@ func TestShutdownThatCannotFinalizeStillEndsTheOutputs(t *testing.T) {
 	}
 }
 
+// failedStartManager fails a Start of a task that logged before it exited.
+type failedStartManager struct {
+	*outputManager
+	log func()
+}
+
+func (m failedStartManager) Start(context.Context, api.TaskKey) error {
+	m.log()
+	return api.ErrFailedPrecondition
+}
+
+// containerd closes its end of an output as soon as a Start fails, without
+// reading it to its end: a failed Start answers only once the outputs of its
+// exited task have ended.
+func TestFailedStartAnswersAfterItsOutputEnds(t *testing.T) {
+	sink, reader := outputFIFO(t)
+	last := uint64(1)
+	service := outputService(failedStartManager{
+		outputManager: &outputManager{
+			before: api.Snapshot{Key: outputKey, State: api.StateCreated, TaskKind: api.TaskApp},
+			exit:   api.Exit{Code: 1, Confirmed: true, ExitedAt: time.Now(), LogSeq: &last},
+		},
+		log: func() {
+			if err := sink.Write(stdio.LogEvent{Level: api.LogStderr, Seq: 1, Message: "one"}); err != nil {
+				t.Error(err)
+			}
+		},
+	}, sink)
+	// The test is the forwarder: it holds the finishing at its barrier. The
+	// long budget keeps the finishing, and the Start's wait, from running out
+	// while it is held.
+	service.outputBarriers = make(chan *outputBarrier)
+	service.forwardDone = make(chan struct{})
+	service.outputDrainBudget = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// answered says whether the outputs had ended when the Start answered.
+	answered := make(chan bool, 1)
+	go func() {
+		if _, err := service.Start(ctx, &task.StartRequest{ID: outputKey.TaskID}); err == nil {
+			t.Error("the Start succeeded")
+		}
+		select {
+		case <-sink.Done():
+			answered <- true
+		default:
+			answered <- false
+		}
+	}()
+	var barrier *outputBarrier
+	select {
+	case barrier = <-service.outputBarriers:
+	case <-answered:
+		t.Fatal("the Start answered without ending the outputs")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the outputs are not being ended")
+	}
+	// A Start that waits cannot answer here, however long this looks.
+	select {
+	case <-answered:
+		t.Fatal("the Start answered while the outputs were being ended")
+	case <-time.After(10 * time.Millisecond):
+	}
+	// The forwarder has returned: no barrier is waited for after this one.
+	close(service.forwardDone)
+	close(barrier.released)
+	select {
+	case ended := <-answered:
+		if !ended {
+			t.Fatal("the Start answered before the outputs had ended")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the Start does not answer")
+	}
+	if got, want := readAll(t, reader), "one\n"; got != want {
+		t.Fatalf("output = %q, want %q", got, want)
+	}
+}
+
 // startingManager answers a Create as if the task had been started before the
 // Create returned: its records arrive while the Create is still pending.
 type startingManager struct {

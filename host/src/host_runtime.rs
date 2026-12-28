@@ -406,6 +406,16 @@ struct Registry {
 
 type SharedRegistry = Arc<Mutex<Registry>>;
 
+/// The worker a new task goes to: the first one with the least load, looking
+/// from `next_worker` (the one after the last chosen) on and around. With no
+/// difference in load this is round-robin.
+fn least_loaded_worker(load: &[usize], next_worker: usize) -> usize {
+    (0..load.len())
+        .map(|step| (next_worker % load.len() + step) % load.len())
+        .min_by_key(|&worker| load[worker])
+        .unwrap_or(0)
+}
+
 fn try_lock_control<'a, T>(
     mutex: &'a Mutex<T>,
     busy_message: &'static str,
@@ -667,15 +677,21 @@ impl Host {
                 message: "host task capacity is full",
             });
         }
-        let previous_next_worker = registry.next_worker;
         let previous_operation_id = registry.next_control_operation_id;
-        let worker_id = (registry.next_worker % self.workers.len()) as u16;
+        // A worker's load, as of now: the Invokes accepted for its tasks and
+        // not yet answered, and its tasks being initialized. A task stays on
+        // the worker chosen here.
+        let mut load = vec![0; self.workers.len()];
+        for entry in registry.tasks.values() {
+            load[usize::from(entry.worker_id)] +=
+                entry.accepted_invokes + usize::from(entry.phase == TaskPhase::Initializing);
+        }
+        let worker_id = least_loaded_worker(&load, registry.next_worker) as u16;
         let worker_sender = self
             .workers
             .get(usize::from(worker_id))
             .ok_or_else(internal_worker_error)?;
         let operation_id = Self::reserve_control_operation(&mut registry)?;
-        registry.next_worker = registry.next_worker.wrapping_add(1);
         let phase_version = 1;
         let token = ControlOperationToken {
             key: key.clone(),
@@ -714,7 +730,6 @@ impl Host {
             registry.tasks.remove(&key);
             registry.pending_owner_operations.remove(&operation_id);
             registry.next_control_operation_id = previous_operation_id;
-            registry.next_worker = previous_next_worker;
             return Err(match error {
                 TrySendError::Full(_) => HostError {
                     code: "worker_busy",
@@ -723,6 +738,7 @@ impl Host {
                 TrySendError::Disconnected(_) => worker_unavailable(),
             });
         }
+        registry.next_worker = usize::from(worker_id) + 1;
         Ok(ControlAdmission::Pending(ControlResponseTicket {
             request_id,
             deadline,
@@ -4151,6 +4167,35 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
     control_result?;
     invoke_result?;
     worker_result
+}
+
+#[cfg(test)]
+mod worker_placement {
+    use super::least_loaded_worker;
+
+    #[test]
+    fn a_new_task_goes_to_the_least_loaded_worker_in_turn() {
+        // The load of each worker, the worker to look from, and the workers
+        // chosen for tasks placed one after another under that load.
+        let cases: [(&str, [usize; 4], usize, &[usize]); 5] = [
+            ("no load is round-robin", [0, 0, 0, 0], 0, &[0, 1, 2, 3, 0, 1]),
+            ("one busy worker", [5, 0, 0, 0], 0, &[1, 2, 3, 1, 2, 3]),
+            ("two busy workers", [5, 5, 0, 0], 0, &[2, 3, 2, 3]),
+            ("all busy", [3, 1, 2, 1], 0, &[1, 3, 1, 3]),
+            ("wraps around", [0, 0, 1, 0], 7, &[3, 0, 1, 3]),
+        ];
+        for (name, load, mut next_worker, want) in cases {
+            let chosen: Vec<usize> = want
+                .iter()
+                .map(|_| {
+                    let worker = least_loaded_worker(&load, next_worker);
+                    next_worker = worker + 1;
+                    worker
+                })
+                .collect();
+            assert_eq!(chosen, want, "{name}");
+        }
+    }
 }
 
 #[cfg(test)]

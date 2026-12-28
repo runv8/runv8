@@ -29,6 +29,10 @@ const (
 	finalReserve = 2 * fifoWriteBudget
 	pollInterval = 10 * time.Millisecond
 
+	// A sink ended by Finish waits up to readWait for what its FIFOs hold to
+	// be read. On a busy 2-CPU node containerd took up to 0.16 s.
+	readWait = time.Second
+
 	// pipeAtomicBytes is PIPE_BUF: a non-blocking write to a FIFO of at most
 	// this many bytes is taken whole or not at all.
 	pipeAtomicBytes = 4096
@@ -503,6 +507,7 @@ func (s *linuxSink) discardQueuedLocked() {
 // process with its own stack instead of waiting on the lock.
 func (s *linuxSink) run() {
 	s.writeLoop()
+	s.awaitRead()
 	s.endDrain()
 	s.cleanupFDs()
 	close(s.done)
@@ -543,6 +548,39 @@ func (s *linuxSink) writeLoop() {
 			return
 		}
 	}
+}
+
+// awaitRead waits, after a Finish, until the FIFOs are empty: a reader told of
+// a failure may close its end without reading what is left, as containerd does
+// when a Start fails. The wait ends after readWait, by the Finish deadline or
+// with the sink's context, so a reader that does not read delays the end by no
+// more than that; a sink ended by Close does not wait.
+func (s *linuxSink) awaitRead() {
+	s.mu.Lock()
+	deadline := s.drainDeadline
+	s.mu.Unlock()
+	if limit := time.Now().Add(readWait); limit.Before(deadline) {
+		deadline = limit
+	}
+	for wait := time.Millisecond; s.ctx.Err() == nil && s.holdsUnread() && time.Now().Before(deadline); wait = min(2*wait, pollInterval) {
+		time.Sleep(wait)
+	}
+}
+
+// holdsUnread reports bytes not yet read in a FIFO the sink still writes to.
+// Only the writer goroutine, which calls it, changes writerFD.
+func (s *linuxSink) holdsUnread() bool {
+	for _, destination := range s.destinations {
+		if destination.writerFD < 0 {
+			continue
+		}
+		var unread int32
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(destination.writerFD), syscall.TIOCINQ, uintptr(unsafe.Pointer(&unread)))
+		if errno == 0 && unread > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // drained reports a Finish whose queue is empty. Finish wakes the writer
