@@ -21,9 +21,8 @@ func (s *Supervisor) ForgetRetired(ctx context.Context, identity ProcessIdentity
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	lock := s.lockFor(identity.SpawnID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.state.locks.Lock(identity.SpawnID)
+	defer unlock()
 	process, err := s.loadRecord(identity)
 	if errors.Is(err, ErrUnknownProcess) {
 		// Already forgotten: forgetting again is idempotent.

@@ -17,9 +17,8 @@ func (s *Supervisor) ConfirmFailedRetired(ctx context.Context, expected ProcessR
 	if err := s.validateFailedRetired(ctx, expected); err != nil {
 		return FailedStartRetiredEvidence{}, err
 	}
-	lock := s.lockFor(expected.SpawnID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.state.locks.Lock(expected.SpawnID)
+	defer unlock()
 	current, err := s.loadExactFailedRetired(expected)
 	if err != nil {
 		return FailedStartRetiredEvidence{}, err

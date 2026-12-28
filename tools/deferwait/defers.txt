@@ -29,7 +29,7 @@ cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManager	"defer cancelLife
 cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManager	"defer cancelStartup()"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).Open	"defer h.mu.Unlock()"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).selectGateway	"defer conn.Close()"	closes the go-systemd connection this function opened: its godbus connection's own Once and short locks, the transport, and the wait for godbus's delivery goroutine to end (godbus v5.1.0 default_handler.go:339-341), which closes its done channel first so that goroutine does not wait on the caller
-cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).gatewayStopped	"defer hold.unlock()"	gatewayLock.unlock / retirementHold.unlock: gives back the token this hold took from a channel made for it; the send or receive finds room or the token, so it does not wait
+cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).gatewayStopped	"defer hold.unlock()"	gatewayLock.unlock is a keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).sandboxDirectoryAbsent	"defer unix.Close(root)"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).sandboxDirectoryAbsent	"defer unix.Close(parent)"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).reclaimAssignment	"defer func() {\n\tif !keep {\n\t\t_ = unix.Close(lockFD)\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
@@ -146,6 +146,8 @@ internal/hostpool/socket_cleanup.go	hostpool.verifyAbsentUnpinnedHostEndpoints	"
 internal/hostpool/socket_pin.go	hostpool.(*Pool).pinHostSockets	"defer p.socketPinMu.Unlock()"
 internal/hostpool/socket_pin.go	hostpool.(*Pool).deleteHostSocketPin	"defer unix.Close(parent)"
 internal/hostpool/socket_pin.go	hostpool.(*Pool).deleteHostSocketPin	"defer p.socketPinMu.Unlock()"
+internal/keylock/keylock.go	keylock.(*Set).use	"defer s.mu.Unlock()"
+internal/keylock/keylock.go	keylock.(*Set).leave	"defer s.mu.Unlock()"
 internal/launchsvc/server.go	launchsvc.(*Server).CleanupOwnedSocket	"defer l.cleanupMu.Unlock()"
 internal/launchsvc/server.go	launchsvc.(*Server).Serve	"defer l.wg.Done()"
 internal/launchsvc/server.go	launchsvc.(*Server).Serve	"defer func() { <-l.connections }()"	receives the connection permit this goroutine's parent sent into l.connections before it started it, so it is there
@@ -257,8 +259,8 @@ internal/manager/rpc_socket_records.go	manager.(*IPCServer).startTaskServiceReti
 internal/manager/rpc_socket_records.go	manager.(*IPCServer).bootstrapState	"defer s.mu.Unlock()"
 internal/manager/rpc_socket_records.go	manager.(*IPCServer).forgetBootstrap	"defer s.mu.Unlock()"
 internal/manager/rpc_socket_records.go	manager.(*IPCServer).whileBootstrapCurrent	"defer s.mu.Unlock()"
-internal/manager/rss_admission.go	manager.(*Manager).sampleHostRSSForAdmission	"defer func() {\n\tif err != nil {\n\t\tm.unlockRPC()\n\t}\n}()"	Manager.unlockRPC clears diagRPC and unlocks Manager.mu on the error path: releases, does not wait
 internal/manager/rss_admission.go	manager.(*Manager).sampleHostRSSForAdmission	"defer cancel()"
+internal/manager/rss_admission.go	manager.(*Manager).sampleHostRSSForAdmission	"defer func() {\n\tif err != nil {\n\t\tm.unlockRPC()\n\t}\n}()"	Manager.unlockRPC clears diagRPC and unlocks Manager.mu on the error path: releases, does not wait
 internal/manager/rss_admission.go	manager.(*Manager).startHostRSSObserverLocked	"defer m.rssWG.Done()"
 internal/manager/rss_admission.go	manager.(*Manager).startHostRSSObserverLocked	"defer ticker.Stop()"
 internal/manager/rss_admission.go	manager.(*Manager).observeHostRSS	"defer cancel()"
@@ -409,11 +411,11 @@ internal/podfront/http.go	podfront.inNetNS	"defer unix.Close(fd)"
 internal/podfront/http.go	podfront.BindPodHTTPIdentified	"defer func() {\n\tif fd >= 0 {\n\t\t_ = unix.Close(fd)\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
 internal/podfront/http.go	podfront.ActivatePodHTTP	"defer file.Close()"
 internal/podfront/http.go	podfront.(*httpFront).ServeHTTP	"defer cancel()"
-internal/podfront/inproc.go	podfront.StartFront	"defer server.Close()"
+internal/podfront/inproc.go	podfront.StartFront	"defer closeServing(server, served)"	the Front's body holds no lock: Close closes the server, Serve then returns and closes served, and neither takes a lock of the product
 internal/podfront/registry.go	podfront.(*Registry).SetFailureHandler	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.(*Registry).SetInvoke	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.(*Registry).runEnsure	"defer r.workers.Done()"
-internal/podfront/registry.go	podfront.(*Registry).Release	"defer lock.Unlock()"	sandboxLock.Unlock sends the token back into a channel that has room for it, or panics
+internal/podfront/registry.go	podfront.(*Registry).Release	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/podfront/registry.go	podfront.(*Registry).loadFront	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.(*Registry).loadRetired	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.(*Registry).saveFront	"defer r.mu.Unlock()"
@@ -422,19 +424,18 @@ internal/podfront/registry.go	podfront.(*Registry).DumpRecords	"defer during()"	
 internal/podfront/registry.go	podfront.(*Registry).startObserver	"defer r.workers.Done()"
 internal/podfront/registry.go	podfront.(*Registry).startObserver	"defer close(observer.done)"
 internal/podfront/registry.go	podfront.(*Registry).startObserver	"defer cancel()"
-internal/podfront/registry.go	podfront.(*Registry).classifyUnexpectedExit	"defer lock.Unlock()"	sandboxLock.Unlock sends the token back into a channel that has room for it, or panics
-internal/podfront/registry.go	podfront.(*Registry).sandboxLock	"defer r.mu.Unlock()"
+internal/podfront/registry.go	podfront.(*Registry).classifyUnexpectedExit	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/podfront/registry.go	podfront.(*Registry).hasFailureHandler	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.(*Registry).getFailureHandler	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.(*Registry).getBlocked	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.waitRegistryRetry	"defer timer.Stop()"
 internal/podfront/registry_forget.go	podfront.(*Registry).ForgetRetired	"defer r.workers.Done()"
-internal/podfront/registry_forget.go	podfront.(*Registry).ForgetRetired	"defer lock.Unlock()"	sandboxLock.Unlock sends the token back into a channel that has room for it, or panics
-internal/podfront/registry_recovery.go	podfront.(*sandboxLock).lockContextWithClock	"defer timer.Stop()"
+internal/podfront/registry_forget.go	podfront.(*Registry).ForgetRetired	"defer unlockAgain()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/rolerun/rolerun.go	rolerun.(*Handle).WaitReady	"defer timer.Stop()"
 internal/rolerun/rolerun.go	rolerun.(*Runner).lookup	"defer r.mu.Unlock()"
 internal/rolerun/rolerun.go	rolerun.(*Runner).Runs	"defer r.mu.Unlock()"
 internal/rolerun/rolerun.go	rolerun.(*Runner).RunsOf	"defer r.mu.Unlock()"
+internal/rolerun/rolerun.go	rolerun.(*Runner).WaitStopped	"defer cancel()"
 internal/rolerun/rolerun.go	rolerun.(*Runner).Forget	"defer r.mu.Unlock()"
 internal/rootfs/probe_linux_amd64.go	rootfs.(*Reader).detectLowerdirPlus	"defer func() { err = errors.Join(err, r.ops.close(fsFD)) }()"	closes a descriptor (linuxOps.close)
 internal/rootfs/probe_linux_amd64.go	rootfs.(*Reader).probe	"defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()"
@@ -459,11 +460,11 @@ internal/supervisor/cgroup_handle_linux_amd64.go	supervisor.probeCgroupHandles	"
 internal/supervisor/cgroup_handle_linux_amd64.go	supervisor.probeCgroupHandles	"defer func() {\n\tif !removeAttempted {\n\t\tif err := kernel.Unlinkat(int(root.Fd()), name, unix.AT_REMOVEDIR); err != nil {\n\t\t\tresult = errors.Join(result, fmt.Errorf(\"cgroup_handle cleanup %s: %w\", filepath.Join(root.Name(), name), err))\n\t\t}\n\t}\n}()"	one unlinkat system call (realCgroupHandleKernel.Unlinkat) on the probe cgroup; no mutex
 internal/supervisor/child_exit_log_linux_amd64.go	supervisor.(*Supervisor).observeChildKill	"defer l.mu.Unlock()"
 internal/supervisor/close_linux_amd64.go	supervisor.(*Supervisor).Close	"defer s.state.mu.Unlock()"
-internal/supervisor/confirm_failed_retired_linux_amd64.go	supervisor.(*Supervisor).ConfirmFailedRetired	"defer lock.Unlock()"
+internal/supervisor/confirm_failed_retired_linux_amd64.go	supervisor.(*Supervisor).ConfirmFailedRetired	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/supervisor/dedicated_end_linux_amd64.go	supervisor.(*Supervisor).killRecordedLeaf	"defer leaf.Close()"
-internal/supervisor/forget_failed_retired_linux_amd64.go	supervisor.(*Supervisor).ForgetFailedRetired	"defer lock.Unlock()"
-internal/supervisor/forget_retired_linux_amd64.go	supervisor.(*Supervisor).ForgetRetired	"defer lock.Unlock()"
-internal/supervisor/host_noswap_linux_amd64.go	supervisor.(*Supervisor).CheckHostNoSwap	"defer lock.Unlock()"
+internal/supervisor/forget_failed_retired_linux_amd64.go	supervisor.(*Supervisor).ForgetFailedRetired	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
+internal/supervisor/forget_retired_linux_amd64.go	supervisor.(*Supervisor).ForgetRetired	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
+internal/supervisor/host_noswap_linux_amd64.go	supervisor.(*Supervisor).CheckHostNoSwap	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/supervisor/host_noswap_linux_amd64.go	supervisor.(*Supervisor).CheckHostNoSwap	"defer syscall.Close(pidfd)"
 internal/supervisor/host_noswap_linux_amd64.go	supervisor.(*Supervisor).CheckHostNoSwap	"defer leaf.Close()"
 internal/supervisor/host_noswap_linux_amd64.go	supervisor.checkHostNoSwapFiles	"defer tasks.Close()"
@@ -476,7 +477,7 @@ internal/supervisor/processes_linux_amd64.go	supervisor.(*Supervisor).DumpRecord
 internal/supervisor/removed_cgroup_linux_amd64.go	supervisor.(*Supervisor).exitProven	"defer group.Close()"
 internal/supervisor/removed_cgroup_linux_amd64.go	supervisor.recordedProcessGoneWithPidfdOpen	"defer unix.Close(fd)"
 internal/supervisor/removed_cgroup_linux_amd64.go	supervisor.(*Supervisor).removeDecodedCgroup	"defer parent.Close()"
-internal/supervisor/settle_failed_spawn_linux_amd64.go	supervisor.(*Supervisor).SettleFailedSpawn	"defer lock.Unlock()"
+internal/supervisor/settle_failed_spawn_linux_amd64.go	supervisor.(*Supervisor).SettleFailedSpawn	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/supervisor/settle_failed_spawn_linux_amd64.go	supervisor.(*Supervisor).SettleFailedSpawn	"defer cancel()"
 internal/supervisor/supervisor_linux_amd64.go	supervisor.newWithHandleKernel	"defer func() {\n\tif closeOnError {\n\t\t_ = rootFD.Close()\n\t}\n}()"
 internal/supervisor/supervisor_linux_amd64.go	supervisor.newWithHandleKernel	"defer func() {\n\tif closeOnError {\n\t\t_ = mountFD.Close()\n\t}\n}()"
@@ -485,15 +486,14 @@ internal/supervisor/supervisor_linux_amd64.go	supervisor.(*Supervisor).Spawn	"de
 internal/supervisor/supervisor_linux_amd64.go	supervisor.(*Supervisor).Spawn	"defer cgroupFD.Close()"
 internal/supervisor/supervisor_linux_amd64.go	supervisor.(*Supervisor).Spawn	"defer placeholder.Close()"
 internal/supervisor/supervisor_linux_amd64.go	supervisor.(*Supervisor).Spawn	"defer close(exitLog.ready)"
-internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).lockFor	"defer s.state.mu.Unlock()"
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).managedFor	"defer s.state.mu.Unlock()"
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).verifyCgroupMembership	"defer cgroupFD.Close()"
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).rollbackSpawn	"defer cancel()"
-internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).checkLiveIdentity	"defer lock.Unlock()"
+internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).checkLiveIdentity	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).checkLiveIdentity	"defer syscall.Close(pidfd)"
-internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).Fence	"defer lock.Unlock()"
+internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).Fence	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).Fence	"defer cancel()"
-internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).AcknowledgeExit	"defer lock.Unlock()"
+internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).AcknowledgeExit	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/supervisor/systemd_creator_linux_amd64.go	supervisor.placeDedicatedGate	"defer func() {\n\tif !success {\n\t\tresult.Close()\n\t}\n}()"	verifiedDedicatedGate.Close closes the gate's descriptors
 internal/supervisor/systemd_creator_linux_amd64.go	supervisor.placeDedicatedGate	"defer bus.Close()"	systembus.Conn.Close: takes Conn.mu for a short section and releases it; stops the AfterFunc (its callback poison also takes Conn.mu, which Close no longer holds when it waits for the callback) and waits for the reader goroutine, which ends when raw.Close() closes the socket (a drain goroutine keeps it from blocking on c.msgs); none of them takes a lock the caller of Close holds
 internal/supervisor/systemd_gate_linux_amd64.go	supervisor.receiveSystemdCommit	"defer func() {\n\tfor _, fd := range rights {\n\t\t_ = unix.Close(fd)\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
@@ -564,7 +564,7 @@ internal/taskservice/service.go	taskservice.(*Service).Create	"defer s.mu.Unlock
 internal/taskservice/service.go	taskservice.(*Service).captureCreateFlight	"defer s.mu.Unlock()"
 internal/taskservice/service.go	taskservice.(*Service).Kill	"defer cancel()"
 internal/taskservice/service.go	taskservice.(*Service).reconcileOwnSocketRetirement	"defer cancelWait()"
-internal/taskservice/service.go	taskservice.(*Service).beginOwnSocketRetirement	"defer hold.unlock()"	gatewayLock.unlock / retirementHold.unlock: gives back the token this hold took from a channel made for it; the send or receive finds room or the token, so it does not wait
+internal/taskservice/service.go	taskservice.(*Service).beginOwnSocketRetirement	"defer hold.unlock()"	retirementHold.unlock: receives the token that lockRetirementBegin put in the channel, so it does not wait
 internal/taskservice/service.go	taskservice.(*Service).beginCreateAdmission	"defer s.mu.Unlock()"
 internal/taskservice/service.go	taskservice.(*Service).releaseTaskTransition	"defer s.mu.Unlock()"
 internal/taskservice/service.go	taskservice.(*Service).beginRetirement	"defer cancel()"

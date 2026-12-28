@@ -36,6 +36,13 @@ breaks compatibility, is a minor release (0.2.0, for example).
   that created or dereferenced the `WeakRef` has ended. Before, such objects stayed in memory
   for as long as the container ran, and enough of them used up its heap, which ended the Host
   process.
+- A Manager or Gateway that stops now also stops the HTTP entrances it runs and waits for them, for
+  a second at most. Before, they went on accepting requests until the process exited.
+- A Pod sandbox whose TaskService is stopping or has ended is no longer given its address; the
+  start fails instead. Before, a start asked again just after the TaskService ended could go on
+  being told that the Manager was not ready.
+- The Manager's memory no longer grows, for as long as it runs, by an internal lock for every
+  Pod and every Host it has finished with.
 
 ### Improved
 
@@ -48,6 +55,9 @@ breaks compatibility, is a minor release (0.2.0, for example).
 - The Manager's log now counts the cgroup trees of the previous run that the Manager listed at
   start: those removed (`cgroup.empty_confirmed`) and those still populated
   (`cgroup.not_empty`), with reason `start_empty`. A count of zero is not logged.
+- When a Pod's HTTP entrance cannot accept connections because the Manager or a Gateway is out of
+  file descriptors, the log now says so (`front.accept_failed`). The installation guide says what
+  to look for in the log for this, and for exit code 137 that comes from a lost entrance.
 
 ## 0.1.0 - 2026-12-20
 

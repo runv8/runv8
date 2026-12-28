@@ -75,15 +75,11 @@ func (s *Supervisor) CheckHostNoSwap(ctx context.Context, identity ProcessIdenti
 	if s == nil || s.state == nil || ctx == nil || identity.Validate() != nil || identity.Role != RoleHost {
 		return ErrIdentityMismatch
 	}
-	lock := s.lockFor(identity.SpawnID)
-	for !lock.TryLock() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Millisecond):
-		}
+	unlock, locked := s.state.locks.LockUnless(identity.SpawnID, ctx.Done(), nil)
+	if !locked {
+		return ctx.Err()
 	}
-	defer lock.Unlock()
+	defer unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}

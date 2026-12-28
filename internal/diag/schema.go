@@ -193,6 +193,10 @@ const (
 	// A run of an in-process role (TaskService or Front) started or ended.
 	EventRoleStarted = "role.started"
 	EventRoleEnded   = "role.ended"
+	// A Front could not accept a connection for want of a file descriptor. It
+	// goes on trying. At most once a minute for each Front; count is the
+	// failures since the Front's previous record.
+	EventFrontAcceptFailed = "front.accept_failed"
 
 	// A limit the node sets on an ancestor of Pod slices, read once: modules
 	// run in shared Hosts outside the Pod slices and are not held to it.
@@ -255,7 +259,7 @@ var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, Even
 	EventHostStart, EventHostReady, EventHostStop, EventHostConfigRefused, EventHostConnectionClosed, EventHostConnectionLost,
 	EventHostSummary, EventHostCallForget, EventIsolateCreated, EventIsolateDestroyed, EventInvokeEntered, EventInvokeExited,
 	EventInvokeRejected, EventExecutionTimeoutClaimed, EventExecutionKilled, EventWireViolation,
-	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceReaderCutoff, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerSocketPathTooLong)
+	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceReaderCutoff, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerSocketPathTooLong)
 
 // Reason codes. A reason is a stable code from this fixed vocabulary.
 var reasons = set(

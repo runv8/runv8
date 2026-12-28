@@ -59,6 +59,7 @@ cmd/runv8-manager -> internal/dedicatedjournal
 cmd/runv8-manager -> internal/diag
 cmd/runv8-manager -> internal/diaglog
 cmd/runv8-manager -> internal/hostpool
+cmd/runv8-manager -> internal/keylock
 cmd/runv8-manager -> internal/launchsvc
 cmd/runv8-manager -> internal/manager
 cmd/runv8-manager -> internal/placement
@@ -115,6 +116,7 @@ internal/placement -> internal/privatedir
 internal/podfront -> internal/api
 internal/podfront -> internal/bundle
 internal/podfront -> internal/hostproto
+internal/podfront -> internal/keylock
 internal/podfront -> internal/podcgroup
 internal/podfront -> internal/rolerun
 internal/podfront -> internal/supervisor
@@ -125,6 +127,7 @@ internal/supervisor -> internal/dedicatedjournal
 internal/supervisor -> internal/diag
 internal/supervisor -> internal/diaglog
 internal/supervisor -> internal/hostproto
+internal/supervisor -> internal/keylock
 internal/supervisor -> internal/podcgroup
 internal/supervisor -> internal/systembus
 internal/taskservice -> internal/api

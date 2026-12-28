@@ -6,6 +6,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/runv8/runv8/internal/keylock"
 )
 
 type supervisorState struct {
@@ -18,11 +20,12 @@ type supervisorState struct {
 	mountDevice    uint64
 	handleKernel   cgroupHandleKernel
 	cleanupTimeout time.Duration
+	// locks orders the lifecycle calls of one spawn, by spawn ID.
+	locks keylock.Set
 
 	mu     sync.Mutex
 	closed bool
 	active map[string]*managedProcess
-	locks  map[string]*sync.Mutex
 	// records is the table of every process this supervisor holds, by spawn
 	// ID. Only this package reads it; answers are copies.
 	records map[string]ProcessRecord

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -145,6 +146,43 @@ func newFrontTestEnv(t *testing.T, listen func() (net.Listener, error)) *frontTe
 }
 
 func localListener() (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
+
+// closeSignal is a server whose Close is seen as the closing of the channel.
+type closeSignal chan struct{}
+
+func (c closeSignal) Close() error { close(c); return nil }
+
+// A Front's end closes its server and returns only once the accepting has ended,
+// which for a listener that Serve has not taken yet is after the close. A
+// second value is taken only by an end that reads on until the channel is closed.
+func TestCloseServingWaitsForTheAccepting(t *testing.T) {
+	closed, served, returned := make(closeSignal), make(chan error), make(chan struct{})
+	go func() {
+		closeServing(closed, served)
+		close(returned)
+	}()
+	bound := time.After(5 * time.Second)
+	select {
+	case <-closed:
+	case <-bound:
+		t.Fatal("the server was not closed")
+	}
+	for range 2 {
+		select {
+		case served <- http.ErrServerClosed:
+		case <-returned:
+			t.Fatal("returned before the accepting ended")
+		case <-bound:
+			t.Fatal("the result of the accepting is not taken")
+		}
+	}
+	close(served)
+	select {
+	case <-returned:
+	case <-bound:
+		t.Fatal("did not return after the accepting ended")
+	}
+}
 
 // A Front whose accepting ends is a Front that ended on its own: its run is
 // ended and the Registry reports its loss. A stopped Front is not reported.

@@ -345,7 +345,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		return fmt.Errorf("initialize role runner: %w", err)
 	}
 	cleanup.beginRunnerClose = runs.BeginShutdown
-	cleanup.waitRunner = runs.WaitStopped
+	cleanup.waitRunner = func(ctx context.Context) error { return runs.WaitStopped(ctx, managerServingRunGrace) }
 	registryDeps := podfront.RegistryDependencies{Runs: runs, LifetimeContext: lifetimeCtx}
 	if leases != nil {
 		registryDeps.ListenPodHTTP = func(sandboxID, _ string, want podfront.NetNSIdentity) (net.Listener, error) {

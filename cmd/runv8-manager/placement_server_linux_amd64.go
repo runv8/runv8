@@ -16,6 +16,7 @@ import (
 	"github.com/godbus/dbus/v5"
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/keylock"
 	"github.com/runv8/runv8/internal/launchsvc"
 	"github.com/runv8/runv8/internal/manager"
 	"github.com/runv8/runv8/internal/placement"
@@ -33,8 +34,7 @@ type placementHandler struct {
 	mu                         sync.Mutex
 	stopped                    bool
 	connections                map[*launchsvc.Conn]struct{}
-	unitMu                     sync.Mutex
-	unitLocks                  map[string]chan struct{}
+	unitLocks                  keylock.Set // one lock per Gateway instance
 	sweepNow                   chan struct{}
 	ctx                        context.Context
 	roots, bundleRoots         []string
@@ -77,30 +77,17 @@ func (h *placementHandler) decide(request api.BootstrapEnsureTaskServiceRequest,
 	return decision, manager.GatewayInstance(h.scope != "group", decision), nil
 }
 
-// gatewayLock is the hold on one Gateway instance's lock; unlock gives the one
-// token back into the lock's one-slot channel, which has room for it.
-type gatewayLock struct{ slot chan struct{} }
+// gatewayLock is the hold on one Gateway instance's lock; unlock gives it back.
+type gatewayLock func()
 
-func (l gatewayLock) unlock() { l.slot <- struct{}{} }
+func (l gatewayLock) unlock() { l() }
 
 func (h *placementHandler) lockGateway(ctx context.Context, id string) (gatewayLock, error) {
-	h.unitMu.Lock()
-	if h.unitLocks == nil {
-		h.unitLocks = make(map[string]chan struct{})
+	unlock, locked := h.unitLocks.LockUnless(id, ctx.Done(), nil)
+	if !locked {
+		return nil, ctx.Err()
 	}
-	lock := h.unitLocks[id]
-	if lock == nil {
-		lock = make(chan struct{}, 1)
-		lock <- struct{}{}
-		h.unitLocks[id] = lock
-	}
-	h.unitMu.Unlock()
-	select {
-	case <-ctx.Done():
-		return gatewayLock{}, ctx.Err()
-	case <-lock:
-		return gatewayLock{slot: lock}, nil
-	}
+	return unlock, nil
 }
 
 func (h *placementHandler) selectGateway(ctx context.Context, id string) (gatewayIdentity, error) {
