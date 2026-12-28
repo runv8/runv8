@@ -30,8 +30,8 @@ type retirementServer interface {
 	whileBootstrapCurrent(sandbox string, bootstrap *taskServiceBootstrapState, fn func(forget func()))
 }
 
-// Only successful real IPC constructors attach. Transport-only fixtures and
-// failed socket-owner binds cannot start a worker against incomplete IPC state.
+// Only successful IPC constructors attach. A failed socket-owner bind cannot
+// start a worker against incomplete IPC state.
 func (m *Manager) attachRetirementIPC(server retirementServer) error {
 	if m == nil || server == nil || !server.belongsTo(m) {
 		return ErrFailedPrecondition

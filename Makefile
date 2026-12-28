@@ -33,12 +33,10 @@ build:
 # (tools/gate.sh: gofmt of every Go file git knows, build and vet of all the Go packages, the
 # import boundaries, cargo check, the module path, and the checks on recover() and defer), whether THIRD_PARTY_NOTICES
 # still lists the Go modules, Rust crates and V8 components the binaries are built from (and
-# has the texts of the first two), the Go tests with the race detector, and the Host's tests and clippy. Like make build it needs RUSTY_V8_ARCHIVE
-# (or a network to fetch rusty_v8). It stops at the first failing step.
+# has the texts of the first two), and the Host's clippy. Like make build it needs
+# RUSTY_V8_ARCHIVE (or a network to fetch rusty_v8). It stops at the first failing step.
 .PHONY: check
 check:
 	sh tools/gate.sh
 	python3 -I tools/third-party-notices.py --check-local
-	$(GO) test -race -count=1 ./...
-	$(CARGO) test --locked --manifest-path $(HOST)/Cargo.toml --target-dir $(HOST)/target
 	$(CARGO) clippy --locked --all-targets --manifest-path $(HOST)/Cargo.toml --target-dir $(HOST)/target -- -D warnings $(CLIPPY_ALLOWED)

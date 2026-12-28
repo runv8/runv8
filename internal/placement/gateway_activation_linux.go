@@ -46,15 +46,10 @@ func (a GatewayActivation) validate() error {
 	return nil
 }
 
-// SendGatewayActivation transfers duplicates of the lock and optional HTTP FD.
-// The sender retains ownership even when sending fails.
-func SendGatewayActivation(conn *net.UnixConn, a GatewayActivation, fds []int) error {
-	_, err := SendGatewayActivationAttempt(conn, a, fds)
-	return err
-}
-
-// SendGatewayActivationAttempt reports whether the packet write was attempted.
-// Once attempted, an error does not establish whether the peer received it.
+// SendGatewayActivationAttempt transfers duplicates of the lock and optional
+// HTTP FD, and reports whether the packet write was attempted. The sender
+// retains ownership even when sending fails. Once attempted, an error does not
+// establish whether the peer received it.
 func SendGatewayActivationAttempt(conn *net.UnixConn, a GatewayActivation, fds []int) (bool, error) {
 	if err := a.validate(); err != nil {
 		return false, err
