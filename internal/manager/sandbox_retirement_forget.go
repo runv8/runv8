@@ -112,8 +112,11 @@ func (m *Manager) finishSandboxRetirementWithPrune(ctx context.Context, row sand
 		return err
 	}
 	// The retirement entry still excludes a replacement while the old
-	// sandbox's group assignment is removed.
-	group := m.assignedGroup(row.SandboxID)
+	// sandbox's group assignment is removed. The group is read before that: a
+	// group of the sandbox's own, too, can have stayed closed through the prune
+	// (closed while the sandbox retired), and nothing asks about it again once
+	// the reopen rule below has opened it.
+	group := m.groupOf(row.SandboxID)
 	m.dynamicGroups.Delete(row.SandboxID)
 	m.imageSandboxes.Delete(row.SandboxID)
 	delete(m.sandboxRetirements, row.SandboxID)

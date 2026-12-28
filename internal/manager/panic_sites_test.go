@@ -75,17 +75,18 @@ func (frontsThatRelease) Release(context.Context, string) error { return nil }
 // interface it embeds).
 type assignmentsThatPanic struct{ GatewayAssignments }
 
+// childSocketPath is the path of a case's IPC socket, directly in the child's
+// temporary directory, which childtest makes for the case and removes. It is
+// as short as it can be: a Unix socket path has a low limit.
+func childSocketPath() string { return filepath.Join(os.TempDir(), "m.sock") }
+
 // serveWhoseStoppedCheckPanics runs an IPC server whose "stopped" check panics,
 // as a damaged server does: the check runs under the server's lock, which is the
 // accept loop's gate. One connection makes the loop ask. The server's end
 // (Close) takes that lock and waits for the loop, so it must not run before the
 // panic has ended the process.
 func serveWhoseStoppedCheckPanics() {
-	dir, err := os.MkdirTemp("", "panic-ipc")
-	if err != nil {
-		panic(err)
-	}
-	path := filepath.Join(dir, "m.sock")
+	path := childSocketPath()
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		panic(err)
@@ -108,11 +109,7 @@ func serveWhoseStoppedCheckPanics() {
 // deleteDeadOverTheSocket sends one DeleteDead to an IPC server of m, as
 // containerd's delete launcher does, and waits for the answer.
 func deleteDeadOverTheSocket(m *Manager) {
-	dir, err := os.MkdirTemp("", "panic-ipc")
-	if err != nil {
-		panic(err)
-	}
-	path := filepath.Join(dir, "m.sock")
+	path := childSocketPath()
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		panic(err)

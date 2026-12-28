@@ -20,7 +20,15 @@ import (
 )
 
 const (
-	rpcMaxConnections       = 256
+	rpcMaxConnections = 256
+	// rpcRequestReadTimeout bounds the read of a connection's one request
+	// frame, so that a peer that sends nothing, or stops part way, gives its
+	// connection slot back. The launcher writes the whole request at once,
+	// right after it connects, and allows 1 s for that write. Ten times that
+	// leaves room for a launcher that a loaded node schedules late, since a
+	// request cut off here fails the Pod's start. It does not bound how long
+	// the request takes to answer.
+	rpcRequestReadTimeout   = 10 * time.Second
 	rpcResponseWriteTimeout = time.Second
 )
 
@@ -188,6 +196,8 @@ type Server struct {
 	socketInfo  os.FileInfo
 	connections chan struct{}
 	wg          sync.WaitGroup
+	// requestReadTimeout is rpcRequestReadTimeout, set by NewServer.
+	requestReadTimeout time.Duration
 
 	socketOwner        SocketOwner
 	socketIdentity     SocketIdentity
@@ -199,7 +209,7 @@ type Server struct {
 // NewServer serves listener for handler. gate is the handler's lock and
 // stopped reports, with gate held, whether the handler has stopped.
 func NewServer(handler Handler, gate sync.Locker, stopped func() bool, listener *net.UnixListener, info os.FileInfo) *Server {
-	return &Server{handler: handler, gate: gate, stopped: stopped, Listener: listener, socketInfo: info, connections: make(chan struct{}, rpcMaxConnections)}
+	return &Server{handler: handler, gate: gate, stopped: stopped, Listener: listener, socketInfo: info, connections: make(chan struct{}, rpcMaxConnections), requestReadTimeout: rpcRequestReadTimeout}
 }
 
 // Listen creates the private runtime and socket directories and
@@ -396,10 +406,16 @@ func (l *Server) serveConn(conn *net.UnixConn) {
 }
 
 func (l *Server) serveCall(conn *net.UnixConn, c *Conn, call Call) {
+	if err := conn.SetReadDeadline(time.Now().Add(l.requestReadTimeout)); err != nil {
+		return
+	}
 	body, err := api.ReadRequestFrame(conn)
 	if err != nil {
 		return
 	}
+	// Nothing reads the connection again. A connection stopped meanwhile
+	// refuses this call, and its request goes on as it did before.
+	_ = conn.SetReadDeadline(time.Time{})
 	message, err := api.DecodeServerMessage(body)
 	if err != nil {
 		return

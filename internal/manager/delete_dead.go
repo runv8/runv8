@@ -177,6 +177,12 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 		lock.release()
 		return nil, nil, ErrManagerNotReady
 	}
+	// Checked before the lifetime is looked up: the answer for a sandbox with
+	// no lifetime says its task exited, which a malformed request must not get.
+	if !validBundleIdentity(&request.BundleIdentity) {
+		lock.release()
+		return nil, nil, ErrFailedPrecondition
+	}
 	lifetime := m.sandboxLifetimes[request.SandboxID]
 	if lifetime == nil {
 		if m.deps.GatewayAssignments != nil {
@@ -186,10 +192,6 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 		answer, err := m.deadDeleteWithoutLifetimeLocked(ctx, request, started)
 		lock.release()
 		return nil, answer, err
-	}
-	if !validBundleIdentity(&request.BundleIdentity) {
-		lock.release()
-		return nil, nil, ErrFailedPrecondition
 	}
 	if lifetime.row.Abandoned {
 		m.logDeleteRefusedLocked(ctx, request, "abandoned")

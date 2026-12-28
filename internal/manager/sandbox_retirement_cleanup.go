@@ -30,7 +30,9 @@ func (m *Manager) retireFinalSandbox(ctx context.Context, sandbox string, lifeti
 		m.mu.Unlock()
 		return err
 	}
-	if !m.finalRetirementAdmissionReadyLocked(sandbox, lifetime) {
+	// The caller saw a working Manager under an earlier hold of m.mu: one that
+	// broke since then begins no retirement.
+	if m.poisoned || !m.finalRetirementAdmissionReadyLocked(sandbox, lifetime) {
 		m.mu.Unlock()
 		return ErrFailedPrecondition
 	}

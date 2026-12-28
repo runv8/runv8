@@ -5,7 +5,9 @@ package main
 import (
 	"errors"
 	"os"
+	"strings"
 
+	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/diaglog"
 	"github.com/runv8/runv8/internal/manager"
@@ -65,6 +67,20 @@ func (l *managerLog) open(options managerOptions) error {
 		l.writer.Emit(r)
 	}
 	return nil
+}
+
+// socketPathWarning is the warning of a runtime directory too long for the task
+// service socket of a sandbox whose ID has 64 bytes, as containerd's do. It
+// refuses nothing: a shorter ID fits.
+func socketPathWarning(runtimeDir string) (diag.Record, bool) {
+	if len(api.TaskServiceSocketPath(runtimeDir, strings.Repeat("a", 64))) <= api.TaskServiceSocketPathMaxBytes {
+		return diag.Record{}, false
+	}
+	r := diag.New(diag.LevelWarn, diag.EventManagerSocketPathTooLong)
+	r.Op, r.Result, r.Scope, r.Next = "start", diag.ResultOK, diag.ScopeProcess, diag.NextOperator
+	r.Str(diag.FieldOption, "--runtime-dir").Str(diag.FieldResource, "task_service_socket").
+		Int(diag.FieldLimit, api.TaskServiceSocketPathMaxBytes)
+	return r, true
 }
 
 func (l *managerLog) stopEnd() {

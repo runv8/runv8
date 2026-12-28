@@ -152,6 +152,13 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		recovery.Start()
 		return nil
 	}
+	// Task service sockets are made under --runtime-dir, and a Gateway's under
+	// the placement Manager's: that Manager warns for its Gateways.
+	if !options.gateway {
+		if warning, long := socketPathWarning(options.runtimeDir); long {
+			logs.writer.Emit(warning)
+		}
+	}
 	if options.placement {
 		return runPlacement(lifetimeCtx, startupCtx, options, policy, writerLock, cleanup, logs, ready)
 	}

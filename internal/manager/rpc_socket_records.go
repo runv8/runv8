@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/fsguard"
 	"github.com/runv8/runv8/internal/supervisor"
@@ -42,8 +43,8 @@ func taskServiceTaskSocketAddress(runtimeDir, sandboxID string) (string, error) 
 		fsguard.ContainsNUL(runtimeDir) || len(runtimeDir) > fsguard.MaxPathBytes {
 		return "", ErrInvalidConfig
 	}
-	address := filepath.Join(runtimeDir, "task-services", sandboxID, "task.sock")
-	if len(address) >= 108 {
+	address := api.TaskServiceSocketPath(runtimeDir, sandboxID)
+	if len(address) > api.TaskServiceSocketPathMaxBytes {
 		return "", ErrInvalidConfig
 	}
 	return address, nil

@@ -10,6 +10,26 @@ breaks compatibility, is a minor release (0.2.0, for example).
 
 ## Unreleased
 
+### Fixed
+
+- The Manager now closes a connection to its socket that does not send a complete request within
+  10 seconds. Before, 256 such connections blocked further requests on that socket, such as the
+  ones that start Pods.
+- Deleting a Pod that had a Host of its own could leave an unused entry for that Host's group in
+  the Manager's memory until the Manager restarted; the Manager now removes it.
+- When `install.sh` could not register the RuntimeClasses (for example because the k3s API was
+  not up yet), it stopped there and left the Manager of `runv8-dedicated` Pods stopped. It now
+  still starts the services, and says at the end what failed.
+
+### Improved
+
+- The Manager now warns at startup if its runtime directory is too long (more than 18 bytes)
+  for the task service socket of a sandbox with a 64-byte ID, as containerd's are: left so,
+  Pods do not start.
+- `install.sh` now says at the end when k3s has to be restarted, with the command; later runs ask
+  again as long as the running k3s does not have the installed settings. A successful run also
+  says when no restart is needed.
+
 ## 0.1.0 - 2026-12-20
 
 The first release.
