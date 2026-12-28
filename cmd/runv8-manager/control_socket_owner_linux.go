@@ -482,7 +482,10 @@ func (owner *managerControlSocketOwner) Listen(ctx context.Context, socketPath s
 	owner.boundRecord = &record
 	identity := managerControlSocketIdentity{Path: owner.socketPath, Device: uint64(actual.Dev), Inode: actual.Ino}
 	if err := checkManagerContext(ctx); err != nil {
-		return closeListener(err)
+		// The socket is recorded as this process's: the identity goes back
+		// with the error, and the caller removes the file through CleanupOwned.
+		_ = listener.Close()
+		return nil, identity, err
 	}
 	return listener, identity, nil
 }

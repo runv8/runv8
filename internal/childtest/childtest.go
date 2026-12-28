@@ -75,10 +75,23 @@ func Run(t *testing.T, env string, cases map[string]Case, allowKill bool) {
 				// A case that names no frame passes on any panic, a failed setup included.
 				t.Fatalf("case %q names no Frame", name)
 			}
+			// The child ends by the panic and removes nothing it made, so its
+			// temporary files go to a directory that is removed here. The name is
+			// short, not t.TempDir's: the paths of the child's Unix sockets start
+			// with it, and they have a low limit.
+			temporary, err := os.MkdirTemp("", "ct")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.RemoveAll(temporary); err != nil {
+					t.Errorf("remove the child's temporary files: %v", err)
+				}
+			})
 			ctx, cancel := context.WithTimeout(context.Background(), Timeout)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+regexp.QuoteMeta(top)+"$")
-			cmd.Env = append(os.Environ(), env+"="+name)
+			cmd.Env = append(os.Environ(), env+"="+name, "TMPDIR="+temporary)
 			started := time.Now()
 			output, err := cmd.CombinedOutput()
 			elapsed := time.Since(started)

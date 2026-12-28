@@ -3,8 +3,10 @@
 ```sh
 make                      # the three Go binaries (-trimpath) and the Host (release build). The Host needs RUSTY_V8_ARCHIVE
 sudo sh deploy/install.sh
-sudo systemctl restart k3s   # only when the containerd drop-in or the k3s runv8 drop-in is new or changed
+sudo systemctl restart k3s   # when install.sh ends by asking for it (it does after a first install)
 ```
+
+k3s reads the runv8 drop-ins (containerd's and, in the Gateway layout, the one of its own unit) only when it starts, and `install.sh` does not restart it. `install.sh` ends by asking for the restart unless the running k3s already has what the drop-ins say; it also asks when it cannot tell (k3s is not running, for example). A later run asks again as long as that is so. A run that stops before it has reloaded systemd says nothing about k3s: fix what it reported and run it again. After a first install, runv8 Pods stay in `ContainerCreating` until k3s is restarted.
 
 The default install starts one Gateway (`runv8-gw@<range>.service`) for each range of Pods (the node, a namespace or a Pod, as the policy's `group_by` says). It is the same as `--gateway`, which is still accepted to match earlier instructions. In this layout `runv8-manager.service` is a Manager that only places Pods (`--placement --gateway-scope=group`): when it receives a request to start a Pod, it starts the Gateway of that range and hands the Pod over. Hosts and the TaskService run inside the Gateway.
 
@@ -12,7 +14,7 @@ To choose the layout in which one Manager runs all the Hosts, add `--single-mana
 
 ```sh
 sudo sh deploy/install.sh --single-manager
-sudo systemctl restart k3s   # when you switch layouts (the k3s runv8 drop-in is added or removed)
+sudo systemctl restart k3s   # after you switch layouts (the k3s runv8 drop-in is added or removed)
 ```
 
 What `install.sh` installs (the executables in `bin/`, and what both layouts install):

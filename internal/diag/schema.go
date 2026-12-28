@@ -201,6 +201,9 @@ const (
 	// controller enabled for its Pod slices; kubelet may replace runv8 Pods
 	// there while Pods come and go.
 	EventNodeCpusetNotKept = "node.cpuset_not_kept"
+	// The runtime directory is too long for the task service socket of a
+	// sandbox with a 64-byte ID.
+	EventManagerSocketPathTooLong = "manager.socket_path_too_long"
 
 	EventLauncherStart         = "launcher.start"
 	EventLauncherDelete        = "launcher.delete"
@@ -252,7 +255,7 @@ var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, Even
 	EventHostStart, EventHostReady, EventHostStop, EventHostConfigRefused, EventHostConnectionClosed, EventHostConnectionLost,
 	EventHostSummary, EventHostCallForget, EventIsolateCreated, EventIsolateDestroyed, EventInvokeEntered, EventInvokeExited,
 	EventInvokeRejected, EventExecutionTimeoutClaimed, EventExecutionKilled, EventWireViolation,
-	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceReaderCutoff, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventNodeLimitNotHeld, EventNodeCpusetNotKept)
+	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceReaderCutoff, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerSocketPathTooLong)
 
 // Reason codes. A reason is a stable code from this fixed vocabulary.
 var reasons = set(

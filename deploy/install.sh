@@ -7,9 +7,12 @@
 #   sh deploy/install.sh --single-manager  one Manager that runs every Host itself
 #
 # Either way it restarts runv8-manager and the Gateways (and, in the default layout, the
-# Manager of dedicated Pods, runv8-dedicated); restart k3s yourself when the
-# containerd drop-in or k3s's runv8 drop-in is new or changed. The restart ends every runv8
-# sandbox on the node; kubelet recreates their Pods.
+# Manager of dedicated Pods, runv8-dedicated). The restart ends every runv8 sandbox on the
+# node; kubelet recreates their Pods. It does not restart k3s. Once it has installed the files
+# and reloaded systemd, it ends by saying to restart k3s (sudo systemctl restart k3s) unless the
+# running k3s already has RUNV8_PLACEMENT=1 in its environment (in the default layout; does not
+# have it with --single-manager) and started after the containerd drop-in was written. That no
+# restart is needed is said only by a run that succeeded; one that stops earlier says neither.
 set -eu
 cd "$(dirname "$0")/.."
 K3S_CONTAINERD=/var/lib/rancher/k3s/agent/etc/containerd
@@ -103,7 +106,7 @@ gateway)
 	install -m 0755 deploy/runv8-dedicated-prestart /usr/local/libexec/runv8/runv8-dedicated-prestart
 	install -m 0644 deploy/runv8-dedicated.service /etc/systemd/system/runv8-dedicated.service
 	install -d -m 0755 /etc/systemd/system/k3s.service.d
-	install -m 0644 deploy/k3s-runv8-placement.conf "$K3S_UNIT_DROPIN"
+	install -T -m 0644 deploy/k3s-runv8-placement.conf "$K3S_UNIT_DROPIN"
 	;;
 single)
 	install -m 0755 deploy/single/runv8-manager-prestart /usr/local/libexec/runv8/runv8-manager-prestart
@@ -115,25 +118,76 @@ single)
 	;;
 esac
 install -d -m 0755 "$K3S_CONTAINERD/config-v3.toml.d"
-install -m 0644 deploy/containerd-runv8.toml "$K3S_CONTAINERD/config-v3.toml.d/runv8.toml"
+# A containerd drop-in that is already as this would install it is left alone, so that its modification
+# time says since when k3s must have started to have read it. Anything else in its place (a link, a FIFO,
+# another owner or mode, other contents) is replaced.
+dropin=$K3S_CONTAINERD/config-v3.toml.d/runv8.toml
+dropin_kept=yes
+[ -f "$dropin" ] && [ ! -L "$dropin" ] && [ "$(stat -c '%u:%g %a' "$dropin")" = "0:0 644" ] &&
+	cmp -s deploy/containerd-runv8.toml "$dropin" || {
+	dropin_kept=no
+	install -T -m 0644 deploy/containerd-runv8.toml "$dropin"
+}
 restorecon -R /usr/local/bin /usr/local/libexec/runv8 /etc/runv8 /etc/systemd/system/runv8-manager.service /etc/systemd/system/runv8-gw@.service /etc/systemd/system/runv8-dedicated.service /etc/systemd/system/k3s.service.d 2>/dev/null || true
 systemctl daemon-reload
-# The shared Pods' Manager and the RuntimeClasses come first: a failure of the Manager of
-# dedicated Pods must not leave the shared handler without its Manager.
-systemctl enable runv8-manager.service
-systemctl start runv8-manager.service
-/usr/local/bin/k3s kubectl apply -f deploy/runtimeclass.yaml
-if [ "$mode" = gateway ]; then
-	if ! { systemctl enable runv8-dedicated.service && systemctl start runv8-dedicated.service; }; then
-		echo "install.sh: runv8-dedicated.service did not start; the shared handler is installed and running, dedicated Pods will be refused until it does (journalctl -u runv8-dedicated)" >&2
-		exit 1
+
+# Whether the running k3s has what the two runv8 drop-ins say, judged from what is there now, so that
+# every run gets the same answer. The unit drop-in sets one thing, RUNV8_PLACEMENT=1: the environment of
+# the k3s process has it in the Gateway layout and not with --single-manager. containerd reads its drop-in
+# when k3s starts it, so k3s must have started after that file was written (the same second does not
+# tell, and neither do the times when this run wrote it). What cannot be told counts as no.
+k3s_has_read_them() {
+	[ "$dropin_kept" = yes ] || return 1
+	shown=$(TZ=UTC LC_ALL=C systemctl show k3s.service -p ActiveState -p ExecMainStartTimestamp -p MainPID) || return 1
+	[ "$(printf '%s\n' "$shown" | sed -n 's/^ActiveState=//p')" = active ] || return 1
+	pid=$(printf '%s\n' "$shown" | sed -n 's/^MainPID=//p')
+	# Read once, one variable a line, and only the answer comes back: whatever else is in it must not reach
+	# this shell, or a trace of it. The last line says that all of it was read; an environment that is empty
+	# or could not be read to its end matches no layout.
+	has=$({ tr '\0\n' '\n ' 2>/dev/null <"/proc/$pid/environ" && echo end; } | awk '
+		$0 == "RUNV8_PLACEMENT=1" { found = 1 }
+		{ last = $0 }
+		END { if (NR > 1 && last == "end") print found ? "gateway" : "single" }') || return 1
+	[ "$has" = "$mode" ] || return 1
+	started=$(printf '%s\n' "$shown" | sed -n 's/^ExecMainStartTimestamp=//p')
+	[ -n "$started" ] && started=$(date -d "$started" +%s) &&
+		written=$(stat -c %Y "$dropin") && [ "$written" -lt "$started" ]
+}
+# The last thing said, however the script ends from here on (before here the drop-ins or what systemd has
+# loaded may be incomplete, and a restart then would not be enough). That no restart is needed is said
+# only when nothing failed, so that it does not follow the reason of a failure.
+k3s_notice() {
+	status=$?
+	if k3s_has_read_them; then
+		[ "$status" != 0 ] || echo "install.sh: k3s does not need a restart: it is running with these runv8 drop-ins"
+	else
+		echo "install.sh: restart k3s, which has not been seen running with these runv8 drop-ins: sudo systemctl restart k3s"
 	fi
+}
+trap k3s_notice EXIT
+
+# Starting the shared Pods' Manager (first), applying the RuntimeClasses and starting the Manager of
+# dedicated Pods are each tried whatever happens to the others: a failure of one (the API of k3s not
+# being up yet, for example) must not leave a Manager stopped that could run. What failed is said
+# once all of them have been tried.
+manager=ok classes=ok dedicated=ok
+{ systemctl enable runv8-manager.service && systemctl start runv8-manager.service; } || manager=failed
+/usr/local/bin/k3s kubectl apply -f deploy/runtimeclass.yaml --request-timeout=30s || classes=failed
+if [ "$mode" = gateway ]; then
+	{ systemctl enable runv8-dedicated.service && systemctl start runv8-dedicated.service; } || dedicated=failed
 fi
+[ "$manager" = ok ] ||
+	echo "install.sh: installed, but enabling or starting runv8-manager.service failed, and the Pods it serves are refused while it is not running (see systemctl's error above and journalctl -u runv8-manager); then run install.sh again" >&2
+[ "$classes" = ok ] ||
+	echo "install.sh: installed, but the RuntimeClasses could not be applied (kubectl's error is above); when the API of k3s answers, run install.sh again" >&2
+[ "$dedicated" = ok ] ||
+	echo "install.sh: installed, but enabling or starting runv8-dedicated.service failed, and dedicated Pods are refused while it is not running (see systemctl's error above and journalctl -u runv8-dedicated); then run install.sh again" >&2
+[ "$manager $classes $dedicated" = "ok ok ok" ] || exit 1
 # The RuntimeClass runv8 of an earlier install names a handler the containerd drop-in no longer has. It is
-# handled last, after every service is running, so that a failure here leaves nothing stopped: run install.sh
-# again. Only one whose handler is still runv8 is removed (an alias an administrator made, another handler,
-# stays). It is read once, with its UID, and deleted with that UID as a precondition, so a class that was
-# replaced in between is left alone. Any failure other than "not found" ends the script with that said, and
+# handled last, only when everything above succeeded, so that a failure here leaves nothing stopped: run
+# install.sh again. Only one whose handler is still runv8 is removed (an alias an administrator made, another
+# handler, stays). It is read once, with its UID, and deleted with that UID as a precondition, so a class that
+# was replaced in between is left alone. Any failure other than "not found" ends the script with that said, and
 # each request has a 30 s limit (kubectl has none by default).
 old_class=runv8
 old=$(/usr/local/bin/k3s kubectl get runtimeclass "$old_class" --ignore-not-found --request-timeout=30s -o jsonpath='{.metadata.uid} {.handler}') || {

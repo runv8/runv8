@@ -241,8 +241,8 @@ func BootstrapLaunch(ctx context.Context, args []string, bundleDir string) (Laun
 	stage("bootstrap")
 	result.ServedLevel = response.LogLevel
 	address := response.Address
-	expectedAddress := filepath.Join(runtimeDir, "task-services", sandboxID, "task.sock")
-	if len(expectedAddress) >= 108 || address != expectedAddress {
+	expectedAddress := api.TaskServiceSocketPath(runtimeDir, sandboxID)
+	if len(expectedAddress) > api.TaskServiceSocketPathMaxBytes || address != expectedAddress {
 		return result, launchError("address_mismatch", errors.New("manager returned an unexpected TaskService address"))
 	}
 	if placementEnabled && !direct {
@@ -763,8 +763,8 @@ func verifyBundlePathIdentity(path string, expected bundleDirectoryIdentity) err
 }
 
 func (s *Service) bindTaskSocket(ctx context.Context) (*net.UnixListener, socketIdentity, error) {
-	address := filepath.Join(s.socketRuntimeDir, "task-services", s.sandboxID, "task.sock")
-	if len(address) > 107 {
+	address := api.TaskServiceSocketPath(s.socketRuntimeDir, s.sandboxID)
+	if len(address) > api.TaskServiceSocketPathMaxBytes {
 		return nil, socketIdentity{}, errors.New("TaskService socket path exceeds Linux Unix-domain path limit")
 	}
 	if s.publicationRoot != "" {
@@ -896,7 +896,7 @@ func removeSocketIfSameWithFiles(runtimeDir, path string, expected socketIdentit
 	if expected.device == 0 || expected.inode == 0 {
 		return false, errors.New("TaskService socket lacks a pinned inode identity: owner_unproven")
 	}
-	if path != filepath.Join(runtimeDir, "task-services", filepath.Base(directory), "task.sock") {
+	if path != api.TaskServiceSocketPath(runtimeDir, filepath.Base(directory)) {
 		return false, errors.New("TaskService socket lacks an exact reserved path: not_reserved")
 	}
 	fd, err := privatedir.Open(directory, runtimeDir)
