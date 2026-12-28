@@ -18,29 +18,31 @@ The changes of each version, and the limits that are known, are in [`CHANGELOG.m
 ## Quick start
 
 On a fresh x86-64 RHEL or AlmaLinux 10 machine, as a user with `sudo` and network access, paste
-these four blocks in order: tools (git, a C/C++ toolchain, GNU Make, Go 1.24.2, Rust 1.91.0), the
-rusty_v8 archive the Host links, k3s and runv8, and the example (2 Pods behind a Service). A block
-stops at its first command that fails; go on to the next one only when none did. If firewalld is
-running, first set it up as the
-[k3s requirements](https://docs.k3s.io/installation/requirements) say.
+these four blocks in order: tools (git, a C/C++ toolchain, GNU Make, the kernel modules that k3s
+needs for Services, Go 1.27.5, Rust 1.100.1), the rusty_v8 archive the Host links, k3s and runv8,
+and the example (2 Pods behind a Service). A block stops at its first command that fails; go on to
+the next one only when none did. If firewalld is running, first set it up as the
+[k3s requirements](https://docs.k3s.io/installation/requirements) say. If `dnf` does not find the
+modules of the running kernel, run `sudo dnf upgrade -y`, restart the machine and begin again.
 
 ```sh
-sudo dnf install -y git gcc gcc-c++ make tar gzip &&
+sudo dnf install -y git gcc gcc-c++ make tar gzip "kernel-modules-extra-$(uname -r)" &&
   cd "$HOME" &&
-  curl -fLO https://go.dev/dl/go1.24.2.linux-amd64.tar.gz &&
-  echo "68097bd680839cbc9d464a0edce4f7c333975e27a90246890e9f1078c7e702ad  go1.24.2.linux-amd64.tar.gz" | sha256sum --check &&
-  sudo tar -C /usr/local -xzf go1.24.2.linux-amd64.tar.gz &&
+  curl -fLO https://go.dev/dl/go1.27.5.linux-amd64.tar.gz &&
+  echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  go1.27.5.linux-amd64.tar.gz" | sha256sum --check &&
+  sudo tar -C /usr/local -xzf go1.27.5.linux-amd64.tar.gz &&
   export PATH="/usr/local/go/bin:$PATH" &&
   curl --proto '=https' --tlsv1.2 -sSfL -o rustup-init.sh https://sh.rustup.rs &&
-  sh rustup-init.sh -y --profile minimal --default-toolchain 1.91.0 &&
+  sh rustup-init.sh -y --profile minimal --default-toolchain 1.100.1 &&
   . "$HOME/.cargo/env"
 ```
 
 ```sh
-curl -fL -o librusty_v8.a.gz https://github.com/denoland/rusty_v8/releases/download/v152.2.0/librusty_v8_release_x86_64-unknown-linux-gnu.a.gz &&
-  echo "b6683e9afcb77fbd8cb2c3acf45d34d52029ab216b332522c95179c12f0fed3c  librusty_v8.a.gz" | sha256sum --check &&
-  gzip --decompress --stdout librusty_v8.a.gz > librusty_v8.a &&
-  export RUSTY_V8_ARCHIVE="$HOME/librusty_v8.a"
+cd "$HOME" &&
+  curl -fL -o librusty_v8-158.1.0.a.gz https://github.com/denoland/rusty_v8/releases/download/v158.1.0/librusty_v8_release_x86_64-unknown-linux-gnu.a.gz &&
+  echo "c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894  librusty_v8-158.1.0.a.gz" | sha256sum --check &&
+  gzip --decompress --stdout librusty_v8-158.1.0.a.gz > librusty_v8-158.1.0.a &&
+  export RUSTY_V8_ARCHIVE="$HOME/librusty_v8-158.1.0.a"
 ```
 
 ```sh
@@ -194,11 +196,11 @@ the steps, the shape of `handle`, the responses runv8 makes itself and the curre
 
 ## Build
 
-Use Go 1.24.2, Rust 1.91.0, a C/C++ toolchain and GNU Make.
-Cargo needs the rusty_v8 152.2.0 archive for the build platform. Set
+Use Go 1.27.5, Rust 1.100.1, a C/C++ toolchain and GNU Make.
+Cargo needs the rusty_v8 158.1.0 archive for the build platform. Set
 `RUSTY_V8_ARCHIVE` to a local copy for offline builds with cached dependencies. CI takes
-`librusty_v8_release_x86_64-unknown-linux-gnu.a.gz` from the v152.2.0 release of
-[denoland/rusty_v8](https://github.com/denoland/rusty_v8/releases/tag/v152.2.0), checks its
+`librusty_v8_release_x86_64-unknown-linux-gnu.a.gz` from the v158.1.0 release of
+[denoland/rusty_v8](https://github.com/denoland/rusty_v8/releases/tag/v158.1.0), checks its
 SHA-256 and unpacks it (see `.github/workflows/check.yml`).
 
 ```sh

@@ -20,7 +20,7 @@ What is generated, and what is typed here:
     components in ABSENT (those a V8 build can include, and this one does not) must have none.
     A header-only component has no signature; it is in the table because V8's build files
     compile its header. A run stops when the v8 version in host/Cargo.lock or the Rust version
-    in host/rust-toolchain.toml moves away from the table, so a version bump cannot leave the
+    in rust-toolchain.toml moves away from the table, so a version bump cannot leave the
     table stale: update it, run --check-archive against the new archive, then run this again.
 
 Needs go, cargo, python3 and (except for --check-local and --check-archive) network access;
@@ -41,8 +41,8 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-V8_CRATE_VERSION = "152.2.0"
-RUST_VERSION = "1.91.0"
+V8_CRATE_VERSION = "158.1.0"
+RUST_VERSION = "1.100.1"
 
 GITHUB = "https://raw.githubusercontent.com/%s/%s/%s"
 GOOGLESOURCE = "https://chromium.googlesource.com/%s/+/%s/%s?format=TEXT"
@@ -56,18 +56,18 @@ def gs(repo, sha, path):
     return GOOGLESOURCE % (repo, sha, path)
 
 
-# The commits that rusty_v8 pins at its tag v152.2.0 (its submodules; denoland/v8 is one of them).
+# The commits that rusty_v8 pins at its tag v158.1.0 (its submodules; denoland/v8 is one of them).
 # A component's version in the list is the first 12 characters of its commit.
-V8_SHA = "c4ca1eccb90c5464d826b7713dc27178a53b0cfe"
+V8_SHA = "297f7771e10071f09a77a53b3d1955957e4ceca5"
 FP16_SHA = "782eea126dc5c755827be751a099eb01826175cf"
-LLVM_LIBC_SHA = "75ae50cd48c8a9d70f552ccff040029968778da9"  # the commit V8's DEPS pins for third_party/llvm-libc/src
-ICU_SHA = "d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738"
-ABSEIL_SHA = "d16e32215c3ab90ba57c2e904a5344d85c7353e4"
-LIBCXX_SHA = "b16984ce99c702355a5b2b4c52574e82cec41fb9"
-LIBCXXABI_SHA = "8f11bb1d4438d0239d0dfc1bd9456a9f31629dda"
+LLVM_LIBC_SHA = "631cc29c6dde5bafcf4b22674af6ecad67147977"  # the commit V8's DEPS pins for third_party/llvm-libc/src
+ICU_SHA = "2a51536dfb3b448bdf3dae70c782ea2879c90904"
+ABSEIL_SHA = "9a0a43cbad88a77703bd73093011a62bbe0a6740"
+LIBCXX_SHA = "9ba7713d3a0f1e179904c984bb626748b15e57d6"
+LIBCXXABI_SHA = "440f88852530ac197479edb1463dda1916692cce"
 SIMDUTF_SHA = "f7356eed293f8208c40b3c1b344a50bd70971983"
 HIGHWAY_SHA = "2607d3b5b0113992fe84d3848859eae13b3b52c1"
-FAST_FLOAT_SHA = "34164f547b7df3f5d794ff67e9f885c36819ebfc"
+FAST_FLOAT_SHA = "42f254836ee416ffcf2f4e6576260003ac33d48c"
 DRAGONBOX_SHA = "beeeef91cf6fef89a4d4ba5e95d47ca64ccb3a44"
 LLVM = "external/github.com/llvm/llvm-project"
 
@@ -76,13 +76,13 @@ LLVM = "external/github.com/llvm/llvm-project"
 UPSTREAM = [
     ("rusty_v8 (the v8 crate)", V8_CRATE_VERSION, "MIT",
      [gh("denoland/rusty_v8", "v" + V8_CRATE_VERSION, "LICENSE")], r"\bv8__"),
-    ("V8", "15.2.124.1", "BSD-3-Clause",
+    ("V8", "15.8.62.23", "BSD-3-Clause",
      [gh("denoland/v8", V8_SHA, p) for p in ("LICENSE", "LICENSE.fdlibm", "LICENSE.strongtalk")],
      r"v8::base::ieee754::sin"),
-    ("V8: array-sort (third_party/v8/builtins)", "bundled with V8", "BSD-3-Clause",
+    ("V8: array-sort (third_party/v8/builtins)", "bundled with V8", "Python-2.0 (see text)",
      [gh("denoland/v8", V8_SHA, "third_party/v8/builtins/LICENSE")], r"array-sort-tq\.o:"),
-    ("V8: fp16-inl.h (third_party/v8/codegen)", "bundled with V8", "BSD-3-Clause",
-     [gh("denoland/v8", V8_SHA, "third_party/v8/codegen/LICENSE")], r"fp16_raw_bits_ieee_to_fp32_raw_bits|fp64_to_fp16_raw_bits"),
+    ("V8: fp16-inl.h (third_party/v8/codegen)", "bundled with V8", "MIT",
+     [gh("denoland/v8", V8_SHA, "third_party/v8/codegen/LICENSE")], None),
     ("V8: siphash", "bundled with V8", "CC0-1.0",
      [gh("denoland/v8", V8_SHA, "third_party/siphash/LICENSE")], r"halfsiphash"),
     ("V8: utf8-decoder", "bundled with V8", "MIT",
@@ -131,6 +131,7 @@ ABSENT = [
     ("re2", r"re2::"),
     ("Wasm C API (third_party/wasm-api)", r"wasm_engine_new|wasm_store_new"),
     ("fadec / disarm", r"fadec|disarm"),
+    ("ICU4X (third_party/rust/icu_capi)", r"icu_capi"),
 ]
 
 LICENSE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|PATENTS|UNLICENSE)([-._].*)?$", re.I)
@@ -234,7 +235,7 @@ def rust_std_component():
     sysroot = run(["rustc", "--print", "sysroot"], cwd=os.path.join(ROOT, "host")).strip()
     version = run(["rustc", "--version"], cwd=os.path.join(ROOT, "host")).split()[1]
     if version != RUST_VERSION:
-        die("rustc is %s, host/rust-toolchain.toml says %s" % (version, RUST_VERSION))
+        die("rustc is %s, rust-toolchain.toml says %s" % (version, RUST_VERSION))
     doc = os.path.join(sysroot, "share", "doc", "rust")
     files = {}
     with open(os.path.join(doc, "COPYRIGHT-library.html"), encoding="utf-8") as f:
@@ -246,9 +247,9 @@ def rust_std_component():
 
 
 def rust_components():
-    with open(os.path.join(ROOT, "host", "rust-toolchain.toml")) as f:
+    with open(os.path.join(ROOT, "rust-toolchain.toml")) as f:
         if 'channel = "%s"' % RUST_VERSION not in f.read():
-            die("host/rust-toolchain.toml is not Rust %s: update the table in this script" % RUST_VERSION)
+            die("rust-toolchain.toml is not Rust %s: update the table in this script" % RUST_VERSION)
     meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--locked",
                            "--manifest-path", "host/Cargo.toml",
                            "--filter-platform", "x86_64-unknown-linux-gnu"]))

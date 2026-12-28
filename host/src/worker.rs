@@ -164,6 +164,19 @@ thread_local! {
     static CURRENT_CALL: RefCell<Option<CallState>> = const { RefCell::new(None) };
 }
 
+/// What keeps this V8 (15.8) as V8 15.2 was for modules. A newer V8 is taken for
+/// its fixes in a patch release, and a patch release adds no feature: the
+/// JavaScript features that V8 turned on in between stay off until the next
+/// minor release. The last flag keeps the finished WebAssembly stacks that an
+/// isolate holds on to at the 4 MB they were limited to; V8's default is now 500.
+const V8_FLAGS: [&str; 5] = [
+    "--no-js-iterator-join",
+    "--no-js-iterator-includes",
+    "--no-js-joint-iteration",
+    "--no-js-pr-3883",
+    "--wasm-stack-pool-capacity-mb=4",
+];
+
 /// Initializes V8 once for this process.
 ///
 /// The host must call this before it creates worker threads. V8's platform may
@@ -171,6 +184,11 @@ thread_local! {
 /// V8 initialization state.
 pub fn initialize_v8() {
     V8_INITIALIZED.get_or_init(|| {
+        // V8 takes the flags it knows out of the arguments, after a program name.
+        let arguments = ["runv8-host"].iter().chain(&V8_FLAGS);
+        let left =
+            v8::V8::set_flags_from_command_line(arguments.map(ToString::to_string).collect());
+        assert_eq!(left, ["runv8-host"], "V8 does not know a flag");
         v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
         v8::V8::initialize();
     });
@@ -1595,6 +1613,18 @@ mod tests {
             let after = scope.get_heap_statistics().used_heap_size();
             (text, after.saturating_sub(before))
         })
+    }
+
+    /// What the flags are for, seen from a module's side.
+    #[test]
+    fn the_features_held_back_for_a_minor_release_are_off() {
+        let seen = "(p => [typeof Iterator.prototype.join, typeof Iterator.prototype.includes, \
+             typeof Iterator.zip, typeof Iterator.zipKeyed, Promise.try(() => p) === p].join())\
+             (Promise.resolve())";
+        assert_eq!(
+            console_text(seen).0,
+            "undefined,undefined,undefined,undefined,false"
+        );
     }
 
     /// The bound of a record is in UTF-8 bytes, whatever the string's length in

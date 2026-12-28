@@ -3980,7 +3980,7 @@ fn print_version() -> io::Result<()> {
     let line = serde_json::json!({
         "implementation": HOST_IMPLEMENTATION,
         "version": crate::diag_exit::build_id(),
-        // V8 appends the embedder tag ("15.2.124.1-rusty"); the engine
+        // V8 appends the embedder tag ("15.8.62.23-rusty"); the engine
         // version is the numeric part. The rusty_v8 crate is pinned in Cargo.
         "v8": v8::V8::get_version().split('-').next().unwrap_or_default(),
     });

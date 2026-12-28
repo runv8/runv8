@@ -6,9 +6,32 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"regexp"
+	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
+
+var arrayIndex = regexp.MustCompile(`\.[0-9]+\b`)
+
+// typeErrorField is the field that the path of a JSON type error names: without
+// the indexes of arrays, and without the keys of the two maps, which are the
+// caller's data and may hold anything.
+func typeErrorField(path string) string {
+	field, rest, _ := strings.Cut(path, ".")
+	switch field {
+	case "unified":
+		return field
+	case "rdma":
+		for _, limit := range []string{".hcaHandles", ".hcaObjects"} {
+			if strings.HasSuffix(rest, limit) {
+				return field + limit
+			}
+		}
+		return field
+	}
+	return arrayIndex.ReplaceAllString(path, "")
+}
 
 // ValidateResources applies the shared-Host resource contract to OCI resources.
 // It validates a request; it never changes a cgroup or a running task.
@@ -45,7 +68,7 @@ func validateResourcesPolicy(data []byte, prefix string, appNoSwap bool, limits 
 	if err := decoder.Decode(&resources); err != nil {
 		var typeError *json.UnmarshalTypeError
 		if errors.As(err, &typeError) && typeError.Field != "" {
-			return resourceRefusal(prefix + "." + typeError.Field)
+			return resourceRefusal(prefix + "." + typeErrorField(typeError.Field))
 		}
 		return resourceRefusal(prefix)
 	}

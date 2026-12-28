@@ -1,6 +1,6 @@
 module github.com/runv8/runv8
 
-go 1.24.2
+go 1.27.5
 
 require (
 	github.com/containerd/cgroups/v3 v3.0.2

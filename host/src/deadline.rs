@@ -680,7 +680,7 @@ pub struct PerTaskInvokeQueue<T> {
 impl<T> PerTaskInvokeQueue<T> {
     pub fn new() -> Self {
         let queue_id = NEXT_QUEUE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("invoke queue identity space exhausted");
         Self {
             queue_id,

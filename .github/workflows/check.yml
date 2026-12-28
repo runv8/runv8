@@ -13,10 +13,10 @@ concurrency:
 
 env:
   # The rusty_v8 archive the Host links, from the official release of the version
-  # host/Cargo.toml pins (v8 = "=152.2.0"). The hash is that of the .gz asset;
+  # host/Cargo.toml pins (v8 = "=158.1.0"). The hash is that of the .gz asset;
   # change both when the pin changes.
-  RUSTY_V8_VERSION: 152.2.0
-  RUSTY_V8_GZ_SHA256: b6683e9afcb77fbd8cb2c3acf45d34d52029ab216b332522c95179c12f0fed3c
+  RUSTY_V8_VERSION: 158.1.0
+  RUSTY_V8_GZ_SHA256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
 
 jobs:
   check:
@@ -33,16 +33,12 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # host/rust-toolchain.toml names the Rust version, the minimal profile and clippy.
+      # rust-toolchain.toml names the Rust version, the minimal profile and clippy.
       - name: Rust toolchain
-        working-directory: host
         run: |
           rustup toolchain install --no-self-update
           cargo --version
           cargo clippy --version
-          # make check runs from the repository root, where host/rust-toolchain.toml does not
-          # apply: pass the same version to the steps after this one.
-          echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
 
       - name: rusty_v8 archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -78,7 +74,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             host/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('host/Cargo.lock', 'host/rust-toolchain.toml') }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('host/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             cargo-${{ runner.os }}-
 
