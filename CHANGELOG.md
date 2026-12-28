@@ -43,9 +43,30 @@ breaks compatibility, is a minor release (0.2.0, for example).
   being told that the Manager was not ready.
 - The Manager's memory no longer grows, for as long as it runs, by an internal lock for every
   Pod and every Host it has finished with.
+- When a stopped container was deleted before its exit had been read, the lines lost at the very
+  end of its output were not counted. `kubectl logs` now shows the `[runv8] dropped=N` line for
+  them in that order too.
+- When containerd gave up on a Delete while a container's last lines were still on their way, the
+  output was closed at once and those lines were lost without a count. The output now ends as it
+  would have.
+- A client that started a container while its Create was still returning could lose the first
+  lines it logged; they now go to the container's log.
+- When the log was read too slowly, two `[runv8] dropped=N` lines could follow each other, the
+  first one standing where the second belonged.
+- When a container logged while k3s was stopped or restarting, nothing more from it appeared in
+  `kubectl logs` for as long as it ran. Its later lines now appear, and so do those written
+  meanwhile, as far as they fit in about 64 KiB for each of stdout and stderr; runv8 tries to
+  report dropped records in a `[runv8] dropped=N` line. A container that ends before k3s is back
+  still loses what it wrote meanwhile.
+- In `examples/`, the readiness probe of `http.yaml` now asks for `/healthz`, which `http.js` does
+  not count in its `request N`, and `hello.js` and `hello-pod.yaml`, which had no steps to build
+  their image and whose response was empty, are removed.
 
 ### Improved
 
+- When a module fails to load, `handle` throws, or what it returns cannot be sent as JSON, the
+  reason is now written to the Pod's log as a `[runv8]` line on stderr, with the line and column
+  that V8 gives, where it gives one in the module. The HTTP response is unchanged.
 - The Manager now warns at startup if its runtime directory is too long (more than 18 bytes)
   for the task service socket of a sandbox with a 64-byte ID, as containerd's are: left so,
   Pods do not start.

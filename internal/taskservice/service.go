@@ -59,7 +59,7 @@ type taskEntry struct {
 	fingerprint string
 	sink        *stdio.Sink // set before the entry is published, never reassigned
 	drops       *entryDrops // the entry's own breakdown of its drops
-	// unwritten records once what of the task's records no log took.
+	// unwritten records once what of the task's records no FIFO took.
 	unwritten sync.Once
 	// outputDone is made, under Service.mu, by the first finishTaskOutput and
 	// is closed when the outputs are finished.
@@ -559,11 +559,18 @@ func (s *Service) Delete(ctx context.Context, request *task.DeleteRequest) (*tas
 		if err != nil {
 			return nil, serviceError(err)
 		}
-		if err := s.manager.Delete(ctx, snapshot.Key); err != nil {
+		key := snapshot.Key
+		if err := s.manager.Delete(ctx, key); err != nil {
 			return nil, serviceError(err)
 		}
-		s.closeTaskSink(ctx, snapshot.Key)
-		snapshot, err = s.manager.State(ctx, snapshot.Key)
+		// The exit carries the number of the task's last record, and the outputs
+		// are finished only once: it is read before they are.
+		exit := snapshot.Exit
+		snapshot, err = s.manager.State(ctx, key)
+		if err == nil {
+			exit = snapshot.Exit
+		}
+		s.closeTaskSink(ctx, key, exit)
 		if err != nil {
 			return nil, serviceError(err)
 		}
@@ -608,11 +615,19 @@ func (s *Service) Shutdown(ctx context.Context, request *task.ShutdownRequest) (
 		if err := s.manager.Delete(ctx, snapshot.Key); err != nil {
 			return nil, serviceError(err)
 		}
-		if err := s.manager.FinalizeTask(ctx, snapshot.Key); err != nil {
+		// As in Delete, for the last number; read before the task is finalized.
+		exit := snapshot.Exit
+		if exit == nil || !exit.Confirmed {
+			if deleted, err := s.manager.State(ctx, snapshot.Key); err == nil {
+				exit = deleted.Exit
+			}
+		}
+		// The task is deleted: its outputs end also when it is not finalized.
+		err = s.manager.FinalizeTask(ctx, snapshot.Key)
+		s.closeTaskSink(ctx, snapshot.Key, exit)
+		if err != nil {
 			return nil, serviceError(err)
 		}
-		s.closeTaskSink(ctx, snapshot.Key)
-		s.forgetTask(snapshot.Key)
 		if snapshot.TaskKind == api.TaskInfra {
 			if err := s.reconcileOwnSocketRetirement(ctx); err != nil {
 				return nil, serviceError(err)
@@ -1052,28 +1067,9 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 
 	if stdout != "" || stderr != "" {
 		var err error
-		sink, err = stdio.OpenWithObserver(s.ctx, stdio.Paths{Root: s.stdioRoot(stdout, stderr), Stdout: stdout, Stderr: stderr}, stdio.Observer{
-			OpenFailed: func(stream string, failure stdio.OpenFailure) {
-				switch failure {
-				case stdio.OpenWithoutReader:
-					s.warnStdioOpen(taskID, sequence, diag.ResultFailed, "reader_absent", stream, nil)
-				case stdio.OpenBudgetExpired:
-					s.warnStdioOpen(taskID, sequence, diag.ResultExpired, "stdio_open_timeout", stream, nil)
-				}
-			},
-			ReaderCutOff: func(stream string) {
-				s.mu.Lock()
-				sequence := flight.sequence
-				s.mu.Unlock()
-				r := diag.New(diag.LevelWarn, diag.EventTaskServiceReaderCutoff)
-				r.Set(diag.IDSandbox, s.sandboxID).Set(diag.IDTask, taskID).SetNum(diag.NumCreateSeq, int64(sequence))
-				r.Result, r.Reason, r.Scope, r.Next = diag.ResultLost, "reader_gone", diag.ScopeTask, diag.NextNone
-				r.Str(diag.FieldStream, stream)
-				s.diag.Emit(r)
-			},
-		})
+		sink, err = stdio.Open(s.ctx, stdio.Paths{Root: s.stdioRoot(stdout, stderr), Stdout: stdout, Stderr: stderr})
 		if err != nil {
-			s.warnStdioOpen(taskID, sequence, diag.ResultRefused, "stdio_open", "", err)
+			s.warnStdioOpen(taskID, sequence, err)
 			s.finishCreate(taskID, flight, nil, err, false)
 			return nil, err
 		}
@@ -1361,33 +1357,34 @@ func (s *Service) closeFlightSink(flight *createFlight) {
 }
 
 // closeTaskSink finishes the task's outputs, waiting until ctx ends at most,
-// and then forgets the entry and closes its sink. The entry stays routable
-// while the outputs are finished.
-func (s *Service) closeTaskSink(ctx context.Context, key api.TaskKey) {
+// and then forgets the task. Only the finishing ends the outputs: one still
+// running keeps the entry routable and drops it when it ends. exit is the
+// task's exit, when one is known.
+func (s *Service) closeTaskSink(ctx context.Context, key api.TaskKey, exit *api.Exit) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	done := s.finishTaskOutput(key, exit)
 	select {
-	case <-s.finishTaskOutput(key, nil):
+	case <-done:
 	case <-ctx.Done():
 	}
 	s.mu.Lock()
-	entry := s.byKey[key]
-	if entry != nil {
-		delete(s.byKey, key)
-		if s.tasks[entry.key.TaskID] == entry {
-			delete(s.tasks, entry.key.TaskID)
+	if entry := s.byKey[key]; entry != nil {
+		if s.tasks[key.TaskID] == entry {
+			delete(s.tasks, key.TaskID)
+		}
+		select {
+		case <-done:
+			delete(s.byKey, key)
+		default:
 		}
 	}
 	s.mu.Unlock()
-	if entry != nil && entry.sink != nil {
-		_ = entry.sink.Close()
-		s.recordUnwritten(entry)
-	}
 }
 
 // recordUnwritten records, once the sink has ended and once per task, the
-// task's lost records whose report no log took.
+// task's lost records whose report no FIFO took.
 func (s *Service) recordUnwritten(entry *taskEntry) {
 	select {
 	case <-entry.sink.Done():
@@ -1407,8 +1404,8 @@ var closedOutput = func() chan struct{} {
 
 // finishTaskOutput starts finishing the outputs of the task entry once and
 // returns the channel closed when they are finished. It is called when the
-// task's exit is confirmed, with that exit, and before the entry is
-// forgotten, without one.
+// task's exit is confirmed and before the task is forgotten; the first call
+// decides, so each passes the exit it knows.
 func (s *Service) finishTaskOutput(key api.TaskKey, exit *api.Exit) <-chan struct{} {
 	s.mu.Lock()
 	entry := s.byKey[key]
@@ -1454,9 +1451,9 @@ const (
 // for outputArrivalStall, else for the grace window - lets forwardEvents route the task's records it already holds, and
 // finishes the sink with the last number, all by one deadline. Whatever ends
 // a wait (the deadline, the sink closed elsewhere, the forwarder gone), the
-// sink is finished and its end awaited, so its writers are always closed.
+// sink is finished and its end awaited, so its writers are always closed. The
+// route of a task forgotten meanwhile is dropped here, at the end.
 func (s *Service) finishOutput(key api.TaskKey, entry *taskEntry, last uint64, known bool, graceEnd, deadline time.Time, done chan struct{}) {
-	defer close(done)
 	sink := entry.sink
 	expiry, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
@@ -1493,6 +1490,14 @@ func (s *Service) finishOutput(key api.TaskKey, entry *taskEntry, last uint64, k
 	sink.Finish(deadline, last, known)
 	<-sinkDone
 	s.recordUnwritten(entry)
+	// done is closed in the hold that looks whether the task was forgotten:
+	// closeTaskSink reads both under s.mu, so one of the two drops the route.
+	s.mu.Lock()
+	if s.tasks[key.TaskID] != entry {
+		delete(s.byKey, key)
+	}
+	close(done)
+	s.mu.Unlock()
 }
 
 // awaitForwardedEvents sends one barrier to forwardEvents and waits for its
@@ -1530,17 +1535,6 @@ func (s *Service) endForwarding() {
 			close(s.forwardDone)
 		}
 	}
-}
-
-func (s *Service) forgetTask(key api.TaskKey) {
-	s.mu.Lock()
-	if entry := s.byKey[key]; entry != nil {
-		delete(s.byKey, key)
-		if s.tasks[key.TaskID] == entry {
-			delete(s.tasks, key.TaskID)
-		}
-	}
-	s.mu.Unlock()
 }
 
 func (s *Service) forwardEvents() {
@@ -1592,21 +1586,29 @@ func (s *Service) serveBarrier(logs *logbuf.Buffer[api.TaskKey], barrier *output
 
 // routeLog writes a console record to its task's sink, or counts it as
 // dropped. The sink reports in the Pod's log the records whose numbers it
-// never sees.
+// never sees. A task whose Create has not published its entry yet (a Start can
+// overlap it) has the sink in its flight.
 func (s *Service) routeLog(item logbuf.Item[api.TaskKey]) {
+	var sink *stdio.Sink
 	s.mu.Lock()
 	entry := s.byKey[item.Key]
+	if entry != nil {
+		sink = entry.sink
+	} else if flight := s.creates[item.Key.TaskID]; flight != nil &&
+		item.Key.Generation.OwnerSession == s.owner.Session && item.Key.Generation.CreateSequence == flight.sequence {
+		sink = flight.sink
+	}
 	s.mu.Unlock()
 	switch {
-	case entry == nil:
+	case sink == nil && entry == nil:
 		s.countLogDrop(dropNoEntry, nil, 1)
-	case entry.sink == nil:
+	case sink == nil:
 		s.countLogDrop(dropNoSink, entry, 1)
 	default:
 		// The Host sends one console call without a terminator; the
 		// sink appends the LF after its size cut. Other errors
 		// (invalid UTF-8 or level) are input rejections, not drops.
-		switch err := entry.sink.Write(stdio.LogEvent{Level: level(item.Stderr), Seq: item.Seq, Message: item.Message}); {
+		switch err := sink.Write(stdio.LogEvent{Level: level(item.Stderr), Seq: item.Seq, Message: item.Message}); {
 		case errors.Is(err, stdio.ErrClosed):
 			s.countLogDrop(dropSinkClosed, entry, 1)
 		case errors.Is(err, stdio.ErrSequence):
@@ -1663,6 +1665,8 @@ func (s *Service) close() error {
 		for _, entry := range entries {
 			if entry.sink != nil {
 				closeErr = errors.Join(closeErr, entry.sink.Close())
+				// A finishing still running may come to it after the last report.
+				s.recordUnwritten(entry)
 			}
 		}
 		closeErr = errors.Join(closeErr, s.closeRootfs())
@@ -1920,7 +1924,7 @@ func validateManagerSocket(runtimeDir, socket string) error {
 func validateSandboxID(value string) error { return bundle.ValidateID(value) }
 
 // stdioRoot is the trusted root that holds both FIFO paths, else the runtime
-// directory, under which stdio.OpenWithObserver then refuses them.
+// directory, under which stdio.Open then refuses them.
 func (s *Service) stdioRoot(stdout, stderr string) string {
 	within := func(root, path string) bool {
 		return path == "" || strings.HasPrefix(path, root+string(filepath.Separator))

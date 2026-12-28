@@ -41,7 +41,7 @@ hello from runv8: GET http://10.43.x.x/hello (request N in this isolate)
 hello from runv8: POST http://10.43.x.x/post (request M in this isolate)
 ```
 
-`request N` is a running number for each Pod (each isolate). The Pod's readiness probe calls `handle` too, so the number you see first may be higher than 1. The Service spreads requests over the 2 Pods, so if you call several times, the numbers advance separately.
+`request N` is a running number for each Pod (each isolate). The Pod's readiness probe asks for `/healthz`, which `handle` answers without counting it, so probes do not move the number. The Service spreads requests over the 2 Pods, so if you call several times, the numbers advance separately.
 
 `console.log` appears in `kubectl logs`:
 
@@ -49,6 +49,9 @@ hello from runv8: POST http://10.43.x.x/post (request M in this isolate)
 $K logs -l app=runv8-http --prefix
 # [pod/runv8-http-.../app] runv8 http example: module loaded
 ```
+
+When a module fails to load, `handle` throws, or what it returns cannot be sent as JSON, the reason is a
+`[runv8]` line on stderr in the same log. It is bounded like the output of `console.error`, and may be dropped like it.
 
 ## 4. Replace it with your own JS
 
@@ -68,6 +71,10 @@ export function handle(request) {
   // if body is not a string, it is sent as JSON
 }
 ```
+
+Once the result is JSON, fields other than `status`, `headers` and `body` are ignored. An object with none of the three, or `null`, gives a 200 with an empty body.
+
+The readiness probe in `examples/http.yaml` asks for `/healthz`: the Pod becomes Ready only if your `handle` answers it with a status from 200 to 399.
 
 What `handle` returns is turned into JSON. In an object, symbol keys are skipped, and an enumerable property is
 left out when its value, after its `toJSON` if it has one, is `undefined`, a function or a symbol.
@@ -91,11 +98,33 @@ or a bound function.
 Current limits:
 
 - `handle` is synchronous only (no Promise / await / fetch / timers). The available APIs are `console.log` and `console.error`.
-- The output of `console.log` / `console.error` may be dropped when it backs up. The number dropped appears in the Pod's log (`kubectl logs`) as a `[runv8] dropped=N` line at the place where it was dropped. The unit counted is one call of `console.log` / `console.error`, and output that contains newlines also counts as one. One run of `handle` keeps at most 64 entries and 8 KiB. Separately from this, each run of a container has an allowance of what it may emit, refilled at 250 lines and 64 KiB per second. It can store up to 128 lines and 32 KiB while it is quiet. While the line allowance is 1 or more and the byte allowance is positive, the next entry passes. It passes even if it is larger than the allowance, and the allowance goes negative by that much (an entry with 1024 newlines passes as 1025 lines). While it is negative, the logs that follow are dropped until the allowance recovers. If a line is about 262 bytes (64 KiB / 250) or less, the line limit takes effect first, and if you keep emitting 400 lines per second, about 37.5% are dropped in the steady state when no other limit is reached. For longer lines, the byte limit (64 KiB per second) takes effect first. The allowance is shared by `console.log` and `console.error`, so the `console.error` of the same container is dropped together.
+- The output of `console.log` / `console.error` may be dropped when it backs up. The number dropped appears in the Pod's log (`kubectl logs`) as a `[runv8] dropped=N` line at the place where it was dropped. The unit counted is one call of `console.log` / `console.error`, or one `[runv8]` line about a failure, and output that contains newlines also counts as one. One run of `handle` keeps at most 64 entries and 8 KiB. Separately from this, each run of a container has an allowance of what it may emit, refilled at 250 lines and 64 KiB per second. It can store up to 128 lines and 32 KiB while it is quiet. While the line allowance is 1 or more and the byte allowance is positive, the next entry passes. It passes even if it is larger than the allowance, and the allowance goes negative by that much (an entry with 1024 newlines passes as 1025 lines). While it is negative, the logs that follow are dropped until the allowance recovers. If a line is about 262 bytes (64 KiB / 250) or less, the line limit takes effect first, and if you keep emitting 400 lines per second, about 37.5% are dropped in the steady state when no other limit is reached. For longer lines, the byte limit (64 KiB per second) takes effect first. The allowance is shared by `console.log` and `console.error`, so the `console.error` of the same container is dropped together.
+- While k3s is stopped, about 64 KiB of what a container writes to each of stdout and stderr is kept, and appears in `kubectl logs` once k3s is back. If the container ends before that, what it wrote while k3s was stopped is lost.
 - One call takes at most 1 second. If it runs longer, that container exits with exit 1 and, with the default restart policy, kubelet restarts it.
 - The Pod listens on 8080 (fixed). Set the Service's `targetPort` to 8080.
 - A `runv8-shared` Pod that has `resources.limits` (CPU or memory) after LimitRange defaults are applied is rejected with `pod_limits_declared` when its sandbox is created. In a namespace where a LimitRange adds default CPU or memory limits, the Pod is rejected the same way because of the limits that were added, even if it wrote none, so use `runv8-dedicated` there. `runv8-dedicated` is the opposite: after defaults are applied it needs both CPU and memory, with memory of 192 MiB or more, or it is rejected with `pod_limits_required`. The reason (which limit and its value) appears in the events of `kubectl describe pod`. For details, see [the Limits section of README.md](../README.md#limits-shared-and-dedicated-pods-take-opposite-rules). A shared Pod fails together with the Pods on the same Host ([Sharing a Host in README.md](../README.md#sharing-a-host-what-to-expect)). The request body is at most 512 KiB.
 - A Pod serves HTTP only with exactly one running app container.
+
+## Responses runv8 makes itself
+
+runv8 answers with these statuses on its own, with one line of plain text (none for a HEAD request). The `[runv8]`
+lines named here are the ones described above; read them with `$K logs`.
+
+| Status | Body | When | Where to look |
+|---|---|---|---|
+| 400 | `runv8: read request body failed` | The request body could not be read. | The client. No `[runv8]` line is written. |
+| 413 | `runv8: request body exceeds 512 KiB` | The request body is over 512 KiB. | The client. No `[runv8]` line is written. |
+| 500 | `runv8: Internal Server Error` | `handle` threw, or what it returned cannot be sent as JSON (for example nothing, a Promise as an `async` `handle` returns, `NaN` or a cycle). | The `[runv8]` line in `$K logs`. |
+| 502 | `runv8: handle must return {status, headers, body}` | The result is a string, a number, a boolean or an array, a non-null `status` cannot be read as a signed 64-bit integer, or `headers` is neither an object nor `null`. | What `handle` returns. No `[runv8]` line is written. |
+| 502 | `runv8: handle returned an invalid status` | The decoded `status` is outside 200 to 599 (0 and `null` count as 200). | What `handle` returns. No `[runv8]` line is written. |
+| 502 | `runv8: handle returned invalid headers` | A header name is not a valid one, a value is not a string or an array of strings or has a control character other than tab, or `content-type` has more than one value. | What `handle` returns. No `[runv8]` line is written. |
+| 502 | `runv8: Bad Gateway` | The result is over 1 MiB as JSON, or the call failed because runv8 does not support `import()`. | The `[runv8]` line in `$K logs`. |
+| 502 | `runv8: Bad Gateway` | The result is not known: the container or its Host ended during the call (for example out of memory), or no result came within the request's 5 seconds (for example behind slow requests). | `$K describe pod` (last state and restart count). A `[runv8]` line may still appear in `$K logs`. |
+| 503 | `runv8: Service Unavailable` | The Pod has no app container available to take the request, or it has more than one running app container. A container may be starting, stopping or restarting, or its module may have failed to load. | `$K get pods` and `$K describe pod`; `$K logs` for a module that failed to load. |
+| 503 | `runv8: Service Unavailable` | Too many requests at once. A container takes up to 65 requests, including the one running, and may take fewer when other Pods sharing its Host are busy. | The load on the Pod and on the Pods that share its Host. No `[runv8]` line is written. |
+| 503 | `runv8: Service Unavailable` | The request, written as JSON for `handle`, is over 1 MiB. Binary bytes and characters such as `<` take up to 6 bytes each there, so a body within 512 KiB can be too large. | The client. No `[runv8]` line is written. |
+| 503 | `runv8: Service Unavailable` | runv8 itself is starting or stopping. | On the node, run `systemctl status 'runv8-gw@*.service'` for the default layout or `systemctl status runv8-manager` for the single-Manager layout. |
+| 504 | `runv8: Gateway Timeout` | The call timed out. It has up to 1 second, or less if little remains of the request's 5 seconds. If execution had started, the container exits with code 1. If the request timed out while waiting to start, the container keeps running. | `$K describe pod` (last state and restart count). No `[runv8]` line is written. |
 
 ## Clean up
 

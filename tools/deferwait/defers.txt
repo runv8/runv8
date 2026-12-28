@@ -447,7 +447,6 @@ internal/rootfs/reader_linux_amd64.go	rootfs.(*Reader).Read	"defer func() { err 
 internal/rootfs/reader_linux_amd64.go	rootfs.(*Reader).mountLowers	"defer func() {\n\terr = errors.Join(err, r.ops.close(fsFD))\n\tif err != nil && rootFD >= 0 {\n\t\terr = errors.Join(err, r.ops.close(rootFD))\n\t\trootFD = -1\n\t}\n}()"	closes a descriptor (linuxOps.close)
 internal/stdio/fifo_linux.go	stdio.openBackend	"defer func() {\n\tif cleanupRoot {\n\t\t_ = syscall.Close(rootFD)\n\t}\n}()"
 internal/stdio/fifo_linux.go	stdio.verifyPinnedName	"defer syscall.Close(fd)"
-internal/stdio/fifo_linux.go	stdio.waitContext	"defer timer.Stop()"
 internal/stdio/fifo_linux.go	stdio.(*linuxSink).write	"defer s.mu.Unlock()"
 internal/stdio/fifo_linux.go	stdio.(*linuxSink).passedSeq	"defer s.mu.Unlock()"
 internal/stdio/fifo_linux.go	stdio.(*linuxSink).unwrittenCount	"defer s.mu.Unlock()"
@@ -570,7 +569,6 @@ internal/taskservice/service.go	taskservice.(*Service).releaseTaskTransition	"de
 internal/taskservice/service.go	taskservice.(*Service).beginRetirement	"defer cancel()"
 internal/taskservice/service.go	taskservice.(*Service).createTask	"defer func() { <-submitGate }()"	receives the submit gate's token, sent above
 internal/taskservice/service.go	taskservice.(*Service).abortOrIgnorePending	"defer timer.Stop()"
-internal/taskservice/service.go	taskservice.(*Service).finishOutput	"defer close(done)"
 internal/taskservice/service.go	taskservice.(*Service).finishOutput	"defer cancel()"
 internal/taskservice/service.go	taskservice.(*Service).forwardEvents	"defer s.endForwarding()"	Service.endForwarding: a select that takes the default when forwardDone is open, then closes it
 internal/taskservice/socket_files.go	taskservice.(*Service).removeSocketIfSame	"defer cancel()"

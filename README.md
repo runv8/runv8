@@ -140,9 +140,8 @@ sudo systemctl start runv8-manager
 
 [`examples/`](examples/) runs a JavaScript module as a Deployment behind a Service:
 `runv8-image` builds a container image from a `.js` file and imports it into k3s,
-`examples/http.yaml` is the Deployment and Service (`examples/hello-pod.yaml` is a single
-Pod), and `examples/README.md` walks through the steps, the shape of `handle` and the
-current limits.
+`examples/http.yaml` is the Deployment and Service, and `examples/README.md` walks through
+the steps, the shape of `handle`, the responses runv8 makes itself and the current limits.
 
 ## Build
 

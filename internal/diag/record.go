@@ -118,7 +118,6 @@ const (
 	// Names include operator-public config member/map keys, never their
 	// associated values, an error message or a filesystem path.
 	FieldProfileRefusal
-	FieldStream
 	FieldBytes // number of bytes read or written for a frame
 	FieldMatched
 	FieldLogsDelivered
@@ -147,7 +146,7 @@ const (
 var fieldKeys = [numFields]string{"", "count", "limit", "exit_code", "signal", "invoke_seq", "written", "dropped_rate",
 	"dropped_queue", "dropped_write", "queue_hw", "line_max", "workers", "total", "exit_seconds", "exit_nanos", "delta", "len", "errno", "stage", "phase", "mode", "method",
 	"role", "class", "type", "option", "code", "log_level", "dest", "replayed", "call_kind", "write", "cause", "complete", "running", "source", "state", "target", "resource",
-	"lifetime_present", "abandoned", "retiring", "retirement_phase", "profile_refusal", "stream", "bytes", "matched",
+	"lifetime_present", "abandoned", "retiring", "retirement_phase", "profile_refusal", "bytes", "matched",
 	"logs_delivered", "logs_dropped", "connection_failures", "goroutines", "outcome", "cgroup_device", "cgroup_inode",
 	"blocker", "host_held", "memory_limit", "cpu_quota", "cpu_period", "annotation", "slice", "cgroup_file"}
 
@@ -202,7 +201,6 @@ var fieldValues = map[Field]map[string]bool{
 	FieldCode:     nil, // api codes, checked by validCode
 	FieldLevel:    set("DEBUG", "INFO"),
 	FieldDest:     set("stderr", "file"),
-	FieldStream:   set("stdout", "stderr", "both"),
 	FieldReplayed: set("true", "false"),
 	FieldCallKind: set("work", "control", "wait", "snapshot", "cancel", "event"),
 	// host_call.done: what the call observed of its request's write when it
@@ -210,7 +208,7 @@ var fieldValues = map[Field]map[string]bool{
 	FieldWrite: set("written", "not_written", "unknown"),
 	// task_service.log_dropped: why console records were not written
 	// (out_of_order: a number not after the last one taken; no_log: lost
-	// records whose report no log took); complete=false
+	// records whose report no FIFO took); complete=false
 	// on an exit report taken before every counter source stopped, with the
 	// sources still running.
 	// (absent, unparsable: why a sandbox annotation does not tell a Pod's
