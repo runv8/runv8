@@ -446,6 +446,9 @@ func serveHTTPWith(listener net.Listener, front *httpFront) (*http.Server, <-cha
 	server := &http.Server{
 		Handler:           front,
 		ReadHeaderTimeout: 10 * time.Second,
+		// The size of the headers is the bound, as it was before net/http
+		// began to refuse more than 500 values: no more than this fit in it.
+		MaxHeaderValueCount: http.DefaultMaxHeaderBytes,
 	}
 	ended := make(chan error, 1)
 	go func() {

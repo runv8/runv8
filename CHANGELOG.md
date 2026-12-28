@@ -12,6 +12,16 @@ breaks compatibility, is a minor release (0.2.0, for example).
 
 ### Fixed
 
+- The Host is now built with V8 15.8.62.23 (rusty_v8 158.1.0). The V8 of 0.1.0, 15.2.124.1, lacks
+  the fixes of many published vulnerabilities, two of which are known to have been exploited
+  (CVE-2026-85046 and CVE-2026-87491). A module made to use such a vulnerability could run code of
+  its choice in the Host's process, so upgrade if you run code you do not trust. V8 has made
+  security fixes since 15.8.62.23 too, and those are not in this version. The JavaScript features
+  that V8 turned on in between stay off; what V8 corrected in between can show in a module, see the
+  upgrade notes.
+- The Manager, the shim and `runv8-image` are now built with Go 1.27.5. The Go of 0.1.0, 1.24.2,
+  no longer gets security fixes, and a fault in its runtime could end a Manager with a segmentation
+  fault after it failed to leave a Pod's network namespace.
 - After a Gateway was restarted with `systemctl restart`, new Pods of that Gateway were refused
   for as long as it kept running, and if the restarted Gateway then ended with its unit `failed`,
   they stayed refused until the unit was reset. Placement on that Gateway now works again after a
@@ -151,6 +161,37 @@ breaks compatibility, is a minor release (0.2.0, for example).
 - When a Pod's HTTP entrance cannot accept connections because the Manager or a Gateway is out of
   file descriptors, the log now says so (`front.accept_failed`). The installation guide says what
   to look for in the log for this, and for exit code 137 that comes from a lost entrance.
+
+### Upgrade notes
+
+- This version is built with Go 1.27.5, Rust 1.100.1 and the rusty_v8 158.1.0 archive. With the
+  tools of 0.1.0, `make` lets Go and rustup fetch their new versions. If you set
+  `RUSTY_V8_ARCHIVE`, fetch the new archive as the README's Quick start does and set it to that
+  file: the build fails with the archive of 0.1.0. To install the new Go by hand, remove the old
+  `/usr/local/go` before you unpack it.
+- To upgrade from 0.1.0, build this version and run `sudo sh deploy/install.sh` with the same
+  options as before. No data has to be converted.
+- The newer V8 corrects results that a module may have relied on. Its time zone rules are newer:
+  Vancouver, Edmonton, Winnipeg and Casablanca, for example, have other offsets in 2026 and 2027
+  than before. `Temporal.ZonedDateTime.from` now refuses a stored time that has both an offset and
+  such a zone where the two no longer agree; `{ offset: "use" }` keeps the instant. Some invalid
+  JavaScript, such as the assignment `f() = 0`, fails when the module loads and not when the line
+  runs. Formatting very long decimal strings or BigInts with `Intl.NumberFormat` or
+  `BigInt.prototype.toLocaleString()` can throw a `TypeError`. `/^\p{ASCII}+$/vi` now matches two
+  letters that are not ASCII, U+212A and U+017F; to accept ASCII only, omit the `i`. Details of
+  locale formatting and some error messages changed too.
+- With the new Go, the Managers and Gateways of a node together used 4 to 7 MB more memory in our
+  tests with 1 Pod and with 31 Pods.
+- The installer stops every runv8 Manager and Gateway on the node, so what the modules hold in
+  memory is lost, and requests fail until the Pods are back. With the default restart policy,
+  kubelet creates their containers again. In four upgrades of a test node with three Pods, the
+  longest time between two successful requests to a Service with two shared Pods was 3.3 to 5.4
+  seconds.
+- Restart k3s if the last line of `install.sh` asks for it. With the same layout as before it
+  normally does not.
+- To go back, build 0.1.0 with its rusty_v8 152.2.0 archive and run its installer with the same
+  options. It does not say whether k3s has to be restarted; restart it afterwards, as both of our
+  tests of going back did.
 
 ## 0.1.0 - 2026-12-20
 

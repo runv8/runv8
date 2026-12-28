@@ -1,5 +1,10 @@
 //go:build linux && amd64
 
+// A CPU quota on the Manager's cgroup does not change how many worker threads
+// its shared Hosts get (defaultWorkerCount), as before Go took GOMAXPROCS from it.
+//go:debug containermaxprocs=0
+//go:debug updatemaxprocs=0
+
 package main
 
 import (
