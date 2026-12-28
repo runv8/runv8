@@ -60,10 +60,11 @@ sudo ./bin/runv8-image -t runv8-http:1 --import examples/http.js &&
   sudo /usr/local/bin/k3s kubectl apply -f examples/http.yaml &&
   sudo /usr/local/bin/k3s kubectl rollout status deployment/runv8-http --timeout=120s &&
   service_ip=$(sudo /usr/local/bin/k3s kubectl get svc runv8-http -o jsonpath='{.spec.clusterIP}') &&
-  curl -f "http://$service_ip/hello"
+  curl -f --connect-timeout 2 --retry 10 --retry-delay 1 --retry-connrefused "http://$service_ip/hello"
 ```
 
-The last command prints a line that starts with `hello from runv8: GET`.
+The last command prints a line that starts with `hello from runv8: GET`. `curl` tries again
+up to 10 times, because the node can need a moment to route a new Service to its Pods.
 [`examples/README.md`](examples/README.md) goes on from here.
 
 ## Install layouts

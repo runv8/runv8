@@ -162,11 +162,34 @@ func validateResourcesPolicy(data []byte, prefix string, appNoSwap bool, limits 
 		// Only app bootstrap/Create may recognize the pinned kubelet default.
 		// Execution still requires the trusted Manager/Supervisor's managed-
 		// Host NoSwap enforcement. Public Update and sandbox OCI stay strict.
-		if !appNoSwap || len(resources.Unified) != 2 || resources.Unified["memory.oom.group"] != "1" || resources.Unified["memory.swap.max"] != "0" {
+		if !appNoSwap || !kubeletUnified(resources.Unified) {
 			return resourceRefusal(prefix + ".unified")
 		}
 	}
 	return nil
+}
+
+// kubeletUnified reports whether values are what kubelet gives a container by
+// default: the whole container ends when it runs out of memory, it gets no swap
+// and, from Kubernetes 1.37 on, memory.min and memory.low of 0. The zeros ask
+// for no protection of the container's own. Any other value would, and nothing
+// here gives one container that.
+func kubeletUnified(values map[string]string) bool {
+	if values["memory.oom.group"] != "1" || values["memory.swap.max"] != "0" {
+		return false
+	}
+	for name, value := range values {
+		switch name {
+		case "memory.oom.group", "memory.swap.max":
+		case "memory.min", "memory.low":
+			if value != "0" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func resourceRefusal(field string) error {
