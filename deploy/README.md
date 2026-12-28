@@ -112,8 +112,9 @@ Leave room for replacing Pods. During a rolling update, a Deployment can have up
 
 In the default (Gateway) layout, stop them with `systemctl stop runv8-manager`, `systemctl stop runv8-dedicated` and `systemctl stop 'runv8-gw@*.service'` (the Gateways). On a reinstall, `install.sh` stops all of them before it replaces them. The rest of this section describes the `--single-manager` layout.
 
-- `systemctl stop runv8-manager`: the stop signal reaches only the Manager (the unit's `KillMode=process`). The Manager and the TaskService and Front that run in it stop.
+- `systemctl stop runv8-manager`: the stop signal reaches only the Manager (the unit's `KillMode=process`). The Manager and the TaskService and Front that run in it stop. The Hosts connected to it then end by themselves.
 - `systemctl start runv8-manager` (or `restart`): the Manager does not take over the previous state and starts empty. With the default restart policy, kubelet recreates the containers of the runv8 Pods.
+- When the Manager stops, containerd asks once for each runv8 Pod to be cleaned up, and gives up after a few seconds. If the Manager is not back by then, containerd can leave a small directory (about 30 KB) for that Pod under `/run/k3s/containerd`, even after the Pod is deleted. Restarting k3s removes these directories.
 - To stop everything: first remove the runv8 Pods (scale the Deployment to 0, or drain the node), then `systemctl stop runv8-manager`.
 
 ## When a Manager stops taking Pods

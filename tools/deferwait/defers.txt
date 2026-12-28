@@ -137,7 +137,7 @@ internal/hostpool/retire.go	hostpool.(*Pool).HostIncarnation	"defer p.mu.Unlock(
 internal/hostpool/retire.go	hostpool.(*Pool).GroupIncarnation	"defer p.mu.Unlock()"
 internal/hostpool/retire.go	hostpool.(*Pool).ReleaseIncarnation	"defer p.mu.Unlock()"
 internal/hostpool/rss.go	hostpool.(*Pool).SampleHostRSS	"defer cancel()"
-internal/hostpool/rss.go	hostpool.validateCachedHostIdentity	"defer pool.mu.Unlock()"
+internal/hostpool/rss.go	hostpool.cachedReadyHost	"defer pool.mu.Unlock()"
 internal/hostpool/socket_cleanup.go	hostpool.cleanupHostSocketEndpointsWithFiles	"defer unix.Close(parentFD)"
 internal/hostpool/socket_cleanup.go	hostpool.cleanupHostSocketEndpointsWithFiles	"defer unix.Close(dirFD)"
 internal/hostpool/socket_cleanup.go	hostpool.verifyAbsentUnpinnedHostEndpoints	"defer unix.Close(runtimeFD)"
@@ -175,7 +175,7 @@ internal/manager/delete_dead.go	manager.(*Manager).beginDeleteDead	"defer lock.r
 internal/manager/delete_dead.go	manager.(*deleteCall).release	"defer m.mu.Unlock()"
 internal/manager/delete_dead.go	manager.(*deleteCall).await	"defer cancel()"
 internal/manager/delete_diag.go	manager.(*deleteCall).logAnswered	"defer m.mu.Unlock()"
-internal/manager/diag.go	manager.(*Manager).Dump	"defer m.mu.Unlock()"
+internal/manager/diag.go	manager.(*Manager).dumpValues	"defer m.mu.Unlock()"
 internal/manager/direct_owner.go	manager.(*IPCServer).refuseRetiringSandbox	"defer s.manager.mu.Unlock()"
 internal/manager/direct_owner.go	manager.registerDirect	"defer h.finishCall()"	DirectOwner.finishCall: DirectOwner.mu, whose sections only count requests and set closed/owner; the unlock is deferred
 internal/manager/direct_owner.go	manager.registerDirect	"defer close(h.registered)"
@@ -564,6 +564,7 @@ internal/taskservice/service.go	taskservice.(*Service).Create	"defer loadCancel(
 internal/taskservice/service.go	taskservice.(*Service).Create	"defer bundleFD.Close()"
 internal/taskservice/service.go	taskservice.(*Service).Create	"defer s.mu.Unlock()"
 internal/taskservice/service.go	taskservice.(*Service).captureCreateFlight	"defer s.mu.Unlock()"
+internal/taskservice/service.go	taskservice.(*Service).endFailedStartOutput	"defer cancel()"
 internal/taskservice/service.go	taskservice.(*Service).Kill	"defer cancel()"
 internal/taskservice/service.go	taskservice.(*Service).reconcileOwnSocketRetirement	"defer cancelWait()"
 internal/taskservice/service.go	taskservice.(*Service).beginOwnSocketRetirement	"defer hold.unlock()"	retirementHold.unlock: receives the token that lockRetirementBegin put in the channel, so it does not wait

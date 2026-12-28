@@ -98,6 +98,9 @@ breaks compatibility, is a minor release (0.2.0, for example).
   would have.
 - A client that started a container while its Create was still returning could lose the first
   lines it logged; they now go to the container's log.
+- When a container failed to start, the last lines its module logged could be missing from
+  `kubectl logs`, without a `[runv8] dropped=N` line. The Manager now waits a short time for
+  containerd to read them.
 - When the log was read too slowly, two `[runv8] dropped=N` lines could follow each other, the
   first one standing where the second belonged.
 - When a container logged while k3s was stopped or restarting, nothing more from it appeared in
@@ -127,6 +130,16 @@ breaks compatibility, is a minor release (0.2.0, for example).
 - A Manager or Gateway that stops taking work because its records no longer agree had no log
   record that says so. It now writes `manager.admission_closed` once, with what was wrong,
   subject to the log's limits.
+- A Host used to give new containers to its worker threads in turn, even to a thread that a busy
+  module held. It now gives a new container to the thread that has the least work at that
+  moment (requests not yet answered, and modules being loaded). It only looks when the container
+  is created: a container stays on its thread, even if a module there gets busy later.
+- The Manager uses less CPU to watch the memory of its Hosts, which it does ten times a second
+  for each Host. In our measurements with idle Hosts, the CPU used for this fell by about 40%
+  with 100 Hosts and by about 48% with 250.
+- The other work of a Manager or Gateway now waits much less while it writes its diagnostic dump
+  (`SIGUSR1`): what goes into the dump is copied first and turned into JSON afterwards. Writing
+  the dump itself takes as long as before.
 - The Manager's log now counts the cgroup trees of the previous run that the Manager listed at
   start: those removed (`cgroup.empty_confirmed`) and those still populated
   (`cgroup.not_empty`), with reason `start_empty`. A count of zero is not logged.

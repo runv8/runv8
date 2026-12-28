@@ -450,6 +450,7 @@ func (s *Service) Start(ctx context.Context, request *task.StartRequest) (*task.
 		return nil, serviceError(err)
 	}
 	if err := s.manager.Start(ctx, snapshot.Key); err != nil {
+		s.endFailedStartOutput(ctx, snapshot.Key)
 		return nil, serviceError(err)
 	}
 	started, err := s.manager.State(ctx, snapshot.Key)
@@ -458,6 +459,24 @@ func (s *Service) Start(ctx context.Context, request *task.StartRequest) (*task.
 	}
 	s.observeTaskState(started.Key, statusForManager(started.State))
 	return &task.StartResponse{Pid: uint32(max(started.TaskPID, 0))}, nil
+}
+
+// endFailedStartOutput ends the outputs of a task whose failed Start left its
+// exit confirmed, and waits for that until ctx ends, and for no longer than
+// outputGrace+outputDrainBudget, the State it asks included. containerd closes
+// its ends of the outputs as soon as it gets the failure, without reading them
+// to their end, so what the task logged has to reach it before the answer.
+func (s *Service) endFailedStartOutput(ctx context.Context, key api.TaskKey) {
+	ctx, cancel := context.WithTimeout(ctx, s.outputGrace+s.outputDrainBudget)
+	defer cancel()
+	snapshot, err := s.manager.State(ctx, key)
+	if err != nil || snapshot.Exit == nil || !snapshot.Exit.Confirmed {
+		return
+	}
+	select {
+	case <-s.finishTaskOutput(key, snapshot.Exit):
+	case <-ctx.Done():
+	}
 }
 
 func (s *Service) State(ctx context.Context, request *task.StateRequest) (*task.StateResponse, error) {

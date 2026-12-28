@@ -241,12 +241,10 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	// lock, the Registry's, the control socket owner's and the supervisor's
 	// table lock are taken one inside the other and held until all is read.
 	dump := func() (map[string][]byte, []string, bool) {
-		rest := func(out map[string][]byte) {
+		rest := func(put func(kind, id string, value any)) {
 			processes := func() {
 				if processes := dumpSupervisor.Load(); processes != nil {
-					for name, data := range processes.DumpRecords() {
-						out[name] = data
-					}
+					processes.DumpRecords(put)
 				}
 			}
 			owner := dumpOwner.Load()
@@ -255,9 +253,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 				return
 			}
 			if bound, ok := owner.dumpRecord(processes); ok {
-				if data, err := json.Marshal(bound); err == nil {
-					out[managerSocketOwnerRecordKind+"."+managerSocketOwnerRecordID+".json"] = data
-				}
+				put(managerSocketOwnerRecordKind, managerSocketOwnerRecordID, bound)
 			}
 		}
 		if managed := dumpManager.Load(); managed != nil {
@@ -265,7 +261,11 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 			return out, blockers, true
 		}
 		out := make(map[string][]byte)
-		rest(out)
+		rest(func(kind, id string, value any) {
+			if data, err := json.Marshal(value); err == nil {
+				out[kind+"."+id+".json"] = data
+			}
+		})
 		// The Manager may have been published while the rest was taken; then
 		// its records belong in this moment too, so take the dump again.
 		if managed := dumpManager.Load(); managed != nil {

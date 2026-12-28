@@ -668,27 +668,48 @@ func (m *Manager) logGroupBlockedLocked(b groupBlocker) {
 
 // Dump is the SIGUSR1 dump of one moment. Under one hold of m.mu, and of the
 // Host pool's lock inside it, it lists every closed group with its first
-// blocker and gives the Manager's live state under its record names
+// blocker and copies the Manager's live state under its record names
 // (kind.id.json, in record form): boot and readiness, the sandbox incarnation
 // high water, sandbox lifetimes, delete requests, Host exit summaries, tasks,
 // owners, tombstones, TaskService sockets and directory notes; inside the
 // pool's lock, the pool's Host directory notes and socket pins, then the
 // Registry's Front mappings and retirements. during adds the rest (the
 // control socket's owner, the supervisor's table) before any lock is released.
-func (m *Manager) Dump(during func(records map[string][]byte)) (map[string][]byte, []string) {
+// The copies are converted to JSON after the locks are released, so that no
+// request waits for the conversion: a value given to put must share no memory
+// that is written later.
+func (m *Manager) Dump(during func(put func(kind, id string, value any))) (map[string][]byte, []string) {
+	values, blockers := m.dumpValues(during)
+	records := make(map[string][]byte, len(values))
+	for _, copied := range values {
+		if data, err := json.Marshal(copied.value); err == nil {
+			records[copied.name] = data
+		}
+	}
+	return records, blockers
+}
+
+// dumpValue is a copy of one live value and the record name it goes under.
+type dumpValue struct {
+	name  string
+	value any
+}
+
+// dumpValues is the part of Dump under the locks.
+func (m *Manager) dumpValues(during func(put func(kind, id string, value any))) ([]dumpValue, []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	records := make(map[string][]byte, len(m.tasks)+len(m.ownerRows)+len(m.tombstones))
+	values := make([]dumpValue, 0, len(m.tasks)+len(m.ownerRows)+len(m.tombstones))
 	put := dumpPut(func(kind, id string, value any) {
-		if data, err := json.Marshal(value); err == nil {
-			records[kind+"."+id+".json"] = data
-		}
+		values = append(values, dumpValue{kind + "." + id + ".json", value})
 	})
 	for key, task := range m.tasks {
-		put(managerTaskKind, sequenceDigest(key.Generation.OwnerSession, key.Generation.CreateSequence), taskRowFrom(task))
+		row := taskRowFrom(task)
+		row.Exit, row.DestroyAck = copiedExit(row.Exit), copiedPointee(row.DestroyAck)
+		put(managerTaskKind, sequenceDigest(key.Generation.OwnerSession, key.Generation.CreateSequence), row)
 	}
 	for session, owner := range m.ownerRows {
-		put(managerOwnerKind, session, owner)
+		put(managerOwnerKind, session, *owner)
 	}
 	for sandbox, socket := range m.taskServiceSockets {
 		put(managerTaskServiceSocketKind, sandbox, socket)
@@ -697,6 +718,8 @@ func (m *Manager) Dump(during func(records map[string][]byte)) (map[string][]byt
 		put(managerTaskServiceDirectoryKind, sandbox, row)
 	}
 	for key, tombstone := range m.tombstones {
+		tombstone.BundleIdentity = cloneBundleIdentity(tombstone.BundleIdentity)
+		tombstone.Exit, tombstone.DestroyAck = copiedExit(tombstone.Exit), copiedPointee(tombstone.DestroyAck)
 		put(managerTombstoneKind, sequenceDigest(key.Generation.OwnerSession, key.Generation.CreateSequence), tombstone)
 	}
 	put(managerCurrentKind, "current", currentRow{SchemaVersion: diag.RecordSchema, BootID: m.bootID, Ready: m.ready, RecoveryComplete: m.ready})
@@ -710,6 +733,7 @@ func (m *Manager) Dump(during func(records map[string][]byte)) (map[string][]byt
 		put(managerDeleteRequestKind, sequenceDigest(key.Generation.OwnerSession, key.Generation.CreateSequence), intent)
 	}
 	for spawnID, batch := range m.hostExits {
+		batch.Tasks = slices.Clone(batch.Tasks)
 		put(managerHostExitKind, spawnID, batch)
 	}
 	for key, life := range m.hostLives {
@@ -719,7 +743,7 @@ func (m *Manager) Dump(during func(records map[string][]byte)) (map[string][]byt
 	// Each part is read inside the locks of the parts before it (doc.go).
 	rest := func() {
 		if during != nil {
-			during(records)
+			during(put)
 		}
 	}
 	fronts := func() {
@@ -742,11 +766,28 @@ func (m *Manager) Dump(during func(records map[string][]byte)) (map[string][]byt
 	} else {
 		m.deps.Hosts.WithGroupsHeld(inPool)
 	}
-	return records, blockers
+	return values, blockers
 }
 
-// dumpPut adds one live value to the dump under its record name.
+// dumpPut adds a copy of one live value to the dump under its record name.
 type dumpPut func(kind, id string, value any)
+
+// copiedPointee is a copy of what p points to, or nil.
+func copiedPointee[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	value := *p
+	return &value
+}
+
+func copiedExit(exit *Exit) *Exit {
+	exit = copiedPointee(exit)
+	if exit != nil {
+		exit.LogSeq = copiedPointee(exit.LogSeq)
+	}
+	return exit
+}
 
 // CorrelateHostCall adds to r the keys of the RPC that ctx carries, if any: a
 // Host call's record then names the request that caused it.

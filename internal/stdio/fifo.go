@@ -120,10 +120,11 @@ func (s *Sink) Write(event LogEvent) error {
 // events, delivers the queued ones in order until shortly before the
 // deadline, then reports the records lost and not yet reported - with those
 // after the last one taken up to last, when known - on the first destination
-// that takes the report, each tried within its own short budget, and closes
-// its descriptors, so a reader gets what the FIFO still holds and then, once
-// no other writer holds the FIFO, sees end of file. Events still queued then
-// are lost and reported. Finish does not wait; Done reports the end, Unwritten
+// that takes the report, each tried within its own short budget. It then waits
+// a short time, within the deadline, for the FIFOs to be read, and closes its
+// descriptors, so a reader gets what a FIFO still holds and then, once no
+// other writer holds the FIFO, sees end of file. Events still queued then are
+// lost and reported. Finish does not wait; Done reports the end, Unwritten
 // what no FIFO took. A later Finish, or a Finish after Close, does nothing and
 // keeps the first deadline.
 func (s *Sink) Finish(deadline time.Time, last uint64, known bool) {
