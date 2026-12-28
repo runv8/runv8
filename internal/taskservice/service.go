@@ -1275,6 +1275,8 @@ func (s *Service) abortCreate(ctx context.Context, taskID string, flight *create
 
 // The result is true only when this call confirmed AbortCreate for the exact
 // pending transaction. A later request for an unknown ID cannot reuse it.
+// Confirmed does not mean that no task is left: an infra Create the Manager had
+// committed keeps its task, which Delete and Shutdown then find by its ID.
 func (s *Service) abortOrIgnorePending(ctx context.Context, taskID string) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()

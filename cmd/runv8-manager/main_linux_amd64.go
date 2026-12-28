@@ -189,10 +189,12 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	}
 	logs.stage = "start_empty"
 	var startupErr error
+	// emptying names the cgroups of an earlier run that are still being emptied.
+	var emptying []string
 	if options.gateway {
 		startupErr = startGateway(options, writerLock)
 	} else {
-		startupErr = startEmpty(options, writerLock)
+		emptying, startupErr = startEmpty(options, writerLock, logs.writer)
 	}
 	if err := startupErr; err != nil {
 		return err
@@ -272,7 +274,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		}
 		return out, nil, false
 	}
-	dumpOnSignal(options.runtimeDir, dump)
+	cleanup.beginDumpStop, cleanup.waitDump = dumpOnSignal(options.runtimeDir, dump)
 	logs.stage = "bundle_filesystems"
 	if err := probeBundleFilesystems(options); err != nil {
 		return err
@@ -288,6 +290,8 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		ManagerBootID: bootID,
 		CgroupSubtree: options.supervisorCgroup,
 		RuntimeDir:    options.runtimeDir,
+		// Listed by start_empty, so not unknown to the check at start.
+		EmptyingCgroups: emptying,
 		Executables: map[supervisor.Role]string{
 			supervisor.RoleHost: options.hostExecutable,
 		},

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -735,7 +736,8 @@ func (s *Supervisor) closeActive(spawnID string) {
 }
 
 // RejectUnknownPopulated fails if any cgroup under the configured subtree is
-// still populated. The Manager calls it once at start, before it admits work.
+// still populated, other than the ones named in Config.EmptyingCgroups. The
+// Manager calls it once at start, before it admits work.
 func (s *Supervisor) RejectUnknownPopulated() error {
 	if s == nil || s.state == nil {
 		return ErrInvalidConfig
@@ -797,6 +799,12 @@ func (s *Supervisor) rejectUnknownPopulated() error {
 	if err := s.verifyRoot(); err != nil {
 		return err
 	}
+	return s.rejectPopulatedChildren()
+}
+
+// rejectPopulatedChildren is the scan of rejectUnknownPopulated below the
+// verified subtree root.
+func (s *Supervisor) rejectPopulatedChildren() error {
 	fd, err := syscall.Openat(int(s.state.root.Fd()), ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
@@ -811,7 +819,8 @@ func (s *Supervisor) rejectUnknownPopulated() error {
 		return closeErr
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		// An emptying cgroup is not opened: it may be removed at any moment.
+		if !entry.IsDir() || slices.Contains(s.state.cfg.EmptyingCgroups, entry.Name()) {
 			continue
 		}
 		group, _, err := s.openCgroup(entry.Name())

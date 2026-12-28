@@ -1115,15 +1115,20 @@ func (m *Manager) AbortCreate(ctx context.Context, ownerSession string, sequence
 		m.unlockRPC()
 		return ErrUncertainCleanup
 	}
-	// An infra task's AbortCreate answers from the task's state. A Create
-	// that failed (closed with an error) answers OK only after its known Front
-	// is released or a shared Front is settled. A committed Create is not
-	// aborted.
+	// An infra task's AbortCreate answers from the task's state. A committed
+	// Create is not aborted: nothing of it is left unsettled, so the answer is
+	// OK and the task stays as it is. Its caller can have missed the result (it
+	// left after the commit, or failed to publish the task's address), and it
+	// retires the task by the ordinary Delete and FinalizeTask. A Create that
+	// failed (closed with an error) answers OK only after its known Front is
+	// released or a shared Front is settled.
+	if createPublished(task) {
+		m.unlockRPC()
+		return nil
+	}
 	if task.createClosed {
 		var err error
 		switch {
-		case task.createErr == nil:
-			err = ErrFailedPrecondition
 		case !task.Finalized && (task.FrontAbortDisposition == frontAbortPending ||
 			task.Front.Validate() == nil && !task.FrontReleased && task.FrontAbortDisposition != frontAbortShared):
 			if task.Aborted && task.Front.Validate() == nil && task.Front.Role == rolerun.RoleFront &&
