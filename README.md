@@ -4,7 +4,7 @@ Run JavaScript tasks in V8 on Linux x86-64 as Kubernetes Pods. A Pod with
 `runtimeClassName: runv8-shared` is served by a V8 isolate: the Pod's own HTTP endpoint (the
 Front, port 8080) calls the module's `handle` function. Kubernetes places, restarts,
 exposes (Service) and observes these Pods like any other. runv8 is installed on a single node,
-for the containerd that k3s brings or for CRI-O (under k3s or another Kubernetes).
+for the containerd that k3s brings or for CRI-O (under k3s or another Kubernetes distribution).
 
 A Manager coordinates tasks and runs, inside its own process, each sandbox's TaskService
 (the container task API) and its Front; Hosts run the tasks' isolates.
@@ -102,14 +102,14 @@ To switch layouts, install again with the arguments of the layout you want.
 On a node whose kubelet already uses CRI-O (the installer does not switch one over), run
 `sudo sh deploy/install.sh --cri-o` after `make`, then `sudo systemctl restart crio`; what else
 differs is in [`deploy/README.md`](deploy/README.md#with-cri-o). It needs CRI-O 1.36.8 or
-later (of 1.37, 1.37.3 or later), and has been checked with CRI-O 1.36.8 and no SELinux labels
+later (1.37.3 or later for 1.37), and has been checked with CRI-O 1.36.8 and no SELinux labels
 on containers, under k3s 1.36.5 and under a kubeadm cluster with Cilium.
 
 ### A Host of the Pod's own: `runv8-dedicated`
 
 A Pod with `runtimeClassName: runv8-dedicated` gets a Host of its own instead of a share
-of one. The installer registers that RuntimeClass (handler `runv8-dedicated`) in both
-layouts; no policy setting is needed.
+of one. On a node with k3s the installer registers that RuntimeClass (handler
+`runv8-dedicated`) in both layouts; no policy setting is needed.
 
 - The Host runs in the Pod's own cgroup, as a non-root user, with exactly the Pod's
   `resources.limits` for CPU and memory and no swap. A Pod's memory limit also bounds the
@@ -185,7 +185,8 @@ is still refused when it declares `resources.limits` (see
 costs more memory per Pod than `node`. For a memory limit, use
 `runv8-dedicated`.
 
-The installer registers two RuntimeClasses:
+There are two RuntimeClasses. The installer registers them on a node with k3s; elsewhere, apply
+`deploy/runtimeclass.yaml` (see [deploy/README.md](deploy/README.md#with-cri-o)):
 
 - `runv8-shared`: the Pod may share a Host with other Pods, as far as `group_by` allows.
   With `group_by: pod` it is a Host of its own too.

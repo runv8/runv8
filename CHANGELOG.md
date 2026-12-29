@@ -4,16 +4,17 @@ This file records the changes of each runv8 version, newest first. Under a versi
 sits under one of these headings, and a heading with nothing to say is left out: `Added`,
 `Fixed`, `Improved`, `Behavior changes`, `Upgrade notes`, `Known limits`.
 
-A release that holds only backward-compatible fixes and improvements, and adds no feature, is
-a patch release (0.1.1, for example). A release with a new feature, or with any change that
-breaks compatibility, is a minor release (0.2.0, for example).
+A release that holds only backward-compatible fixes and improvements is a patch release (0.1.1,
+for example). A patch release may also add support for another environment to run in, as 0.1.2
+does for CRI-O. A release with any other new feature, or with any change that breaks
+compatibility, is a minor release (0.2.0, for example).
 
-## Unreleased
+## 0.1.2 - 2026-12-29
 
 ### Added
 
-- runv8 can be installed for CRI-O, under k3s or another Kubernetes, in both layouts:
-  `sudo sh deploy/install.sh --cri-o`. It needs CRI-O 1.36.8 or later (of 1.37, 1.37.3 or later):
+- runv8 can be installed for CRI-O, under k3s or another Kubernetes distribution, in both layouts:
+  `sudo sh deploy/install.sh --cri-o`. It needs CRI-O 1.36.8 or later (1.37.3 or later for 1.37):
   with an older one a restart of a runv8 service leaves Pods that cannot be deleted. `runv8-image`
   cannot import into CRI-O, so images are copied with `skopeo`, and for the figures of runv8 Pods
   to show in `kubectl top`, kubelet needs the feature gate `PodAndContainerStatsFromCRI`, which can
@@ -43,6 +44,23 @@ breaks compatibility, is a minor release (0.2.0, for example).
   it, can take about 2 MB less memory on a node where transparent huge pages are always on, as
   they are by default on RHEL: the Host asks the kernel not to give it any. The setting of the
   node is not changed.
+
+### Upgrade notes
+
+- To upgrade from 0.1.1, build this version and run `sudo sh deploy/install.sh` with the same
+  options as before. No data has to be converted, and the same Go, Rust and rusty_v8 are used.
+- The installer stops every runv8 Manager and Gateway on the node, so what the modules hold in
+  memory is lost, and requests fail until the Pods are back. With the default restart policy,
+  kubelet creates their containers again.
+- To go back, build 0.1.1 and run its installer with the same options. Its executables alone are
+  not enough: they do not start with the units of 0.1.2. A node installed with `--cri-o` cannot
+  go back, since 0.1.1 does not support CRI-O.
+- In both directions, restart k3s if the last line of `install.sh` asks for it.
+
+### Known limits
+
+- Promise callbacks queued by `handle` never run. They and the objects they refer to stay in
+  memory until the container exits. Repeating this on every request can exhaust the heap.
 
 ## 0.1.1 - 2026-12-28
 

@@ -1,6 +1,6 @@
 # Installing on a single node
 
-This page starts with the containerd that k3s brings. For CRI-O, under k3s or another Kubernetes, see [With CRI-O](#with-cri-o); what is not repeated there is the same.
+This page starts with the containerd that k3s brings. For CRI-O, under k3s or another Kubernetes distribution, see [With CRI-O](#with-cri-o); what is not repeated there is the same.
 
 ```sh
 make                      # the three Go binaries (-trimpath) and the Host (release build). The Host needs RUSTY_V8_ARCHIVE (see the Quick start in ../README.md)
@@ -51,7 +51,7 @@ Without `--cri-o`, `install.sh` needs `/usr/local/bin/k3s` and installs nothing 
 
 ## With CRI-O
 
-`--cri-o` is for a node whose kubelet already uses CRI-O; it does not switch a node from containerd to CRI-O. It needs CRI-O 1.36.8 or later (of 1.37, 1.37.3 or later). With an older CRI-O a restart of a runv8 service leaves Pods that cannot be deleted, and CRI-O crashes at its next start; `install.sh` refuses one, or one whose version it cannot read, before it changes anything.
+`--cri-o` is for a node whose kubelet already uses CRI-O; it does not switch a node from containerd to CRI-O. It needs CRI-O 1.36.8 or later (1.37.3 or later for 1.37). With an older CRI-O a restart of a runv8 service leaves Pods that cannot be deleted, and CRI-O crashes at its next start; `install.sh` refuses one, or one whose version it cannot read, before it changes anything.
 
 **Directories.** `install.sh` does not read CRI-O's configuration, so it assumes CRI-O's defaults. If you changed the storage directories (`runroot`, `root`) or `container_exits_dir` (default `/var/run/crio/exits`; runv8 needs it in `/run`, outside its own directories), say so before you install, in a `70-local.conf` in each of `/etc/systemd/system/runv8-manager.service.d/`, `runv8-dedicated.service.d/` and `runv8-gw@.service.d/`, with the lines for what you changed:
 
@@ -109,7 +109,7 @@ kubelet-arg+:
   - "feature-gates=PodAndContainerStatsFromCRI=true"
 ```
 
-With another Kubernetes, set `featureGates: {PodAndContainerStatsFromCRI: true}` in kubelet's configuration.
+With another Kubernetes distribution, set `featureGates: {PodAndContainerStatsFromCRI: true}` in kubelet's configuration.
 
 The risk, seen with and without runv8: kubelet keeps the list of mounts it found when it started. If Pods were running then, `/stats/summary` can fail once one of them is gone, and while it fails, kubelet does not evict Pods when memory or disk runs short. `/metrics/resource`, which Metrics Server reads for `kubectl top`, kept working.
 
@@ -146,7 +146,7 @@ Sharing is for code that can trust the other code it shares a Host with. When on
 - `group_by: pod` only gives each Pod a separate Host process; it does not take memory limits. A `runv8-shared` Pod that writes `resources.limits` is refused with `pod_limits_declared` even under `pod`. A Pod that needs a memory limit uses `runv8-dedicated`.
 - A Pod can only narrow the range. `runtimeClassName: runv8-dedicated` is a Host of that Pod alone. The Pod annotation `runv8.dev/host-group` divides the inside of the range further, by Pods with the same value (a Pod never joins Pods with the same value across the range; under `pod` it changes nothing; the empty string `""` is "not specified", the same as no annotation). Under the `namespace` range, a Pod whose namespace is not known gets a Host of its own.
 - Use `image` only where the users of the same cluster trust one another. It groups the apps inside a Pod by the SHA-256 of their module and puts them on the same Host across Pods (it does not divide by namespace; the range is the same as `node`, and apps are grouped among Pods with the same annotation). Do not use it in a cluster that runs other people's code.
-- There are only two RuntimeClasses, `runv8-shared` and `runv8-dedicated`. `install.sh` removes the `runv8` that a previous install created (its handler is also `runv8`; a `runv8` that an administrator created pointing to another handler is kept). A new Pod that uses `runtimeClassName: runv8` is rejected at Admission because the RuntimeClass does not exist. A Pod that already exists keeps running, but when its sandbox is recreated, kubelet looks up the RuntimeClass and fails. Change the `runtimeClassName` in the template of the Deployment or other object that creates the Pods to `runv8-shared`, and recreate the Pods. Installing over an existing install stops the Manager and the Gateways, so move the Pods of the old `runv8` to `runv8-shared` with this change before you reinstall.
+- There are only two RuntimeClasses, `runv8-shared` and `runv8-dedicated`. On a node with k3s, `install.sh` removes the `runv8` that a previous install created (its handler is also `runv8`; a `runv8` that an administrator created pointing to another handler is kept). A new Pod that uses `runtimeClassName: runv8` is rejected at Admission because the RuntimeClass does not exist. A Pod that already exists keeps running, but when its sandbox is recreated, kubelet looks up the RuntimeClass and fails. Change the `runtimeClassName` in the template of the Deployment or other object that creates the Pods to `runv8-shared`, and recreate the Pods. Installing over an existing install stops the Manager and the Gateways, so move the Pods of the old `runv8` to `runv8-shared` with this change before you reinstall.
 - Before it places or stops anything, `install.sh` checks an existing `/etc/runv8/policy.json` with the new `runv8-manager --check-policy=<file>`. If the new Manager does not accept the policy (a value of an earlier version, a mistake in the syntax, an unreadable file and so on), it changes nothing, stops, and prints the reason in the Manager's words. It does not rewrite the file by itself, so that the range does not widen. Fix it and run `install.sh` again.
 - With a mistake in the file or its contents, the Manager does not start (in the start-failure log `manager.start`, `reason` is `policy_file` and `class` is `invalid_config`). A mistake in the file is one of two things: the copy in the Manager's runtime directory (`/run/runv8`; the dedicated Manager uses `/run/runv8-ded`), which the prestart makes from the one in `/etc/runv8`, is not a regular file owned by the Manager's user with mode 0600, or the file is larger than 64 KiB. `--check-policy` does not judge the owner and mode of the file you give it. For a mistake about a key (an unknown key, the same key twice, a missing `version` or one that is not 1, an invalid `group_by` value), `option` shows the key name. But if the key name is not one lowercase letter followed by up to 63 lowercase letters, digits or `_` (an empty key, `GroupBy`, `group-by`, `--debug` and so on), `option` is `invalid`.
 

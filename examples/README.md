@@ -14,7 +14,7 @@ sudo ./bin/runv8-image -t runv8-http:1 --import examples/http.js
 
 The last line shows the image name: `docker.io/library/runv8-http:1@sha256:...`
 
-With CRI-O there is no `--import`; see [With CRI-O](../deploy/README.md#with-cri-o) for how to load the image. The commands below that use `k3s kubectl` are the `kubectl` of your cluster.
+With CRI-O there is no `--import`, here and in step 4; see [With CRI-O](../deploy/README.md#with-cri-o) for how to load the image. Without k3s, set `K=kubectl`.
 
 ## 2. Create the Deployment and Service
 
