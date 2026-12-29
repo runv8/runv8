@@ -2,7 +2,7 @@
 Description=runv8 Manager (V8 isolates as Kubernetes Pods)
 After=dbus.service
 Requires=dbus.service
-Before=k3s.service
+Before=k3s.service crio.service
 
 [Service]
 Type=exec
@@ -12,6 +12,12 @@ DelegateSubgroup=manager
 # the Manager has ended. A Host that stayed would keep the unit's cgroup, with the memory controller
 # delegated, and systemd 258 and later could not start the unit in it again.
 KillMode=mixed
+# The directories of the container runtime that the Manager trusts: k3s's containerd here. On a
+# CRI-O node a drop-in replaces them (deploy/runv8-cri-o.conf). The prestart reads them too.
+Environment=RUNV8_BUNDLE_ROOTS=/run/k3s/containerd/io.containerd.runtime.v2.task
+Environment=RUNV8_STDIO_ROOTS=/run/k3s/containerd/io.containerd.grpc.v1.cri
+Environment=RUNV8_ROOTFS_ROOTS=/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs
+Environment=RUNV8_CRIO_EXITS_DIR=
 ExecStartPre=/usr/local/libexec/runv8/runv8-manager-prestart
 # The journal would name the log after the first command of ExecStart=, not after the Manager.
 SyslogIdentifier=runv8-manager
@@ -24,9 +30,10 @@ ExecStart=/usr/local/libexec/runv8/runv8-delegate-memory /sys/fs/cgroup/system.s
   --policy-file=/run/runv8/policy.json \
   --host-executable=/usr/local/bin/runv8-host \
   --dedicated-host-user=61001:61001 \
-  --bundle-roots=/run/k3s/containerd/io.containerd.runtime.v2.task \
-  --stdio-roots=/run/k3s/containerd/io.containerd.grpc.v1.cri \
-  --rootfs-roots=/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs
+  --bundle-roots=${RUNV8_BUNDLE_ROOTS} \
+  --stdio-roots=${RUNV8_STDIO_ROOTS} \
+  --rootfs-roots=${RUNV8_ROOTFS_ROOTS} \
+  --crio-exits-dir=${RUNV8_CRIO_EXITS_DIR}
 ExecStartPost=/bin/sh -c 'for i in $(seq 100); do [ -S /run/runv8/manager.sock ] && exit 0; sleep 0.1; done; exit 1'
 Restart=on-failure
 

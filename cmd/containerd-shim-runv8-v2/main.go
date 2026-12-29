@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"google.golang.org/protobuf/proto"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/diaglog"
 	"github.com/runv8/runv8/internal/taskservice"
+	"github.com/runv8/runv8/internal/version"
 )
 
 func main() {
@@ -27,6 +29,13 @@ func main() {
 //   - on a refusal or failure, one launcher.start or launcher.delete record goes to stderr, where
 //     it becomes the CRI's error text.
 func run(args []string, stdout, stderr io.Writer) int {
+	// CRI-O asks a runtime handler's binary for its version when it starts.
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "-v") {
+		if _, err := fmt.Fprintf(stdout, "containerd-shim-runv8-v2 %s\n", version.Build()); err != nil {
+			return 1
+		}
+		return 0
+	}
 	if len(args) > 0 && strings.HasPrefix(args[0], "--") {
 		launchFailed(stderr, taskservice.LaunchResult{}, &taskservice.LaunchError{Reason: "invalid_argument", Option: "invalid", Err: errors.New("unknown internal launcher mode")})
 		return 1

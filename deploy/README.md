@@ -1,4 +1,6 @@
-# Installing on a single-node k3s
+# Installing on a single node
+
+This page starts with the containerd that k3s brings. For CRI-O, under k3s or another Kubernetes, see [With CRI-O](#with-cri-o); what is not repeated there is the same.
 
 ```sh
 make                      # the three Go binaries (-trimpath) and the Host (release build). The Host needs RUSTY_V8_ARCHIVE (see the Quick start in ../README.md)
@@ -17,7 +19,7 @@ sudo sh deploy/install.sh --single-manager
 sudo systemctl restart k3s   # after you switch layouts (the k3s runv8 drop-in is added or removed)
 ```
 
-What `install.sh` installs (the executables in `bin/`, and what both layouts install):
+What `install.sh` installs (the executables in `bin/`, and what both layouts install; with `--cri-o`, the containerd drop-in is replaced by the files of [With CRI-O](#with-cri-o)):
 
 | File | Where |
 |---|---|
@@ -37,7 +39,7 @@ What only the default (Gateway) layout installs (`--single-manager` removes thes
 | `runv8-gateway-prestart` (prepares `/run/runv8-gw-<range>`) | `/usr/local/libexec/runv8/` |
 | `runv8-dedicated.service` (the Manager that serves only dedicated Pods; `install.sh` enables and starts it) | `/etc/systemd/system/` |
 | `runv8-dedicated-prestart` | `/usr/local/libexec/runv8/` |
-| `k3s-runv8-placement.conf` (passes `RUNV8_PLACEMENT=1` to k3s, so that the launcher goes through the placement Manager to a Gateway) | `/etc/systemd/system/k3s.service.d/60-runv8-placement.conf` |
+| `runv8-placement.conf` (passes `RUNV8_PLACEMENT=1` to the runtime's service, which starts the launcher, so that the launcher goes through the placement Manager to a Gateway) | `/etc/systemd/system/k3s.service.d/60-runv8-placement.conf` (with `--cri-o`: `crio.service.d/60-runv8-placement.conf`) |
 
 What the node gets once a Manager is running: for each parent slice that holds Pods (`kubepods.slice` and, under it, `kubepods-burstable.slice` and `kubepods-besteffort.slice`), one empty slice (`kubepods-runv8.slice`, `kubepods-burstable-runv8.slice` and `kubepods-besteffort-runv8.slice`, created when a runv8 Pod is first placed under that parent). kubelet stops a running Pod when the cpuset controller is not available in the Pod's cgroup. systemd keeps cpuset enabled under a parent slice only while some unit under it asks for cpuset. This slice asks for it (nothing runs in it). It stays after the Pods are gone.
 
@@ -45,13 +47,89 @@ What the node gets once a Manager is running: for each parent slice that holds P
 
 `install.sh` does not build. If any of the 4 files in `bin/` is older than the sources (`*.go`, `*.rs`, `go.mod`, `Cargo.*`), it installs nothing and stops.
 
+Without `--cri-o`, `install.sh` needs `/usr/local/bin/k3s` and installs nothing without it. It never guesses the runtime from what is on the node. Installing for one runtime removes the files of the other.
+
+## With CRI-O
+
+`--cri-o` is for a node whose kubelet already uses CRI-O; it does not switch a node from containerd to CRI-O. It needs CRI-O 1.36.8 or later (of 1.37, 1.37.3 or later). With an older CRI-O a restart of a runv8 service leaves Pods that cannot be deleted, and CRI-O crashes at its next start; `install.sh` refuses one, or one whose version it cannot read, before it changes anything.
+
+**Directories.** `install.sh` does not read CRI-O's configuration, so it assumes CRI-O's defaults. If you changed the storage directories (`runroot`, `root`) or `container_exits_dir` (default `/var/run/crio/exits`; runv8 needs it in `/run`, outside its own directories), say so before you install, in a `70-local.conf` in each of `/etc/systemd/system/runv8-manager.service.d/`, `runv8-dedicated.service.d/` and `runv8-gw@.service.d/`, with the lines for what you changed:
+
+```ini
+[Service]
+Environment=RUNV8_BUNDLE_ROOTS=<runroot>/overlay-containers
+Environment=RUNV8_ROOTFS_ROOTS=<root>/overlay
+Environment=RUNV8_CRIO_EXITS_DIR=<container_exits_dir>
+```
+
+`install.sh` leaves these files alone. If you add or change them later, run `install.sh` again. Remove them before you install for containerd again, or they still win.
+
+Then install:
+
+```sh
+make
+sudo sh deploy/install.sh --cri-o      # add --single-manager for that layout
+sudo systemctl restart crio            # when install.sh ends by asking for it (it does after a first install)
+```
+
+On a node without `/usr/local/bin/k3s`, `install.sh` does not touch the cluster: it applies and removes no RuntimeClass, and where this page says `k3s kubectl` or `k3s crictl`, use your own `kubectl` and `crictl`. Apply the RuntimeClasses once, from where an administrator's `kubectl` works:
+
+```sh
+kubectl apply -f deploy/runtimeclass.yaml
+```
+
+CRI-O learns that a container ended from the answer to one call on its connection to the Pod's task service, and it does not open that connection again. So runv8 also tells it as `conmon` does for other containers, with an empty file named after the container in the exits directory: the Manager or Gateway makes it when a task ends, and when a runv8 service itself ends (stopped, restarted or killed), `runv8-manager --leave-crio-exits`, which its unit runs in `ExecStopPost=`, makes it for the containers whose task socket no process holds any more.
+
+What `--cri-o` installs besides the executables, the units and the policy of the tables above:
+
+| File | Where |
+|---|---|
+| `crio-runv8.conf` (the handlers `runv8-shared` and `runv8-dedicated`) | `/etc/crio/crio.conf.d/60-runv8.conf` |
+| `runv8-cri-o.conf` (the directories of CRI-O that the Managers and Gateways trust instead of those of k3s's containerd, its exits directory, and `ExecStopPost=`) | `<unit>.d/60-runv8-cri-o.conf` of each installed `runv8-manager.service`, `runv8-dedicated.service` and `runv8-gw@.service`, in `/etc/systemd/system/` |
+
+Restarting CRI-O does not stop the Pods that run.
+
+**Images.** `runv8-image --import` puts an image into the containerd of k3s only. For CRI-O, write the image to a file and copy it with `skopeo`, either into the node's storage or to a registry:
+
+```sh
+./bin/runv8-image -t runv8-http:1 -o runv8-http.tar examples/http.js
+sudo skopeo copy oci-archive:runv8-http.tar containers-storage:docker.io/library/runv8-http:1
+# or, to a registry (name the image for it with -t):
+skopeo copy oci-archive:runv8-http.tar docker://registry.example.com/runv8-http:1
+```
+
+From a registry, change the image name in `examples/http.yaml` and its `imagePullPolicy: Never`.
+
+**Usage figures.** With CRI-O at its default socket, kubelet reads cgroups itself, so runv8 Pods do not appear in `/stats/summary`, `/metrics/resource` or `kubectl top`. With kubelet's feature gate `PodAndContainerStatsFromCRI`, kubelet takes the figures from CRI-O, which asks runv8 (checked with Kubernetes 1.36.5). The gate is alpha in Kubernetes 1.36 and carries a risk for the whole node, described below; without it, only the figures of runv8 Pods are missing.
+
+Set the gate only on the nodes that run runv8 Pods, then reboot each of them; what runs there stops meanwhile. With k3s, put this in a `.yaml` file in `/etc/rancher/k3s/config.yaml.d/`:
+
+```yaml
+kubelet-arg+:
+  - "feature-gates=PodAndContainerStatsFromCRI=true"
+```
+
+With another Kubernetes, set `featureGates: {PodAndContainerStatsFromCRI: true}` in kubelet's configuration.
+
+The risk, seen with and without runv8: kubelet keeps the list of mounts it found when it started. If Pods were running then, `/stats/summary` can fail once one of them is gone, and while it fails, kubelet does not evict Pods when memory or disk runs short. `/metrics/resource`, which Metrics Server reads for `kubectl top`, kept working.
+
+A reboot of the node, instead of a restart of kubelet (or k3s) alone, makes this less likely, because kubelet then starts before the Pods. On the kubeadm node below, over two boots, `/stats/summary` answered after each of 13 rounds of replacing the test Pods. So reboot the node also after anything else that restarts kubelet, such as an upgrade.
+
+When it happens, kubelet logs `cannot find filesystem info for device`, and this command fails with the same words (`NODE` is the node's name). It can come and go as Pods are replaced, so one good answer does not rule it out:
+
+```sh
+kubectl get --raw "/api/v1/nodes/NODE/proxy/stats/summary" >/dev/null
+```
+
+**What has been checked.** Single nodes with CRI-O 1.36.8 and no SELinux labels on containers (`selinux = false`): k3s 1.36.5, with `runc` as CRI-O's runtime for other containers, and a kubeadm cluster of Kubernetes 1.36.5 on Debian 13, with `crun` and with Cilium 1.20.3 in place of kube-proxy. The usage figures of runv8 Pods, with the gate, were checked in `/stats/summary` on k3s and, on the kubeadm node, in `/metrics/resource` and with Metrics Server 0.9.2: `kubectl top pod` listed shared and dedicated Pods, and a HorizontalPodAutoscaler on CPU took a Deployment of each from 1 Pod to 4 under load and back to 1 after it.
+
 ## A Host of the Pod's own (RuntimeClass `runv8-dedicated`)
 
 A Pod with `runtimeClassName: runv8-dedicated` is not put on a shared Host. It gets a dedicated Host that runs in the Pod's own cgroup (a transient systemd unit). The Host's CPU and memory limits are the Pod's `resources.limits`, and it cannot use swap. After LimitRange defaults are applied, a Pod whose `limits` lack CPU or memory, or whose memory limit is below 192 MiB (the Host's own 128 MiB plus the 64 MiB heap of one task), is refused when its sandbox starts, with the reason `pod_limits_required` (shown by `kubectl describe pod`). A dedicated Host runs as the non-root user given by `--dedicated-host-user` (UID:GID). Both layouts `install.sh` installs pass UID/GID 61001.
 
 A `runv8-shared` Pod is the opposite: if it has even one of `resources.limits` (CPU or memory), it is refused with `pod_limits_declared` when its sandbox starts (the reason is in the `FailedCreatePodSandBox` event of `kubectl describe pod`). A shared Host runs outside the Pod's cgroup and cannot keep the Pod's limits. For both RuntimeClasses, what is judged is "the CPU and memory limits the Pod has after LimitRange defaults are applied"; whether the user wrote them is not looked at. In a namespace where a LimitRange adds default CPU or memory limits, a `runv8-shared` Pod is refused for the same reason because of the limits that were added, and kubelet keeps trying to recreate it and it does not run. Use `runv8-dedicated` in that namespace. A dedicated Pod passes runv8's check if, after defaults are applied, it has both CPU and memory of at least 192 MiB; if it has only one of them, it is refused with `pod_limits_required`.
 
-In the default (Gateway) layout, a dedicated Pod is not placed on a Gateway. It is handed directly to a Manager that serves only dedicated Pods (`runv8-dedicated.service`, `runv8-manager --dedicated`, `/run/runv8-ded`). The launcher learns the handler from the executable name (`containerd-shim-runv8-dedicated-v2`) and goes to this Manager's socket only when the k3s runv8 drop-in (`RUNV8_PLACEMENT=1`) is present. In the `--single-manager` layout, that one Manager also serves dedicated Pods. The record of dedicated Hosts (the journal) stays in the Manager's runtime directory (`/run/runv8-ded/dedicated`; with `--single-manager`, `/run/runv8/dedicated`), and when the Manager starts again, it ends the dedicated Hosts of the previous start.
+In the default (Gateway) layout, a dedicated Pod is not placed on a Gateway. It is handed directly to a Manager that serves only dedicated Pods (`runv8-dedicated.service`, `runv8-manager --dedicated`, `/run/runv8-ded`). The launcher learns the handler from the executable name (`containerd-shim-runv8-dedicated-v2`) and goes to this Manager's socket only when the runtime's service (k3s; with `--cri-o`, `crio`) has the runv8 drop-in (`RUNV8_PLACEMENT=1`). In the `--single-manager` layout, that one Manager also serves dedicated Pods. The record of dedicated Hosts (the journal) stays in the Manager's runtime directory (`/run/runv8-ded/dedicated`; with `--single-manager`, `/run/runv8/dedicated`), and when the Manager starts again, it ends the dedicated Hosts of the previous start.
 
 ## The promise of a shared Host (RuntimeClass `runv8-shared`)
 
@@ -84,7 +162,7 @@ sudo /usr/local/bin/runv8-manager --check-policy=/etc/runv8/policy.json && sudo 
 In both, with the default restart policy, kubelet recreates the containers of the Pods that were on the Manager or Gateway that was stopped.
 
 ## What usage looks like (`kubectl top`)
-The CPU and memory of the app container are the values of that Pod's isolate, and they come through containerd and kubelet (`crictl stats`, kubelet's `/stats/summary` and `/metrics/resource`). On a cluster with metrics-server installed, `kubectl top pod` (also with `--containers`) shows them.
+The CPU and memory of the app container are the values of that Pod's isolate, and they come through containerd and kubelet (`crictl stats`, kubelet's `/stats/summary` and `/metrics/resource`). On a cluster with metrics-server installed, `kubectl top pod` (also with `--containers`) shows them. With CRI-O, kubelet needs the feature gate in [With CRI-O](#with-cri-o).
 - CPU: the total CPU time the Host's worker threads used while running that Pod's code (not elapsed time; time spent waiting while competing with other Pods for CPU is not counted)
 - Memory: the total of the V8 heap in use and external memory. When the heap limit is exceeded (external memory has no limit), it is reported as no limit, and the free amount is 0. The share of the Host process itself (shared by the Pods of the same Host) is not included
 - The values are those at the time of the Pod's last call that completed and was published. A call that is running is reflected after it completes and is published
@@ -161,6 +239,8 @@ A `group.blocked` record is narrower: it names a group of Pods whose new contain
 3. `sudo systemctl disable --now runv8-manager` (in the default Gateway layout, follow it with `sudo systemctl disable --now runv8-dedicated` and `sudo systemctl stop 'runv8-gw@*.service'`)
 4. Stop the slices the Manager created (stopping removes them; ignore any that do not exist): `sudo systemctl stop kubepods-runv8.slice kubepods-burstable-runv8.slice kubepods-besteffort-runv8.slice`
 5. Remove the files `install.sh` installed (the tables above), then run `sudo systemctl daemon-reload` and `sudo systemctl restart k3s` (to remove the containerd drop-in).
+
+With CRI-O, do the same. In step 5 remove the files of [With CRI-O](#with-cri-o) too, and restart CRI-O (`sudo systemctl restart crio`) instead of k3s.
 
 ## Known pitfalls
 

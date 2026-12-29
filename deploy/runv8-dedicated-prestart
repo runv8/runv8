@@ -11,5 +11,11 @@ install -d -m 0700 -o root -g root /run/runv8-ded
 rm -f /run/runv8-ded/manager.sock
 # The Manager reads its policy only from below its runtime directory.
 install -m 0600 -o root -g root /etc/runv8/policy.json /run/runv8-ded/policy.json
-install -d -m 0711 /run/k3s/containerd/io.containerd.runtime.v2.task
-install -d -m 0700 /run/k3s/containerd/io.containerd.grpc.v1.cri
+# CRI-O (RUNV8_ROOTS_PRIVATE=1) makes these 0700, parents included: a missing one is made so,
+# and one that is there is left as it is.
+if [ "${RUNV8_ROOTS_PRIVATE:-}" = 1 ]; then
+	(umask 077 && mkdir -p "$RUNV8_BUNDLE_ROOTS" "$RUNV8_STDIO_ROOTS")
+else
+	install -d -m 0711 "$RUNV8_BUNDLE_ROOTS"
+	install -d -m 0700 "$RUNV8_STDIO_ROOTS"
+fi

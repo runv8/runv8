@@ -235,7 +235,9 @@ type Config struct {
 	GroupBy string
 	// BundleRoots are trusted roots of startup bundles besides RuntimeDir, such
 	// as a container runtime's storage (bundleUnderTrustedRoot).
-	BundleRoots           []string
+	BundleRoots []string
+	// CrioExitsDir is CRI-O's exits directory; "" leaves no file there.
+	CrioExitsDir          string
 	HostMemoryMaxBytes    uint64
 	Limits                BudgetLimits
 	RuntimeDir            string

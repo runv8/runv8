@@ -53,8 +53,10 @@ allowed=$(cat <<'ALLOWED'
 cmd/containerd-shim-runv8-v2 -> internal/diag
 cmd/containerd-shim-runv8-v2 -> internal/diaglog
 cmd/containerd-shim-runv8-v2 -> internal/taskservice
+cmd/containerd-shim-runv8-v2 -> internal/version
 cmd/runv8-manager -> internal/api
 cmd/runv8-manager -> internal/bundle
+cmd/runv8-manager -> internal/crioexits
 cmd/runv8-manager -> internal/dedicatedjournal
 cmd/runv8-manager -> internal/diag
 cmd/runv8-manager -> internal/diaglog
@@ -99,6 +101,7 @@ internal/launchsvc -> internal/bundle
 internal/launchsvc -> internal/fsguard
 internal/manager -> internal/api
 internal/manager -> internal/bundle
+internal/manager -> internal/crioexits
 internal/manager -> internal/diag
 internal/manager -> internal/diaglog
 internal/manager -> internal/fsguard

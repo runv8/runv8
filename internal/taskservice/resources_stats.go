@@ -112,6 +112,9 @@ func (s *Service) Stats(ctx context.Context, request *task.StatsRequest) (respon
 //     goes below zero.
 //   - Nothing else of the Host's, such as its process memory, is any one
 //     container's and none of it is added.
+//   - An isolate holds no process, so the process figures are there and zero:
+//     CRI-O's VM runtime type reads them without looking whether they are there,
+//     and ends on their absence.
 func appMetrics(measured api.AppStats) *stats.Metrics {
 	limit := measured.HeapLimitBytes
 	usage := measured.HeapUsedBytes + measured.ExternalBytes
@@ -124,6 +127,7 @@ func appMetrics(measured api.AppStats) *stats.Metrics {
 		limit = math.MaxUint64
 	}
 	return &stats.Metrics{
+		Pids:   &stats.PidsStat{},
 		CPU:    &stats.CPUStat{UsageUsec: measured.CPUNS / 1000},
 		Memory: &stats.MemoryStat{Usage: usage, UsageLimit: limit, Anon: usage},
 	}

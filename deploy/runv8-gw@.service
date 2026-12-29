@@ -1,6 +1,7 @@
 [Unit]
 Description=runv8 gateway %i
-After=dbus.service k3s.service
+After=dbus.service
+Before=k3s.service crio.service
 
 [Service]
 Type=notify
@@ -12,6 +13,12 @@ RuntimeDirectory=runv8-gw-%i
 RuntimeDirectoryMode=0700
 KillMode=control-group
 Environment=RUNV8_GATEWAY_PLACEMENT_DIR=/run/runv8
+# The directories of the container runtime that the Gateway trusts: k3s's containerd here. On a
+# CRI-O node a drop-in replaces them (deploy/runv8-cri-o.conf). The prestart reads them too.
+Environment=RUNV8_BUNDLE_ROOTS=/run/k3s/containerd/io.containerd.runtime.v2.task
+Environment=RUNV8_STDIO_ROOTS=/run/k3s/containerd/io.containerd.grpc.v1.cri
+Environment=RUNV8_ROOTFS_ROOTS=/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs
+Environment=RUNV8_CRIO_EXITS_DIR=
 ExecStartPre=/usr/local/libexec/runv8/runv8-gateway-prestart %i
 # The journal would name the log after the first command of ExecStart=, not after the Manager.
 SyslogIdentifier=runv8-manager
@@ -21,8 +28,9 @@ ExecStart=/usr/local/libexec/runv8/runv8-delegate-memory /sys/fs/cgroup/system.s
   --supervisor-cgroup-subtree=/sys/fs/cgroup/system.slice/runv8-gw@%i.service/supervisor \
   --cgroup-driver=systemd --cgroup-root=kubepods.slice \
   --host-executable=/usr/local/bin/runv8-host --host-user=61001:61001 \
-  --bundle-roots=/run/k3s/containerd/io.containerd.runtime.v2.task \
-  --stdio-roots=/run/k3s/containerd/io.containerd.grpc.v1.cri \
-  --rootfs-roots=/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs
+  --bundle-roots=${RUNV8_BUNDLE_ROOTS} \
+  --stdio-roots=${RUNV8_STDIO_ROOTS} \
+  --rootfs-roots=${RUNV8_ROOTFS_ROOTS} \
+  --crio-exits-dir=${RUNV8_CRIO_EXITS_DIR}
 StandardError=journal
 Restart=no

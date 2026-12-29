@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -15,6 +16,11 @@ const (
 	AnnotationSandboxCPUPeriod = "io.kubernetes.cri.sandbox-cpu-period"
 	AnnotationSandboxCPUShares = "io.kubernetes.cri.sandbox-cpu-shares"
 )
+
+// AnnotationCRIOPodResources is what CRI-O writes instead: the sandbox's
+// resources as kubelet sent them, in the JSON of the CRI's
+// LinuxContainerResources, which leaves a zero out.
+const AnnotationCRIOPodResources = "pod-linux-resources.crio.io"
 
 // ErrPodLimitsUnknown is a sandbox whose annotations do not say whether the
 // Pod declares limits. A retry does not change the answer.
@@ -124,10 +130,32 @@ func (l PodLimits) RefusalFor(dedicated bool) error {
 	return nil
 }
 
-// readPodLimits reads the four annotations. Each must be present and a
-// non-negative decimal integer; the shares are read only to know that the
-// runtime wrote the set, since they come from requests, not limits.
-func readPodLimits(annotations map[string]string) PodLimits {
+// readCRIOPodLimits reads CRI-O's annotation. It must be present, a JSON object
+// and without a negative limit; a limit that is not there is not declared.
+func readCRIOPodLimits(annotations map[string]string) PodLimits {
+	unknown := func(cause string) PodLimits {
+		return PodLimits{Unknown: &PodLimitsUnknown{Annotation: AnnotationCRIOPodResources, Cause: cause}}
+	}
+	text, present := annotations[AnnotationCRIOPodResources]
+	if !present {
+		return unknown("absent")
+	}
+	var resources *struct {
+		MemoryBytes int64 `json:"memory_limit_in_bytes"`
+		CPUQuota    int64 `json:"cpu_quota"`
+		CPUPeriod   int64 `json:"cpu_period"`
+	}
+	if err := json.Unmarshal([]byte(text), &resources); err != nil || resources == nil ||
+		resources.MemoryBytes < 0 || resources.CPUQuota < 0 || resources.CPUPeriod < 0 {
+		return unknown("unparsable")
+	}
+	return PodLimits{MemoryBytes: resources.MemoryBytes, CPUQuota: resources.CPUQuota, CPUPeriod: resources.CPUPeriod}
+}
+
+// readContainerdPodLimits reads containerd's four annotations. Each must be
+// present and a non-negative decimal integer; the shares are read only to know
+// that the runtime wrote the set, since they come from requests, not limits.
+func readContainerdPodLimits(annotations map[string]string) PodLimits {
 	var limits PodLimits
 	var shares int64
 	for _, entry := range []struct {

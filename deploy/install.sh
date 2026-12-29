@@ -1,30 +1,86 @@
 #!/bin/sh
-# Installs what `make` built in bin/ and the files in deploy/ on a single-node k3s host.
+# Installs what `make` built in bin/ and the files in deploy/ on a single node, for the containerd
+# of k3s (the default) or for CRI-O (--cri-o, under k3s or another Kubernetes).
 # Run as root after `make`; it never builds, and it never overwrites an existing policy.
 #
 #   sh deploy/install.sh                   one Gateway per range of Pods, placed by the Manager (the default)
 #   sh deploy/install.sh --gateway         the same, named explicitly (kept for older instructions)
 #   sh deploy/install.sh --single-manager  one Manager that runs every Host itself
+#   --cri-o, added to any of these         for CRI-O; the container runtime is never guessed
 #
 # Either way it restarts runv8-manager and the Gateways (and, in the default layout, the
 # Manager of dedicated Pods, runv8-dedicated). The restart ends every runv8 sandbox on the
-# node; kubelet recreates their Pods. It does not restart k3s. Once it has installed the files
-# and reloaded systemd, it ends by saying to restart k3s (sudo systemctl restart k3s) unless the
-# running k3s already has RUNV8_PLACEMENT=1 in its environment (in the default layout; does not
-# have it with --single-manager) and started after the containerd drop-in was written. That no
-# restart is needed is said only by a run that succeeded; one that stops earlier says neither.
+# node; kubelet recreates their Pods. It does not restart k3s or CRI-O. Once it has installed
+# the files and reloaded systemd, it ends by saying to restart the runtime's service (sudo
+# systemctl restart k3s; with --cri-o, crio) unless the running service already has
+# RUNV8_PLACEMENT=1 in its environment (in the default layout; does not have it with
+# --single-manager) and started after the runtime's runv8 drop-in was written. That no restart
+# is needed is said only by a run that succeeded; one that stops earlier says neither.
+#
+# With --cri-o it needs CRI-O 1.36.8 or later (of 1.37, 1.37.3 or later). Without /usr/local/bin/k3s
+# it does not touch the cluster and says how to apply the RuntimeClasses.
 set -eu
 cd "$(dirname "$0")/.."
+K3S=/usr/local/bin/k3s
 K3S_CONTAINERD=/var/lib/rancher/k3s/agent/etc/containerd
 K3S_UNIT_DROPIN=/etc/systemd/system/k3s.service.d/60-runv8-placement.conf
+CRIO_DROPIN=/etc/crio/crio.conf.d/60-runv8.conf
+CRIO_UNIT_DROPINS=/etc/systemd/system/crio.service.d
 
-mode=gateway
-case "${1:-}" in
-'' | --gateway) ;;
---single-manager) mode=single ;;
-*) echo "usage: install.sh [--gateway | --single-manager]" >&2; exit 2 ;;
+usage() {
+	echo "usage: install.sh [--gateway | --single-manager] [--cri-o]" >&2
+	exit 2
+}
+mode= runtime=containerd
+for arg; do
+	case "$arg" in
+	--gateway) [ -z "$mode" ] || usage; mode=gateway ;;
+	--single-manager) [ -z "$mode" ] || usage; mode=single ;;
+	--cri-o) [ "$runtime" = containerd ] || usage; runtime=cri-o ;;
+	'') [ "$#" = 1 ] || usage ;;
+	*) usage ;;
+	esac
+done
+mode=${mode:-gateway}
+
+# What the chosen runtime needs: the drop-in that names the handlers, the drop-in of the
+# runtime's own unit, and the names the last line uses.
+case "$runtime" in
+containerd)
+	[ -x "$K3S" ] || {
+		echo "install.sh: $K3S is missing; without --cri-o this installs for the containerd of k3s. Nothing installed." >&2
+		exit 1
+	}
+	runtime_name=k3s runtime_unit=k3s restart_effect=
+	dropin=$K3S_CONTAINERD/config-v3.toml.d/runv8.toml dropin_source=deploy/containerd-runv8.toml
+	unit_dropin=$K3S_UNIT_DROPIN
+	;;
+cri-o)
+	systemctl cat crio.service >/dev/null 2>&1 || {
+		echo "install.sh: systemd knows no crio.service; --cri-o is for a node with CRI-O. Nothing installed." >&2
+		exit 1
+	}
+	# The executable of the service (sudo's PATH may have another one, or none), as its unit files
+	# say now: this script reloads them below in any case.
+	systemctl daemon-reload
+	crio=$(systemctl show crio.service -p ExecStart --value | sed -n '1s/^{ path=\(\/[^ ;]*\) .*/\1/p')
+	crio_version=
+	[ -z "$crio" ] || crio_version=$("$crio" --version 2>/dev/null | sed -n '1s/^crio version \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+	case "$crio_version" in
+	'')
+		echo "install.sh: the version of CRI-O could not be read (${crio:-the executable of crio.service} --version); runv8 needs 1.36.8 or later (of 1.37, 1.37.3 or later). Nothing installed." >&2
+		exit 1
+		;;
+	0.* | 1.[0-9].* | 1.[12][0-9].* | 1.3[0-5].* | 1.36.[0-7] | 1.37.[0-2])
+		echo "install.sh: CRI-O $crio_version is too old: runv8 needs 1.36.8 or later (of 1.37, 1.37.3 or later). With an older one a restart of a runv8 service leaves Pods that cannot be deleted, and CRI-O crashes at its next start. Nothing installed." >&2
+		exit 1
+		;;
+	esac
+	runtime_name=CRI-O runtime_unit=crio restart_effect=" (running Pods keep running)"
+	dropin=$CRIO_DROPIN dropin_source=deploy/crio-runv8.conf
+	unit_dropin=$CRIO_UNIT_DROPINS/60-runv8-placement.conf
+	;;
 esac
-[ "$#" -le 1 ] || { echo "usage: install.sh [--gateway | --single-manager]" >&2; exit 2; }
 
 # Refuse binaries older than the sources: this script does not build (run `make` first).
 for b in runv8-manager runv8-host containerd-shim-runv8-v2 runv8-image; do
@@ -107,42 +163,74 @@ gateway)
 	# The Manager that serves dedicated Pods: the launcher sends that handler to it, not to a Gateway.
 	install -m 0755 deploy/runv8-dedicated-prestart /usr/local/libexec/runv8/runv8-dedicated-prestart
 	install -m 0644 deploy/runv8-dedicated.service /etc/systemd/system/runv8-dedicated.service
-	install -d -m 0755 /etc/systemd/system/k3s.service.d
-	install -T -m 0644 deploy/k3s-runv8-placement.conf "$K3S_UNIT_DROPIN"
+	# The runtime starts the launcher, so the runtime's own environment says the layout.
+	install -d -m 0755 "${unit_dropin%/*}"
+	install -T -m 0644 deploy/runv8-placement.conf "$unit_dropin"
 	;;
 single)
 	install -m 0755 deploy/single/runv8-manager-prestart /usr/local/libexec/runv8/runv8-manager-prestart
 	install -m 0644 deploy/single/runv8-manager.service /etc/systemd/system/runv8-manager.service
 	# Files of the Gateway layout would send the launcher to a placement Manager that is not there.
 	systemctl disable runv8-dedicated.service >/dev/null 2>&1 || true
-	rm -f /usr/local/libexec/runv8/runv8-gateway-prestart /etc/systemd/system/runv8-gw@.service "$K3S_UNIT_DROPIN" \
+	rm -f /usr/local/libexec/runv8/runv8-gateway-prestart /etc/systemd/system/runv8-gw@.service "$unit_dropin" \
 		/usr/local/libexec/runv8/runv8-dedicated-prestart /etc/systemd/system/runv8-dedicated.service
 	;;
 esac
-install -d -m 0755 "$K3S_CONTAINERD/config-v3.toml.d"
-# A containerd drop-in that is already as this would install it is left alone, so that its modification
-# time says since when k3s must have started to have read it. Anything else in its place (a link, a FIFO,
-# another owner or mode, other contents) is replaced.
-dropin=$K3S_CONTAINERD/config-v3.toml.d/runv8.toml
+
+# The files of the chosen runtime, and none of the other's. On CRI-O each installed unit gets a
+# drop-in that names CRI-O's directories.
+units="runv8-manager.service runv8-dedicated.service runv8-gw@.service"
+remove_unit_dropin() {
+	[ ! -e "/etc/systemd/system/$1.d/60-runv8-cri-o.conf" ] || {
+		rm -f "/etc/systemd/system/$1.d/60-runv8-cri-o.conf"
+		rmdir "/etc/systemd/system/$1.d" 2>/dev/null || true
+	}
+}
+case "$runtime" in
+containerd)
+	rm -f "$CRIO_DROPIN" "$CRIO_UNIT_DROPINS/60-runv8-placement.conf"
+	for u in $units; do remove_unit_dropin "$u"; done
+	;;
+cri-o)
+	rm -f "$K3S_CONTAINERD/config-v3.toml.d/runv8.toml" "$K3S_UNIT_DROPIN"
+	for u in $units; do
+		if [ -e "/etc/systemd/system/$u" ]; then
+			install -d -m 0755 "/etc/systemd/system/$u.d"
+			install -T -m 0644 deploy/runv8-cri-o.conf "/etc/systemd/system/$u.d/60-runv8-cri-o.conf"
+		else
+			remove_unit_dropin "$u"
+		fi
+	done
+	;;
+esac
+install -d -m 0755 "${dropin%/*}"
+# A runtime drop-in that is already as this would install it is left alone, so that its modification
+# time says since when the runtime must have started to have read it. Anything else in its place (a link,
+# a FIFO, another owner or mode, other contents) is replaced.
 dropin_kept=yes
 [ -f "$dropin" ] && [ ! -L "$dropin" ] && [ "$(stat -c '%u:%g %a' "$dropin")" = "0:0 644" ] &&
-	cmp -s deploy/containerd-runv8.toml "$dropin" || {
+	cmp -s "$dropin_source" "$dropin" || {
 	dropin_kept=no
-	install -T -m 0644 deploy/containerd-runv8.toml "$dropin"
+	install -T -m 0644 "$dropin_source" "$dropin"
 }
 restorecon -R /usr/local/bin /usr/local/libexec/runv8 /etc/runv8 /etc/systemd/system/runv8-manager.service /etc/systemd/system/runv8-gw@.service /etc/systemd/system/runv8-dedicated.service /etc/systemd/system/k3s.service.d 2>/dev/null || true
+[ "$runtime" != cri-o ] ||
+	restorecon -R "$dropin" "$CRIO_UNIT_DROPINS" /etc/systemd/system/runv8-*.service.d 2>/dev/null || true
 systemctl daemon-reload
 
-# Whether the running k3s has what the two runv8 drop-ins say, judged from what is there now, so that
-# every run gets the same answer. The unit drop-in sets one thing, RUNV8_PLACEMENT=1: the environment of
-# the k3s process has it in the Gateway layout and not with --single-manager. containerd reads its drop-in
-# when k3s starts it, so k3s must have started after that file was written (the same second does not
-# tell, and neither do the times when this run wrote it). What cannot be told counts as no.
-k3s_has_read_them() {
+# Whether the running runtime (k3s, or CRI-O) has what the two runv8 drop-ins say, judged from what is
+# there now, so that every run gets the same answer. The unit drop-in sets one thing, RUNV8_PLACEMENT=1:
+# the environment of the runtime's process has it in the Gateway layout and not with --single-manager.
+# The runtime reads its other drop-in when it starts, so it must have started after that file was written
+# (the same second does not tell, and neither do the times when this run wrote it). What cannot be told
+# counts as no.
+runtime_has_read_them() {
 	[ "$dropin_kept" = yes ] || return 1
-	shown=$(TZ=UTC LC_ALL=C systemctl show k3s.service -p ActiveState -p ExecMainStartTimestamp -p MainPID) || return 1
+	shown=$(TZ=UTC LC_ALL=C systemctl show "$runtime_unit.service" -p ActiveState -p ExecMainStartTimestamp -p MainPID) || return 1
 	[ "$(printf '%s\n' "$shown" | sed -n 's/^ActiveState=//p')" = active ] || return 1
 	pid=$(printf '%s\n' "$shown" | sed -n 's/^MainPID=//p')
+	# CRI-O must run the executable whose version was read above, not one it has replaced since.
+	[ "$runtime" != cri-o ] || [ "/proc/$pid/exe" -ef "$crio" ] || return 1
 	# Read once, one variable a line, and only the answer comes back: whatever else is in it must not reach
 	# this shell, or a trace of it. The last line says that all of it was read; an environment that is empty
 	# or could not be read to its end matches no layout.
@@ -158,25 +246,32 @@ k3s_has_read_them() {
 # The last thing said, however the script ends from here on (before here the drop-ins or what systemd has
 # loaded may be incomplete, and a restart then would not be enough). That no restart is needed is said
 # only when nothing failed, so that it does not follow the reason of a failure.
-k3s_notice() {
+restart_notice() {
 	status=$?
-	if k3s_has_read_them; then
-		[ "$status" != 0 ] || echo "install.sh: k3s does not need a restart: it is running with these runv8 drop-ins"
+	if runtime_has_read_them; then
+		[ "$status" != 0 ] || echo "install.sh: $runtime_name does not need a restart: it is running with these runv8 drop-ins"
 	else
-		echo "install.sh: restart k3s, which has not been seen running with these runv8 drop-ins: sudo systemctl restart k3s"
+		echo "install.sh: restart $runtime_name, which has not been seen running with these runv8 drop-ins: sudo systemctl restart $runtime_unit$restart_effect"
 	fi
 }
-trap k3s_notice EXIT
+trap restart_notice EXIT
 
 # Starting the shared Pods' Manager (first), applying the RuntimeClasses and starting the Manager of
 # dedicated Pods are each tried whatever happens to the others: a failure of one (the API of k3s not
 # being up yet, for example) must not leave a Manager stopped that could run. What failed is said
 # once all of them have been tried.
+enable_and_start() {
+	enabled=0
+	systemctl enable "$1" || enabled=1
+	systemctl start "$1" && return "$enabled"
+}
 manager=ok classes=ok dedicated=ok
-{ systemctl enable runv8-manager.service && systemctl start runv8-manager.service; } || manager=failed
-/usr/local/bin/k3s kubectl apply -f deploy/runtimeclass.yaml --request-timeout=30s || classes=failed
+enable_and_start runv8-manager.service || manager=failed
+if [ -x "$K3S" ]; then
+	"$K3S" kubectl apply -f deploy/runtimeclass.yaml --request-timeout=30s || classes=failed
+fi
 if [ "$mode" = gateway ]; then
-	{ systemctl enable runv8-dedicated.service && systemctl start runv8-dedicated.service; } || dedicated=failed
+	enable_and_start runv8-dedicated.service || dedicated=failed
 fi
 [ "$manager" = ok ] ||
 	echo "install.sh: installed, but enabling or starting runv8-manager.service failed, and the Pods it serves are refused while it is not running (see systemctl's error above and journalctl -u runv8-manager); then run install.sh again" >&2
@@ -185,6 +280,11 @@ fi
 [ "$dedicated" = ok ] ||
 	echo "install.sh: installed, but enabling or starting runv8-dedicated.service failed, and dedicated Pods are refused while it is not running (see systemctl's error above and journalctl -u runv8-dedicated); then run install.sh again" >&2
 [ "$manager $classes $dedicated" = "ok ok ok" ] || exit 1
+# Without k3s on this node the cluster is left to its administrator.
+if [ ! -x "$K3S" ]; then
+	echo "install.sh: installed; $K3S is not on this node, so apply the RuntimeClasses once, where an administrator's kubectl works: kubectl apply -f deploy/runtimeclass.yaml"
+	exit 0
+fi
 # The RuntimeClass runv8 of an earlier install names a handler the containerd drop-in no longer has. It is
 # handled last, only when everything above succeeded, so that a failure here leaves nothing stopped: run
 # install.sh again. Only one whose handler is still runv8 is removed (an alias an administrator made, another
@@ -192,14 +292,14 @@ fi
 # was replaced in between is left alone. Any failure other than "not found" ends the script with that said, and
 # each request has a 30 s limit (kubectl has none by default).
 old_class=runv8
-old=$(/usr/local/bin/k3s kubectl get runtimeclass "$old_class" --ignore-not-found --request-timeout=30s -o jsonpath='{.metadata.uid} {.handler}') || {
+old=$("$K3S" kubectl get runtimeclass "$old_class" --ignore-not-found --request-timeout=30s -o jsonpath='{.metadata.uid} {.handler}') || {
 	echo "install.sh: installed and running, but the RuntimeClass $old_class of an earlier install could not be read; run install.sh again" >&2
 	exit 1
 }
 if [ "${old#* }" = "$old_class" ]; then
 	delete_status=0
 	delete_out=$(printf '{"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":"%s"}}' "${old% *}" |
-		/usr/local/bin/k3s kubectl delete --raw "/apis/node.k8s.io/v1/runtimeclasses/$old_class" -f - --request-timeout=30s 2>&1) || delete_status=$?
+		"$K3S" kubectl delete --raw "/apis/node.k8s.io/v1/runtimeclasses/$old_class" -f - --request-timeout=30s 2>&1) || delete_status=$?
 	if [ "$delete_status" != 0 ]; then
 		case "$delete_out" in
 		*NotFound*) ;;

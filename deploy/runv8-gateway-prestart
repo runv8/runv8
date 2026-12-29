@@ -6,5 +6,11 @@ case "$name" in
   *[!a-z0-9_-]*|[-_]*|'') echo 'invalid gateway instance' >&2; exit 1 ;;
 esac
 install -d -m 0700 -o root -g root "/run/runv8-gw-$name"
-install -d -m 0711 /run/k3s/containerd/io.containerd.runtime.v2.task
-install -d -m 0700 /run/k3s/containerd/io.containerd.grpc.v1.cri
+# CRI-O (RUNV8_ROOTS_PRIVATE=1) makes these 0700, parents included: a missing one is made so,
+# and one that is there is left as it is.
+if [ "${RUNV8_ROOTS_PRIVATE:-}" = 1 ]; then
+  (umask 077 && mkdir -p "$RUNV8_BUNDLE_ROOTS" "$RUNV8_STDIO_ROOTS")
+else
+  install -d -m 0711 "$RUNV8_BUNDLE_ROOTS"
+  install -d -m 0700 "$RUNV8_STDIO_ROOTS"
+fi
