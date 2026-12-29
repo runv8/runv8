@@ -45,7 +45,7 @@ What the node gets once a Manager is running: for each parent slice that holds P
 
 `install.sh` creates the user the dedicated Hosts run as (`runv8-host`, UID/GID 61001, a system account, no shell) if it does not exist. If an account with that name already has that UID/GID, it does nothing. If the name or the number belongs to a different account, it installs nothing and stops.
 
-`install.sh` does not build. If any of the 4 files in `bin/` is older than the sources (`*.go`, `*.rs`, `go.mod`, `Cargo.*`), it installs nothing and stops.
+`install.sh` does not build. If any of the 4 files in `bin/` is older than the sources (`*.go`, `*.rs`, `*.js`, `go.mod`, `go.sum`, `Cargo.*`), it installs nothing and stops.
 
 Without `--cri-o`, `install.sh` needs `/usr/local/bin/k3s` and installs nothing without it. It never guesses the runtime from what is on the node. Installing for one runtime removes the files of the other.
 
