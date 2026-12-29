@@ -53,6 +53,8 @@ func BuildInitialize(key TaskKey, payload InitializePayload) (*BuiltRequest, err
 	return built, nil
 }
 
+const emptyObject = "{}"
+
 // buildRequest is BuildRequest for a body that may grow by extra bytes when
 // written.
 func buildRequest(method Method, key TaskKey, payload any, extra int) (*BuiltRequest, error) {
@@ -63,14 +65,19 @@ func buildRequest(method Method, key TaskKey, payload any, extra int) (*BuiltReq
 	case InitializePayload:
 		fast = method == MethodInitialize
 	case InvokePayload:
-		fast = method == MethodInvoke && p.InvokeSequence != 0 && len(p.InputJSON) <= MaxJSONBytes && utf8.ValidString(p.InputJSON) && json.Valid([]byte(p.InputJSON))
+		// An Invoke reaches here from BuildInvoke alone, its input checked
+		// (InvokeInput).
+		fast = method == MethodInvoke && p.InvokeSequence != 0
 	}
+	// raw is the payload of a fast request as json.Marshal encoded it here:
+	// the request is encoded around an empty object, and raw is put in its
+	// place. Encoding it as part of the request would read its input again.
+	var raw []byte
 	if fast {
 		if err = key.Validate(); err == nil {
-			var raw []byte
 			raw, err = json.Marshal(payload)
 			if err == nil {
-				req = Request{Version: ProtocolVersion, Method: method, TaskKey: key, Payload: raw}
+				req = Request{Version: ProtocolVersion, Method: method, TaskKey: key, Payload: json.RawMessage(emptyObject)}
 			}
 		}
 	} else {
@@ -82,6 +89,14 @@ func buildRequest(method Method, key TaskKey, payload any, extra int) (*BuiltReq
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+	}
+	if fast {
+		// The payload is the request's last field (Request).
+		envelope, found := bytes.CutSuffix(body, []byte(emptyObject+"}"))
+		if !found {
+			return nil, fmt.Errorf("%w: unexpected request encoding", ErrInvalidRequest)
+		}
+		body = append(append(append(make([]byte, 0, len(envelope)+len(raw)+1), envelope...), raw...), '}')
 	}
 	if len(body)+maxRequestIDBytes+extra > int(MaxFrameSize) {
 		return nil, ErrFrameTooLarge
@@ -117,13 +132,32 @@ var invokeSequenceSlot = []byte(`,"payload":{"invoke_sequence":`)
 // maxSequenceDigits is the longest sequence's decimal length.
 const maxSequenceDigits = 20
 
+// InvokeInput is an input that passed the checks an Invoke's input must pass
+// (CheckInvokeInput), which BuildInvoke does not repeat. The zero value has
+// passed none.
+type InvokeInput struct {
+	json    string
+	checked bool
+}
+
+// CheckInvokeInput checks inputJSON as an Invoke's input: its size, its UTF-8
+// and that it is one JSON value. It reports whether it passed.
+func CheckInvokeInput(inputJSON string) (InvokeInput, bool) {
+	if len(inputJSON) > MaxJSONBytes || !utf8.ValidString(inputJSON) || !json.Valid([]byte(inputJSON)) {
+		return InvokeInput{}, false
+	}
+	return InvokeInput{json: inputJSON, checked: true}, true
+}
+
 // BuildInvoke builds and checks an Invoke as NewRequest does and encodes it
 // once, as BuildRequest does, with its sequence left out: its input, most of
-// the request, is encoded and checked here, so a caller can do it outside
-// its own lock and write the Invoke inside it (Sequenced). The wire deadline
-// goes with it.
-func BuildInvoke(key TaskKey, inputJSON string, deadlineUnixMS int64) (*InvokeBuild, error) {
-	built, err := buildRequest(MethodInvoke, key, InvokePayload{InvokeSequence: 1, InputJSON: inputJSON, DeadlineUnixMS: deadlineUnixMS},
+// the request, is encoded here, so a caller can do it outside its own lock
+// and write the Invoke inside it (Sequenced). The wire deadline goes with it.
+func BuildInvoke(key TaskKey, input InvokeInput, deadlineUnixMS int64) (*InvokeBuild, error) {
+	if !input.checked {
+		return nil, fmt.Errorf("%w: unchecked Invoke input", ErrInvalidPayload)
+	}
+	built, err := buildRequest(MethodInvoke, key, InvokePayload{InvokeSequence: 1, InputJSON: input.json, DeadlineUnixMS: deadlineUnixMS},
 		maxSequenceDigits-1)
 	if err != nil {
 		return nil, err

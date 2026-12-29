@@ -16,11 +16,27 @@ func (m *Manager) setGroupUsageLocked(group string, usage hostUsage) {
 }
 
 func (m *Manager) retainTaskLocked(task *taskRecord) {
+	m.removeTaskLocked(task.Key)
 	m.tasks[task.Key] = task
+	if m.sandboxTasks == nil {
+		m.sandboxTasks = make(map[string]map[hostproto.TaskKey]*taskRecord)
+	}
+	if m.sandboxTasks[task.SandboxID] == nil {
+		m.sandboxTasks[task.SandboxID] = make(map[hostproto.TaskKey]*taskRecord)
+	}
+	m.sandboxTasks[task.SandboxID][task.Key] = task
 }
 
 func (m *Manager) removeTaskLocked(key hostproto.TaskKey) {
+	task := m.tasks[key]
+	if task == nil {
+		return
+	}
 	delete(m.tasks, key)
+	delete(m.sandboxTasks[task.SandboxID], key)
+	if len(m.sandboxTasks[task.SandboxID]) == 0 {
+		delete(m.sandboxTasks, task.SandboxID)
+	}
 }
 
 // setTaskLifecycleLocked updates the sandbox-task index only for the record

@@ -2276,6 +2276,20 @@ fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Waits until the peer has sent something or is gone. A read left waiting on a
+/// Unix socket is woken too, to find nothing, each time the peer reads what was
+/// written to it; a poll for input is not.
+fn wait_for_input(stream: &UnixStream) {
+    let mut descriptor = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `descriptor` is one initialized pollfd and poll does not retain it.
+    // However this ends, the read that follows waits or reports what is there.
+    unsafe { libc::poll(&mut descriptor, 1, -1) };
+}
+
 fn serve_connection(
     stream: UnixStream,
     control_connection: bool,
@@ -2322,6 +2336,7 @@ fn serve_connection(
     let mut read_end = None;
     let read_result = (|| {
         loop {
+            wait_for_input(&reader);
             let frame = match wire::read_connection_frame(&mut reader) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {

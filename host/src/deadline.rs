@@ -246,7 +246,6 @@ impl ExecutionStartGateOwnerGuard<'_> {
             if !cancel_before_entry_with_state(&deadline.state, token) {
                 return false;
             }
-            deadline.registry.wake.notify_one();
         }
         self.state.cancelled = true;
         true
@@ -262,6 +261,10 @@ impl Default for ExecutionStartGate {
 struct RegistryState {
     next_id: u64,
     active: HashMap<TaskKey, Arc<Execution>>,
+    /// When the watchdog's present sleep ends by itself; None: it sleeps until
+    /// woken. No execution it watches is due before this, so only one that
+    /// becomes watched with an earlier deadline has to wake it.
+    watchdog_until: Option<Instant>,
 }
 
 pub struct DeadlineRegistry {
@@ -276,6 +279,7 @@ impl DeadlineRegistry {
             state: Mutex::new(RegistryState {
                 next_id: 1,
                 active: HashMap::new(),
+                watchdog_until: None,
             }),
             wake: Condvar::new(),
             watchdog_started: AtomicBool::new(false),
@@ -318,10 +322,7 @@ impl DeadlineRegistry {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return Err(()),
         };
-        Ok(DeadlineRegistryOwnerGuard {
-            registry: self,
-            state,
-        })
+        Ok(DeadlineRegistryOwnerGuard { state })
     }
 
     pub fn arm_for_gated_entry(
@@ -365,7 +366,6 @@ impl DeadlineRegistry {
             cancelled_before_entry: AtomicBool::new(false),
         });
         state.active.insert(key, Arc::clone(&execution));
-        self.wake.notify_one();
         DeadlineToken(execution)
     }
 
@@ -376,7 +376,6 @@ impl DeadlineRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if is_current(&state, &token.0) {
             token.0.entry_required.store(true, Ordering::Release);
-            self.wake.notify_one();
         }
     }
 
@@ -396,14 +395,21 @@ impl DeadlineRegistry {
                 .0
                 .cancelled_before_entry
                 .store(true, Ordering::Release);
-            self.wake.notify_one();
             return false;
         }
         token.0.entered.store(true, Ordering::Release);
         if let Some(diagnostic) = token.0.diagnostic.get() {
             diagnostic.emit(&token.0.key, InvokeEvent::Entered);
         }
-        self.wake.notify_one();
+        // The one change that gives the watchdog an execution to watch. Every
+        // other one takes an execution away or leaves it unwatched, and the
+        // watchdog finds that out when it wakes.
+        if state
+            .watchdog_until
+            .is_none_or(|until| token.0.deadline < until)
+        {
+            self.wake.notify_one();
+        }
         true
     }
 
@@ -412,11 +418,7 @@ impl DeadlineRegistry {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cancel_before_entry_with_state(&state, token) {
-            return false;
-        }
-        self.wake.notify_one();
-        true
+        cancel_before_entry_with_state(&state, token)
     }
 
     /// Atomically selects normal completion or the immutable terminal winner.
@@ -458,7 +460,6 @@ impl DeadlineRegistry {
             terminal => outcome(terminal),
         };
         state.active.remove(token.key());
-        self.wake.notify_one();
         outcome
     }
 
@@ -468,22 +469,17 @@ impl DeadlineRegistry {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = terminate_with_state(&state, token);
-        self.wake.notify_one();
-        result
+        terminate_with_state(&state, token)
     }
 }
 
 pub(crate) struct DeadlineRegistryOwnerGuard<'a> {
-    registry: &'a DeadlineRegistry,
     state: MutexGuard<'a, RegistryState>,
 }
 
 impl DeadlineRegistryOwnerGuard<'_> {
     pub(crate) fn terminate(&mut self, token: &DeadlineToken) -> ExecutionOutcome {
-        let result = terminate_with_state(&self.state, token);
-        self.registry.wake.notify_one();
-        result
+        terminate_with_state(&self.state, token)
     }
 }
 
@@ -532,7 +528,7 @@ fn terminate_with_state(state: &RegistryState, token: &DeadlineToken) -> Executi
 
 fn watchdog_loop(registry: &'static DeadlineRegistry) {
     loop {
-        let state = registry
+        let mut state = registry
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -547,6 +543,7 @@ fn watchdog_loop(registry: &'static DeadlineRegistry) {
             })
             .map(|execution| execution.deadline)
             .min();
+        state.watchdog_until = next_deadline;
         let Some(deadline) = next_deadline else {
             drop(registry.wake.wait(state));
             continue;
@@ -570,7 +567,6 @@ fn watchdog_loop(registry: &'static DeadlineRegistry) {
                 claim_timeout(execution, TimeoutClaimant::Watchdog);
             }
         }
-        registry.wake.notify_all();
     }
 }
 
