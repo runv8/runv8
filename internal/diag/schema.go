@@ -123,6 +123,7 @@ const (
 	EventTaskStartFailed       = "task.start_failed"
 	EventTaskPhase             = "task.phase"
 	EventTaskExitSettled       = "task.exit_settled"
+	EventTaskExitFileFailed    = "task.exit_file_failed"
 	EventTaskStop              = "task.stop"
 	EventTaskRetired           = "task.retired"
 	EventTaskDeleteRequested   = "task.delete_requested"
@@ -253,7 +254,7 @@ const (
 
 var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, EventManagerStart, EventManagerReady,
 	EventManagerStopBegin, EventManagerStopEnd, EventManagerExit, EventManagerLogFallback,
-	EventTaskCreated, EventTaskStartFailed, EventTaskPhase, EventTaskExitSettled,
+	EventTaskCreated, EventTaskStartFailed, EventTaskPhase, EventTaskExitSettled, EventTaskExitFileFailed,
 	EventTaskServiceCall, EventTaskServiceHandler, EventTaskStop, EventTaskRetired, EventTaskDeleteRequested, EventTaskTombstoneRecorded, EventTaskDeleteAnswered, EventSandboxRetired, EventHostCallWritten, EventHostCallDone, EventHostExitRecorded, EventHostExitReturn, EventHostExitFailed, EventHostRetired,
 	EventAuthRefused, EventAdmissionRefused, EventGroupFenceSet, EventGroupFenceClear, EventGroupBlocked, EventSandboxRetirementBegun, EventHostLossReleased, EventRPCStage, EventRPCDone,
 	EventRPCCall, EventRPCNotSubmitted, EventRPCPartialWrite, EventRPCCallerEnded, EventRPCLateAnswer, EventRPCResponseRejected,

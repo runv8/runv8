@@ -25,6 +25,7 @@ import (
 	"github.com/coreos/go-systemd/v22/daemon"
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/crioexits"
 	"github.com/runv8/runv8/internal/dedicatedjournal"
 	"github.com/runv8/runv8/internal/diaglog"
 	"github.com/runv8/runv8/internal/hostpool"
@@ -50,6 +51,15 @@ func main() {
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "runv8-manager: --check-policy: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	// --leave-crio-exits BUNDLE_ROOT EXITS_DIR starts no Manager either: on CRI-O, systemd runs it
+	// after a runv8 service ended, however it ended (ExecStopPost= in deploy/runv8-cri-o.conf).
+	if len(os.Args) == 4 && os.Args[1] == "--leave-crio-exits" {
+		if err := crioexits.LeaveUnserved(os.Args[2], os.Args[3]); err != nil {
+			fmt.Fprintf(os.Stderr, "runv8-manager: --leave-crio-exits: %v\n", err)
 			os.Exit(1)
 		}
 		return
@@ -370,6 +380,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		BootID:                bootID,
 		GroupBy:               policy.groupBy,
 		BundleRoots:           options.bundleRoots,
+		CrioExitsDir:          options.crioExitsDir,
 		DeadDeleteTimeout:     options.deadDeleteTimeout,
 		AbandonedSandboxAfter: options.abandonedSandboxAfter,
 		HostMemoryMaxBytes:    options.hostMemoryMaxBytes,

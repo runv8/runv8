@@ -50,6 +50,9 @@ const (
 	// through by containerd's pod_annotations setting.
 	AnnotationHostGroup     = podAnnotationPrefix + "host-group"
 	annotationCRIStopSignal = "io.kubernetes.cri-o.StopSignal"
+	// CRI-O's names for the Pod's namespace and cgroup parent.
+	annotationCRIONamespace    = "io.kubernetes.cri-o.Namespace"
+	annotationCRIOCgroupParent = "io.kubernetes.cri-o.CgroupParent"
 
 	// podAnnotationPrefix and reservedAnnotationPrefix are the one domain the
 	// product names, runv8.dev, in its two spellings: a Kubernetes annotation
@@ -126,7 +129,7 @@ func LoadConfig(ctx context.Context, bundleDir string) (Bundle, error) {
 	return load(ctx, bundleDir, false)
 }
 
-// LoadDedicatedConfig opts into the containerd dedicated-cgroup resource policy.
+// LoadDedicatedConfig opts into the dedicated-cgroup resource policy.
 // The caller must establish and enforce the exact Pod cgroup before execution.
 func LoadDedicatedConfig(ctx context.Context, bundleDir string) (Bundle, error) {
 	return load(ctx, bundleDir, true)

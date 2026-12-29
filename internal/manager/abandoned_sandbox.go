@@ -12,7 +12,7 @@ const defaultAbandonedSandboxAfter = time.Hour
 // An outstanding response wins admission under the same Manager lock used by
 // TaskServiceContact and CLI DeleteDead.
 func (m *Manager) abandonedSandboxEligibleLocked(sandbox string, lifetime *sandboxLifetime, now time.Time) bool {
-	if lifetime == nil || m.sandboxLifetimes[sandbox] != lifetime || lifetime.row.AnnotationFamily != "containerd" || lifetime.row.TaskServiceLostAt.IsZero() || lifetime.row.Retiring || lifetime.accepted != 0 {
+	if lifetime == nil || m.sandboxLifetimes[sandbox] != lifetime || lifetime.row.TaskServiceLostAt.IsZero() || lifetime.row.Retiring || lifetime.accepted != 0 {
 		return false
 	}
 	if m.taskServiceActivityLocked(sandbox, lifetime) != 0 {
@@ -74,7 +74,7 @@ func (m *Manager) beginAbandonedSandboxDeletionLocked(sandbox string, lifetime *
 		lifetime.row.Retiring, lifetime.row.Abandoned = true, true
 		began = true
 	}
-	if m.sandboxLifetimes[sandbox] != lifetime || !lifetime.row.Retiring || lifetime.row.AnnotationFamily != "containerd" || lifetime.row.TaskServiceLostAt.IsZero() {
+	if m.sandboxLifetimes[sandbox] != lifetime || !lifetime.row.Retiring || lifetime.row.TaskServiceLostAt.IsZero() {
 		return false, ErrCorrupt
 	}
 	targets := make(map[hostproto.TaskKey]deleteTarget)

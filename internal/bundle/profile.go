@@ -149,9 +149,6 @@ func parseRuntimeConfigPolicy(data []byte, dedicated bool) (runtimeConfig, error
 			return config, fmt.Errorf("%w: invalid process environment", ErrInvalidBundle)
 		}
 	}
-	if dedicated && validatedAnnotations.AnnotationFamily != "containerd" {
-		return config, resourceRefusal("annotations")
-	}
 	if linux, exists := fields["linux"]; exists && !bytes.Equal(bytes.TrimSpace(linux), []byte("null")) {
 		linuxFields, err := decodeRawObject(linux)
 		if err != nil {
@@ -211,9 +208,10 @@ func parseRuntimeConfigPolicy(data []byte, dedicated bool) (runtimeConfig, error
 		}
 	}
 
+	family := validatedAnnotations.family
 	config.containerType = validatedAnnotations.ContainerType
 	if config.containerType == ContainerTypeSandbox {
-		config.podLimits = readPodLimits(annotations)
+		config.podLimits = family.podLimits(annotations)
 	} else {
 		if len(processEnv) != 0 {
 			config.env = make(map[string]string, len(processEnv))
@@ -229,18 +227,20 @@ func parseRuntimeConfigPolicy(data []byte, dedicated bool) (runtimeConfig, error
 			config.dedicatedLimits = &DedicatedLimits{}
 		}
 	}
-	config.annotationFamily = validatedAnnotations.AnnotationFamily
+	config.annotationFamily = family.name
 	config.sandboxID = validatedAnnotations.SandboxID
-	config.namespace = annotations[AnnotationSandboxNamespace]
+	config.namespace = annotations[family.namespace]
 	config.hostGroup = annotations[AnnotationHostGroup]
-	config.cgroupParent = annotations["io.kubernetes.cri-o.CgroupParent"]
+	if family.cgroupParent != "" {
+		config.cgroupParent = annotations[family.cgroupParent]
+	}
 	return config, nil
 }
 
 type RuntimeAnnotations struct {
-	AnnotationFamily string
-	ContainerType    string
-	SandboxID        string
+	family        annotationFamily
+	ContainerType string
+	SandboxID     string
 }
 
 func validateAnnotations(annotations map[string]string) (RuntimeAnnotations, error) {
@@ -252,7 +252,7 @@ func validateAnnotations(annotations map[string]string) (RuntimeAnnotations, err
 	}
 	// CRI-O and containerd name the container type and the sandbox ID
 	// differently.
-	containerType, sandboxID, err := criIdentity(annotations)
+	family, containerType, sandboxID, err := criIdentity(annotations)
 	if err != nil {
 		return validated, err
 	}
@@ -285,10 +285,7 @@ func validateAnnotations(annotations map[string]string) (RuntimeAnnotations, err
 		return validated, fmt.Errorf("%w: %q", ErrUnsupportedStopSignal, stopSignal)
 	}
 
-	validated.AnnotationFamily = "crio"
-	if _, hasCRIO := annotations[AnnotationContainerType]; !hasCRIO {
-		validated.AnnotationFamily = "containerd"
-	}
+	validated.family = family
 	validated.ContainerType = containerType
 	validated.SandboxID = sandboxID
 	return validated, nil
@@ -352,33 +349,4 @@ func decodeRequired(fields map[string]json.RawMessage, key string, target any) e
 		return fmt.Errorf("missing %s", key)
 	}
 	return json.Unmarshal(data, target)
-}
-
-// criIdentity is the container type and sandbox ID from the CRI annotation
-// families: CRI-O's and containerd's. A family is used only when both of its
-// annotations are present; a partial family, or neither, is refused, and two
-// complete families must agree on both values.
-func criIdentity(annotations map[string]string) (containerType, sandboxID string, err error) {
-	crioType, hasCRIOType := annotations[AnnotationContainerType]
-	crioSandbox, hasCRIOSandbox := annotations[AnnotationSandboxID]
-	ctrType, hasCtrType := annotations[AnnotationContainerdContainerType]
-	ctrSandbox, hasCtrSandbox := annotations[AnnotationContainerdSandboxID]
-	if hasCRIOType != hasCRIOSandbox {
-		return "", "", fmt.Errorf("%w: partial CRI-O annotation family", ErrInvalidAnnotations)
-	}
-	if hasCtrType != hasCtrSandbox {
-		return "", "", fmt.Errorf("%w: partial containerd annotation family", ErrInvalidAnnotations)
-	}
-	switch {
-	case hasCRIOType && hasCtrType:
-		if crioType != ctrType || crioSandbox != ctrSandbox {
-			return "", "", fmt.Errorf("%w: the CRI-O and containerd annotation families disagree", ErrInvalidAnnotations)
-		}
-		return crioType, crioSandbox, nil
-	case hasCRIOType:
-		return crioType, crioSandbox, nil
-	case hasCtrType:
-		return ctrType, ctrSandbox, nil
-	}
-	return "", "", fmt.Errorf("%w: missing the container type and sandbox ID annotations", ErrInvalidAnnotations)
 }

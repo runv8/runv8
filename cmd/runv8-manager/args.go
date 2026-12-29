@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/runv8/runv8/internal/api"
+	"github.com/runv8/runv8/internal/crioexits"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/hostpool"
 	"github.com/runv8/runv8/internal/manager"
@@ -52,8 +53,10 @@ type managerOptions struct {
 	bundleRoots []string
 	// stdioRoots are trusted roots of the stdio FIFOs a container runtime
 	// creates (--stdio-roots, comma-separated), such as CRI-O's runtime root.
-	stdioRoots            []string
-	rootfsRoots           []string
+	stdioRoots  []string
+	rootfsRoots []string
+	// crioExitsDir is CRI-O's exits directory (--crio-exits-dir), "" elsewhere.
+	crioExitsDir          string
 	deadDeleteTimeout     time.Duration
 	abandonedSandboxAfter time.Duration
 	hostStartupBudget     time.Duration
@@ -181,6 +184,9 @@ func parseArgs(args []string) (managerOptions, error) {
 			return refusedManagerOption(flag, fmt.Errorf("duplicate %s", flag))
 		}
 		seen[flag] = true
+		if value == "" && name == "crio-exits-dir" {
+			continue // what the units pass where the runtime is not CRI-O
+		}
 		if value == "" || strings.IndexByte(value, 0) >= 0 {
 			return refusedManagerOption(flag, fmt.Errorf("invalid empty or NUL value for %s", flag))
 		}
@@ -300,9 +306,15 @@ func parseArgs(args []string) (managerOptions, error) {
 			options.rootfsRoots = append(options.rootfsRoots, root)
 		}
 	}
+	if value, ok := values["crio-exits-dir"]; ok {
+		if err := crioexits.CheckDir(value); err != nil {
+			return refusedManagerOption("--crio-exits-dir", fmt.Errorf("--crio-exits-dir: %w", err))
+		}
+		options.crioExitsDir = value
+	}
 	for name := range values {
 		switch name {
-		case "gateway-scope", "runtime-dir", "manager-socket", "supervisor-cgroup-subtree", "cgroup-driver", "cgroup-root", "policy-file", "host-executable", "host-user", "dedicated-host-user", "host-memory-max-bytes", "worker-count", "log", "log-format", "bundle-roots", "stdio-roots", "rootfs-roots", "dead-delete-timeout", "abandoned-sandbox-after", "host-startup-budget":
+		case "gateway-scope", "runtime-dir", "manager-socket", "supervisor-cgroup-subtree", "cgroup-driver", "cgroup-root", "policy-file", "host-executable", "host-user", "dedicated-host-user", "host-memory-max-bytes", "worker-count", "log", "log-format", "bundle-roots", "stdio-roots", "rootfs-roots", "crio-exits-dir", "dead-delete-timeout", "abandoned-sandbox-after", "host-startup-budget":
 		default:
 			return refusedManagerOption("--"+name, fmt.Errorf("unknown option --%s", name))
 		}

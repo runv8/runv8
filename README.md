@@ -3,7 +3,8 @@
 Run JavaScript tasks in V8 on Linux x86-64 as Kubernetes Pods. A Pod with
 `runtimeClassName: runv8-shared` is served by a V8 isolate: the Pod's own HTTP endpoint (the
 Front, port 8080) calls the module's `handle` function. Kubernetes places, restarts,
-exposes (Service) and observes these Pods like any other.
+exposes (Service) and observes these Pods like any other. runv8 is installed on a single node,
+for the containerd that k3s brings or for CRI-O (under k3s or another Kubernetes).
 
 A Manager coordinates tasks and runs, inside its own process, each sandbox's TaskService
 (the container task API) and its Front; Hosts run the tasks' isolates.
@@ -87,8 +88,9 @@ up to 10 times, because the node can need a moment to route a new Service to its
 
 ## Install layouts
 
-`deploy/install.sh` installs one of two layouts on a single-node k3s (installed files,
-restarts and removal are in [`deploy/README.md`](deploy/README.md)):
+`deploy/install.sh` installs one of two layouts on a single node, for the containerd of k3s,
+or for CRI-O when `--cri-o` is added (installed files, restarts, removal and what differs with
+CRI-O are in [`deploy/README.md`](deploy/README.md)):
 
 | Layout | Command | Processes |
 |---|---|---|
@@ -96,6 +98,12 @@ restarts and removal are in [`deploy/README.md`](deploy/README.md)):
 | Single Manager | `sudo sh deploy/install.sh --single-manager` | One Manager does all of it and runs every Host itself. |
 
 To switch layouts, install again with the arguments of the layout you want.
+
+On a node whose kubelet already uses CRI-O (the installer does not switch one over), run
+`sudo sh deploy/install.sh --cri-o` after `make`, then `sudo systemctl restart crio`; what else
+differs is in [`deploy/README.md`](deploy/README.md#with-cri-o). It needs CRI-O 1.36.8 or
+later (of 1.37, 1.37.3 or later), and has been checked with CRI-O 1.36.8 and no SELinux labels
+on containers, under k3s 1.36.5 and under a kubeadm cluster with Cilium.
 
 ### A Host of the Pod's own: `runv8-dedicated`
 
@@ -114,11 +122,12 @@ layouts; no policy setting is needed.
   for the limits above. `handler_not_served` means the Manager that took the Pod does not
   serve dedicated Pods: either it cannot start dedicated Hosts (it needs its journal, the
   dedicated Host user and the systemd cgroup driver; the installer's Manager has all
-  three), or k3s still runs without the drop-in the Gateway layout installs, so the Pod
-  went to the placement Manager. Restart k3s after installing or switching layouts.
+  three), or the runtime's service (k3s; with `--cri-o`, `crio`) still runs without the
+  drop-in the Gateway layout installs, so the Pod went to the placement Manager. Restart it
+  after installing or switching layouts.
 - `manager_unreachable` means the Manager of dedicated Pods is not running: in the
-  Gateway layout that is `runv8-dedicated.service`; after switching away from it without
-  restarting k3s, the same reason appears until k3s is restarted.
+  Gateway layout that is `runv8-dedicated.service`; after switching away from it, the same
+  reason appears until the runtime's service is restarted.
 
 ## Sharing a Host: what to expect
 
@@ -209,7 +218,8 @@ sudo systemctl start runv8-manager
 ## Examples
 
 [`examples/`](examples/) runs a JavaScript module as a Deployment behind a Service:
-`runv8-image` builds a container image from a `.js` file and imports it into k3s,
+`runv8-image` builds a container image from a `.js` file and imports it into k3s (for CRI-O,
+see [`deploy/README.md`](deploy/README.md#with-cri-o)),
 `examples/http.yaml` is the Deployment and Service, and `examples/README.md` walks through
 the steps, the shape of `handle`, the responses runv8 makes itself and the current limits.
 

@@ -268,7 +268,7 @@ func errorCodeAndMessage(err error) (string, string) {
 	case errors.As(err, &required):
 		code, message = CodeInvalidArgument, required.Error()
 	case errors.As(err, &unknown):
-		// The text names one of the four fixed annotations and a fixed cause.
+		// The text names one of the fixed annotations and a fixed cause.
 		code, message = CodeFailedPrecondition, unknown.Error()
 	case errors.As(err, &refusal):
 		code, message = CodeHostAdmittedNothing, refusal.Message()

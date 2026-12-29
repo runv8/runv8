@@ -64,6 +64,7 @@ internal/bundle/identity_linux_amd64.go	bundle.readConfig	"defer func() {\n\tif 
 internal/bundle/identity_linux_amd64.go	bundle.readConfig	"defer file.Close()"
 internal/bundle/load.go	bundle.load	"defer closeRootFS(directoryFD)"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
 internal/bundle/securepath_linux_amd64.go	bundle.readRootFile	"defer file.Close()"
+internal/crioexits/crioexits.go	crioexits.LeaveUnserved	"defer unix.Close(probe)"
 internal/dedicatedjournal/journal_linux.go	dedicatedjournal.OpenAt	"defer func() {\n\tif !keep {\n\t\truntimeFile.Close()\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
 internal/dedicatedjournal/journal_linux.go	dedicatedjournal.OpenAt	"defer func() {\n\tif !keep {\n\t\troot.Close()\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
 internal/dedicatedjournal/journal_linux.go	dedicatedjournal.(*Journal).Close	"defer j.mu.Unlock()"

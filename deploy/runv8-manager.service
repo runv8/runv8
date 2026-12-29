@@ -2,7 +2,11 @@
 Description=runv8 placement manager
 After=dbus.service
 Requires=dbus.service
-Before=k3s.service
+# At boot the Managers start before the container runtime's service, whichever this node has, so that its
+# first Pod finds them. At shutdown the runtime stops before every runv8 service, the Gateways too: if it
+# saw runv8's containers end it would keep them as stopped, and CRI-O waits for the CNI plugin about each
+# of those when it starts.
+Before=k3s.service crio.service
 
 [Service]
 Type=notify
@@ -10,12 +14,15 @@ NotifyAccess=main
 RuntimeDirectory=runv8
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
+# The directory of the container runtime that the Manager trusts: k3s's containerd here. On a
+# CRI-O node a drop-in replaces it (deploy/runv8-cri-o.conf). The prestart reads it too.
+Environment=RUNV8_BUNDLE_ROOTS=/run/k3s/containerd/io.containerd.runtime.v2.task
 ExecStartPre=/usr/local/libexec/runv8/runv8-manager-prestart
 ExecStart=/usr/local/bin/runv8-manager --placement \
   --gateway-scope=group \
   --runtime-dir=/run/runv8 \
   --policy-file=/run/runv8/policy.json \
-  --bundle-roots=/run/k3s/containerd/io.containerd.runtime.v2.task
+  --bundle-roots=${RUNV8_BUNDLE_ROOTS}
 StandardError=journal
 Restart=on-failure
 

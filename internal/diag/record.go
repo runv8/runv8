@@ -201,7 +201,7 @@ var fieldValues = map[Field]map[string]bool{
 		"--recover-only", "--debug", "--manager-ready-fd", "--runtime-dir", "--manager-socket", "--supervisor-cgroup-subtree",
 		"--gateway", "--placement", "--gateway-scope", "--dedicated", "--dedicated-host-user",
 		"--cgroup-driver", "--cgroup-root", "--policy-file", "--host-executable", "--host-user",
-		"--host-memory-max-bytes", "--worker-count", "--log", "--log-format", "--bundle-roots", "--stdio-roots", "--rootfs-roots",
+		"--host-memory-max-bytes", "--worker-count", "--log", "--log-format", "--bundle-roots", "--stdio-roots", "--rootfs-roots", "--crio-exits-dir",
 		"--dead-delete-timeout", "--abandoned-sandbox-after", "--host-startup-budget"),
 	FieldCode:     nil, // api codes, checked by validCode
 	FieldLevel:    set("DEBUG", "INFO"),
@@ -220,7 +220,8 @@ var fieldValues = map[Field]map[string]bool{
 	// limits)
 	FieldCause: set("no_entry", "no_sink", "sink_closed", "out_of_order", "no_log", "absent", "unparsable"),
 	FieldAnnotation: set("io.kubernetes.cri.sandbox-memory", "io.kubernetes.cri.sandbox-cpu-quota",
-		"io.kubernetes.cri.sandbox-cpu-period", "io.kubernetes.cri.sandbox-cpu-shares"),
+		"io.kubernetes.cri.sandbox-cpu-period", "io.kubernetes.cri.sandbox-cpu-shares",
+		"pod-linux-resources.crio.io"),
 	FieldSlice:      set("pods", "burstable", "besteffort"),
 	FieldCgroupFile: set("cpuset.cpus", "cpu.max", "memory.max", "memory.high"),
 	FieldComplete:   set("false"),

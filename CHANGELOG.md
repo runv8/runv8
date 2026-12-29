@@ -1,8 +1,8 @@
 # Changelog
 
 This file records the changes of each runv8 version, newest first. Under a version, a change
-sits under one of these headings, and a heading with nothing to say is left out: `Fixed`,
-`Improved`, `Behavior changes`, `Upgrade notes`, `Known limits`.
+sits under one of these headings, and a heading with nothing to say is left out: `Added`,
+`Fixed`, `Improved`, `Behavior changes`, `Upgrade notes`, `Known limits`.
 
 A release that holds only backward-compatible fixes and improvements, and adds no feature, is
 a patch release (0.1.1, for example). A release with a new feature, or with any change that
@@ -10,7 +10,21 @@ breaks compatibility, is a minor release (0.2.0, for example).
 
 ## Unreleased
 
+### Added
+
+- runv8 can be installed for CRI-O, under k3s or another Kubernetes, in both layouts:
+  `sudo sh deploy/install.sh --cri-o`. It needs CRI-O 1.36.8 or later (of 1.37, 1.37.3 or later):
+  with an older one a restart of a runv8 service leaves Pods that cannot be deleted. `runv8-image`
+  cannot import into CRI-O, so images are copied with `skopeo`, and for the figures of runv8 Pods
+  to show in `kubectl top`, kubelet needs the feature gate `PodAndContainerStatsFromCRI`, which can
+  keep it from evicting Pods, above all after a restart of kubelet without a reboot of the node.
+  Checked with CRI-O 1.36.8 and no SELinux labels on containers, under k3s 1.36.5 and under a
+  kubeadm cluster with Cilium (see `deploy/README.md`).
+
 ### Improved
+
+- When a node shuts down, the Gateways now stop after k3s, as the other runv8 services do; they
+  stopped before it.
 
 - The Manager and the program containerd runs to start a Pod are now built with grpc 1.86.0,
   protobuf 1.36.12 and golang.org/x/sys 0.48.0 (0.1.1: 1.59.0, 1.35.2 and 0.34.0). Dependency
