@@ -8,6 +8,16 @@ A release that holds only backward-compatible fixes and improvements, and adds n
 a patch release (0.1.1, for example). A release with a new feature, or with any change that
 breaks compatibility, is a minor release (0.2.0, for example).
 
+## Unreleased
+
+### Improved
+
+- The Manager and the program containerd runs to start a Pod are now built with grpc 1.86.0,
+  protobuf 1.36.12 and golang.org/x/sys 0.48.0 (0.1.1: 1.59.0, 1.35.2 and 0.34.0). Dependency
+  scanners that read the `go.mod` of 0.1.1 report six advisories against grpc 1.59.0 and
+  golang.org/x/net 0.42.0; the code those six are about is not in the binaries of 0.1.1. Both
+  programs are also about 3 MB smaller.
+
 ## 0.1.1 - 2026-12-28
 
 ### Fixed
