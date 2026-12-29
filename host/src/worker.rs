@@ -165,9 +165,9 @@ thread_local! {
 }
 
 /// What keeps this V8 (15.8) as V8 15.2 was for modules. A newer V8 is taken for
-/// its fixes in a patch release, and a patch release adds no feature: the
-/// JavaScript features that V8 turned on in between stay off until the next
-/// minor release. The last flag keeps the finished WebAssembly stacks that an
+/// its fixes in a patch release, and a patch release adds no JavaScript feature:
+/// those that V8 turned on in between stay off until the next minor release. The
+/// last flag keeps the finished WebAssembly stacks that an
 /// isolate holds on to at the 4 MB they were limited to; V8's default is now 500.
 const V8_FLAGS: [&str; 5] = [
     "--no-js-iterator-join",
