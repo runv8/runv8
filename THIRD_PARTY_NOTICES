@@ -14,15 +14,14 @@ COMPONENTS
   Go module github.com/containerd/ttrpc v1.2.7
   Go module github.com/coreos/go-systemd/v22 v22.5.0
   Go module github.com/godbus/dbus/v5 v5.1.0
-  Go module github.com/golang/protobuf v1.5.4
   Go module github.com/opencontainers/go-digest v1.0.0
   Go module github.com/opencontainers/image-spec v1.1.1
   Go module github.com/opencontainers/runtime-spec v1.1.0
   Go module github.com/sirupsen/logrus v1.9.3
-  Go module golang.org/x/sys v0.34.0
-  Go module google.golang.org/genproto/googleapis/rpc v0.0.0-20240401170217-c3f982113cda
-  Go module google.golang.org/grpc v1.59.0
-  Go module google.golang.org/protobuf v1.35.2
+  Go module golang.org/x/sys v0.48.0
+  Go module google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459
+  Go module google.golang.org/grpc v1.86.0
+  Go module google.golang.org/protobuf v1.36.12
   Go standard library go1.27.5  [BSD-3-Clause]
   Highway 2607d3b5b011  [Apache-2.0 OR BSD-3-Clause]
   ICU 2a51536dfb3b  [Unicode-3.0 (see text)]
@@ -553,8 +552,8 @@ DEALINGS IN THE SOFTWARE.
 Used by:
   Go module github.com/containerd/cgroups/v3 v3.0.2 (LICENSE)
   Go module github.com/containerd/ttrpc v1.2.7 (LICENSE)
-  Go module google.golang.org/genproto/googleapis/rpc v0.0.0-20240401170217-c3f982113cda (LICENSE)
-  Go module google.golang.org/grpc v1.59.0 (LICENSE)
+  Go module google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459 (LICENSE)
+  Go module google.golang.org/grpc v1.86.0 (LICENSE)
   Rust crate utf8_iter 1.0.4 (LICENSE-APACHE)
 
 ------------------------------------------------------------------------------
@@ -1204,41 +1203,6 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-==============================================================================
-
-Used by:
-  Go module github.com/golang/protobuf v1.5.4 (LICENSE)
-
-------------------------------------------------------------------------------
-
-Copyright 2010 The Go Authors.  All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-    * Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above
-copyright notice, this list of conditions and the following disclaimer
-in the documentation and/or other materials provided with the
-distribution.
-    * Neither the name of Google Inc. nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
 
@@ -2300,7 +2264,7 @@ THE SOFTWARE.
 ==============================================================================
 
 Used by:
-  Go module golang.org/x/sys v0.34.0 (LICENSE)
+  Go module golang.org/x/sys v0.48.0 (LICENSE)
   Go standard library go1.27.5 (LICENSE)
 
 ------------------------------------------------------------------------------
@@ -2336,8 +2300,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ==============================================================================
 
 Used by:
-  Go module golang.org/x/sys v0.34.0 (PATENTS)
-  Go module google.golang.org/protobuf v1.35.2 (PATENTS)
+  Go module golang.org/x/sys v0.48.0 (PATENTS)
+  Go module google.golang.org/protobuf v1.36.12 (PATENTS)
   Go standard library go1.27.5 (PATENTS)
 
 ------------------------------------------------------------------------------
@@ -2368,7 +2332,7 @@ shall terminate as of the date such litigation is filed.
 ==============================================================================
 
 Used by:
-  Go module google.golang.org/grpc v1.59.0 (NOTICE.txt)
+  Go module google.golang.org/grpc v1.86.0 (NOTICE.txt)
 
 ------------------------------------------------------------------------------
 
@@ -2389,7 +2353,7 @@ limitations under the License.
 ==============================================================================
 
 Used by:
-  Go module google.golang.org/protobuf v1.35.2 (LICENSE)
+  Go module google.golang.org/protobuf v1.36.12 (LICENSE)
 
 ------------------------------------------------------------------------------
 
