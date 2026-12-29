@@ -85,7 +85,7 @@ esac
 # Refuse binaries older than the sources: this script does not build (run `make` first).
 for b in runv8-manager runv8-host containerd-shim-runv8-v2 runv8-image; do
 	[ -f "bin/$b" ] || { echo "install.sh: bin/$b is missing; run make first" >&2; exit 1; }
-	newer=$(find cmd internal host go.mod go.sum -type f \( -name '*.go' -o -name '*.rs' -o -name 'go.mod' -o -name 'go.sum' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) -not -path '*/target/*' -newer "bin/$b" -print -quit 2>/dev/null)
+	newer=$(find cmd internal host go.mod go.sum -type f \( -name '*.go' -o -name '*.rs' -o -name '*.js' -o -name 'go.mod' -o -name 'go.sum' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) -not -path '*/target/*' -newer "bin/$b" -print -quit 2>/dev/null)
 	[ -z "$newer" ] || { echo "install.sh: bin/$b is older than $newer; run make first" >&2; exit 1; }
 done
 

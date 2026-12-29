@@ -32,6 +32,11 @@ breaks compatibility, is a minor release (0.2.0, for example).
   golang.org/x/net 0.42.0; the code those six are about is not in the binaries of 0.1.1. Both
   programs are also about 3 MB smaller.
 
+- A Pod whose module uses a regular expression, or runs a function often enough for V8 to compile
+  it, can take about 2 MB less memory on a node where transparent huge pages are always on, as
+  they are by default on RHEL: the Host asks the kernel not to give it any. The setting of the
+  node is not changed.
+
 ## 0.1.1 - 2026-12-28
 
 ### Fixed

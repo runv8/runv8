@@ -184,6 +184,13 @@ const V8_FLAGS: [&str; 5] = [
 /// V8 initialization state.
 pub fn initialize_v8() {
     V8_INITIALIZED.get_or_init(|| {
+        // Each isolate writes a few pages of an address range of its own for machine code. With
+        // transparent huge pages always on, the first of them can take 2 MiB of memory. A kernel
+        // that refuses this costs that memory and nothing else.
+        let (on, unused): (libc::c_ulong, libc::c_ulong) = (1, 0);
+        // SAFETY: the call takes plain numbers, each as wide as prctl reads them, and changes only
+        // how this process gets its memory.
+        let _ = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, on, unused, unused, unused) };
         // V8 takes the flags it knows out of the arguments, after a program name.
         let arguments = ["runv8-host"].iter().chain(&V8_FLAGS);
         let left =
