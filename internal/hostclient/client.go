@@ -101,6 +101,10 @@ type Result struct {
 	// Response is the answer when Outcome is Answered, its RequestID the
 	// caller's.
 	Response hostproto.Response
+	// Decoded is what hostproto.DecodeResult made of a success answer's
+	// result, which the reader decodes to check it: an applier need not decode
+	// it again. Nil for every other result.
+	Decoded any
 	// Cause is why the call ended without an answer.
 	Cause error
 }
@@ -822,6 +826,16 @@ func (c *Client) readLoop(s *stream) {
 			}
 			return
 		}
+		// Most messages are a successful Invoke's answer as the Host writes
+		// it, which is read in one pass; every other message goes through the
+		// general decoding below.
+		if response, result, ok := hostproto.DecodeInvokeAnswer(body); ok {
+			if err := c.deliverResponse(s, response, &result); err != nil {
+				c.failStream(s, err, false)
+				return
+			}
+			continue
+		}
 		var header struct {
 			Event     json.RawMessage `json:"event"`
 			RequestID json.RawMessage `json:"request_id"`
@@ -851,7 +865,7 @@ func (c *Client) readLoop(s *stream) {
 			c.failStream(s, fmt.Errorf("%w: %v", ErrProtocolViolation, err), false)
 			return
 		}
-		if err := c.deliverResponse(s, response); err != nil {
+		if err := c.deliverResponse(s, response, nil); err != nil {
 			c.failStream(s, err, false)
 			return
 		}
@@ -872,7 +886,10 @@ func (c *Client) deliverEvent(s *stream, event hostproto.Event) error {
 
 // deliverResponse resolves the call the answer is for. An answer the call
 // cannot have is the stream's failure, which resolves the call instead.
-func (c *Client) deliverResponse(s *stream, response hostproto.Response) error {
+// invoked, when not nil, is response's result already decoded and checked as an
+// Invoke's (hostproto.DecodeInvokeAnswer): a call of another method decodes
+// the result as its own.
+func (c *Client) deliverResponse(s *stream, response hostproto.Response, invoked *hostproto.InvokeResult) error {
 	c.mu.Lock()
 	call, ok := c.pending[response.RequestID]
 	if !ok {
@@ -887,12 +904,17 @@ func (c *Client) deliverResponse(s *stream, response hostproto.Response) error {
 		c.mu.Unlock()
 		return fmt.Errorf("%w: response arrived on wrong connection", ErrProtocolViolation)
 	}
-	if response.Error == nil {
+	var answered any
+	if invoked != nil && call.method == hostproto.MethodInvoke {
+		answered = *invoked
+	} else if response.Error == nil {
 		decoded, err := hostproto.DecodeResult(call.method, response.Result)
+		answered = decoded
 		if err != nil && call.method == hostproto.MethodStats {
 			// Stats only observes: a result it cannot read (a Host of another
 			// build answers in another shape) costs that call its answer, as
 			// the Host's own stats_unavailable would, and not the stream.
+			answered = nil
 			response.Result = nil
 			response.Error = &hostproto.RemoteError{Code: "stats_unavailable", Message: "statistics result is not readable"}
 		} else if err != nil {
@@ -910,7 +932,7 @@ func (c *Client) deliverResponse(s *stream, response hostproto.Response) error {
 		return fmt.Errorf("%w: %v", ErrProtocolViolation, err)
 	}
 	response.RequestID = call.callerRequestID
-	c.resolveLocked(call, Result{Outcome: Answered, Response: response})
+	c.resolveLocked(call, Result{Outcome: Answered, Response: response, Decoded: answered})
 	if !call.due.IsZero() {
 		c.armClockLocked(s)
 	}

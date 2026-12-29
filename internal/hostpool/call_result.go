@@ -31,6 +31,9 @@ type CallResult struct {
 	Outcome CallOutcome
 	// Response is the answer when Outcome is CallAnswered.
 	Response hostproto.Response
+	// Decoded is a success answer's result as the client decoded it
+	// (hostclient.Result.Decoded); nil otherwise.
+	Decoded any
 	// Cause is why the call ended without an answer.
 	Cause error
 }
@@ -59,5 +62,5 @@ func callResultOf(result hostclient.Result) CallResult {
 	case hostclient.Closed:
 		outcome = CallClosed
 	}
-	return CallResult{Outcome: outcome, Response: result.Response, Cause: result.Cause}
+	return CallResult{Outcome: outcome, Response: result.Response, Decoded: result.Decoded, Cause: result.Cause}
 }

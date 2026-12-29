@@ -319,8 +319,13 @@ type Manager struct {
 	owners                 map[string]*ownerCapability
 	ownerRows              map[string]*ownerRow
 	tasks                  map[hostproto.TaskKey]*taskRecord
-	byOwnerSequence        map[ownerSequence]*taskRecord
-	latestBySandboxTask    map[string]*taskRecord // unfinalized rows by sandbox and task ID
+	// sandboxTasks holds the records of tasks by their sandbox, so that a
+	// request finds its Pod's app without reading every task of the node.
+	// retainTaskLocked and removeTaskLocked, the only writers of tasks, write
+	// it with it; a record's SandboxID never changes.
+	sandboxTasks        map[string]map[hostproto.TaskKey]*taskRecord
+	byOwnerSequence     map[ownerSequence]*taskRecord
+	latestBySandboxTask map[string]*taskRecord // unfinalized rows by sandbox and task ID
 	// sandboxGroups holds each sandbox's Host groups of app tasks (group_by
 	// image gives one per module) beside its own group (groupOf): its
 	// retirement finds the pool entries after the task rows are gone, and the
@@ -755,8 +760,8 @@ func (m *Manager) FrontInvoke(ctx context.Context, sandboxID, requestID, inputJS
 			return nil, ErrManagerNotReady
 		}
 		var found *taskRecord
-		for _, task := range m.tasks {
-			if task.SandboxID != sandboxID || task.Kind != TaskApp || task.Finalized || !startPublished(task) || task.settle != settleLive {
+		for _, task := range m.sandboxTasks[sandboxID] {
+			if task.Kind != TaskApp || task.Finalized || !startPublished(task) || task.settle != settleLive {
 				continue
 			}
 			if found != nil {
@@ -776,8 +781,11 @@ func (m *Manager) FrontInvoke(ctx context.Context, sandboxID, requestID, inputJS
 // that writes it, which writes only if resolve still returns the same task.
 // A zero InvokeSequence takes the task's next sequence in that hold.
 func (m *Manager) invoke(ctx context.Context, request InvokeRequest, resolve func() (*taskRecord, error)) (_ json.RawMessage, resultErr error) {
-	if ctx == nil || request.RequestID == "" || len(request.RequestID) > 128 ||
-		!utf8.ValidString(request.InputJSON) || len(request.InputJSON) > hostproto.MaxJSONBytes || !json.Valid([]byte(request.InputJSON)) {
+	if ctx == nil || request.RequestID == "" || len(request.RequestID) > 128 {
+		return nil, ErrFailedPrecondition
+	}
+	input, valid := hostproto.CheckInvokeInput(request.InputJSON)
+	if !valid {
 		return nil, ErrFailedPrecondition
 	}
 	stage := "validate"
@@ -803,7 +811,7 @@ func (m *Manager) invoke(ctx context.Context, request InvokeRequest, resolve fun
 	// The request, most of which is its input, is built and checked once,
 	// outside m.mu; the hold that admits the Invoke writes it with its
 	// sequence and builds nothing.
-	built, err := hostproto.BuildInvoke(key, request.InputJSON, request.DeadlineUnixMS)
+	built, err := hostproto.BuildInvoke(key, input, request.DeadlineUnixMS)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrFailedPrecondition, err)
 	}

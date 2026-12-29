@@ -23,6 +23,13 @@ breaks compatibility, is a minor release (0.2.0, for example).
 
 ### Improved
 
+- The Host wakes its own threads less often. Measured with small Invokes called one after another,
+  it uses about a fifth less CPU time for each.
+
+- The Manager uses less CPU time for each request it gets through a Pod's address. Measured with
+  requests sent one after another to the Manager and its Host, without Kubernetes: about a fifth
+  less for a small request, and about 70% less for one whose 64 KiB body is sent back.
+
 - When a node shuts down, the Gateways now stop after k3s, as the other runv8 services do; they
   stopped before it.
 

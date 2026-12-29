@@ -76,10 +76,10 @@ func (m *Manager) writeTaskInvokeLocked(ctx context.Context, task *taskRecord, r
 // result into the record, and reads the list, which commits a receipt held
 // once invokes is 0 (row 5).
 func (m *Manager) applyInvokeCall(task *taskRecord, life *hostLife, sequence uint64, result hostpool.CallResult) invokeOutcome {
-	// An answer's result, most of which is its output, is decoded before the
-	// hold.
-	var invoked invokeDecoded
-	if result.Outcome == hostpool.CallAnswered && result.Response.Error == nil {
+	// An answer's result, most of which is its output, was decoded by the
+	// client that read it; one that was not is decoded here, before the hold.
+	invoked := invokeDecoded{decoded: result.Decoded}
+	if result.Outcome == hostpool.CallAnswered && result.Response.Error == nil && invoked.decoded == nil {
 		invoked.decoded, invoked.err = hostproto.DecodeResult(hostproto.MethodInvoke, result.Response.Result)
 	}
 	m.mu.Lock()
