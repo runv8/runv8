@@ -25,6 +25,7 @@ import (
 
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/criruntime"
 	"github.com/runv8/runv8/internal/placement"
 	"github.com/runv8/runv8/internal/rolerun"
 	"github.com/runv8/runv8/internal/stdio"
@@ -50,6 +51,13 @@ const (
 	outputExitGrace       = 100 * time.Millisecond
 	outputDrainBudget     = 2 * time.Second
 	outputBarrierCapacity = 64
+
+	// Creates whose abort's result is unknown are aborted again in passes over
+	// all of them (retryAborts). Before a pass the service waits abortRetryFirst,
+	// then twice as long each time, up to abortRetryMax: these bound the time
+	// between two passes, not how long a pass takes.
+	abortRetryFirst = time.Second
+	abortRetryMax   = time.Minute
 )
 
 type taskEntry struct {
@@ -57,13 +65,8 @@ type taskEntry struct {
 
 	key         api.TaskKey
 	fingerprint string
-	sink        *stdio.Sink // set before the entry is published, never reassigned
-	drops       *entryDrops // the entry's own breakdown of its drops
-	// unwritten records once what of the task's records no FIFO took.
-	unwritten sync.Once
-	// outputDone is made, under Service.mu, by the first finishTaskOutput and
-	// is closed when the outputs are finished.
-	outputDone                          chan struct{}
+	pid         int // the task PID the Create answered
+
 	diagTerminalState, diagTerminalWait bool
 }
 
@@ -75,23 +78,26 @@ type outputBarrier struct {
 	released chan struct{}
 }
 
+// createFlight is a pending Create. It outlasts its Create only while the
+// result of its abort is unknown, and retryAborts then asks again.
 type createFlight struct {
 	fingerprint string
 	sequence    uint64
-	running     bool
-	done        chan struct{}
 	err         error
 	uncertain   bool
+	infra       bool // the Create of the sandbox's infra task
 	entry       *taskEntry
-	sink        *stdio.Sink
-	waiters     int
-	createCalls int64 // under Service.mu, for this flight
 	abortCalls  int64 // under Service.mu, for AbortCreate on the same sequence
 }
 
 type taskTransition struct {
 	gate chan struct{}
 	refs int
+	ends int // noteTaskEnd's, under Service.mu
+	// arrived numbers the Creates, Deletes and Shutdowns of the ID as they take
+	// their reference, and gaveUp is the highest number of a Delete or Shutdown
+	// which ended still waiting for its turn. Both under Service.mu.
+	arrived, gaveUp int
 }
 
 type retirementBeginAttempt struct {
@@ -160,20 +166,32 @@ type Service struct {
 	createSubmitGate    chan struct{}
 	lastCreateSubmitted uint64 // highest fresh sequence offered to Manager
 	tasks               map[string]*taskEntry
-	byKey               map[api.TaskKey]*taskEntry
-	creates             map[string]*createFlight
-	taskLocks           map[string]*taskTransition
-	exitWatches         map[api.TaskKey]*exitWatch
-	retire              chan struct{}
-	retireOnce          sync.Once
-	retiring            bool
-	retirementDeadline  time.Time
-	retirementAttempt   *retirementBeginAttempt
-	createActive        int
-	createChange        chan struct{}
-	clientGone          chan struct{}
-	closeOnce           sync.Once
-	taskContacts        *managedTaskContacts
+	// outputs holds every task's output by key (taskOutput).
+	outputs            map[api.TaskKey]*taskOutput
+	creates            map[string]*createFlight
+	taskLocks          map[string]*taskTransition
+	exitWatches        map[api.TaskKey]*exitWatch
+	retire             chan struct{}
+	retireOnce         sync.Once
+	retiring           bool
+	retirementDeadline time.Time
+	retirementAttempt  *retirementBeginAttempt
+	createActive       int
+	createChange       chan struct{}
+	clientGone         chan struct{}
+	closeOnce          sync.Once
+	// closed: close has taken the registers; no output and no task is
+	// registered from then on.
+	closed bool
+	// abortRetries is nil unless retryAborts was started and has not ended for
+	// want of work; a send on it starts its delays again. The end of ctx, which
+	// ends retryAborts too, leaves it as it is.
+	abortRetries chan struct{}
+	// shutdownOwed: a Shutdown of the sandbox's ID left the retirement of the
+	// socket still to be begun. The runtime may not send it again: retryAborts
+	// carries it on once no task of the sandbox's ID is registered.
+	shutdownOwed bool
+	taskContacts *managedTaskContacts
 }
 
 var _ task.TaskService = (*Service)(nil)
@@ -227,7 +245,7 @@ func newManagedService(cfg TaskServiceConfig, run rolerun.Identity) (*Service, e
 		logSink:             logSink,
 		diag:                diagWriter,
 		tasks:               make(map[string]*taskEntry),
-		byKey:               make(map[api.TaskKey]*taskEntry),
+		outputs:             make(map[api.TaskKey]*taskOutput),
 		creates:             make(map[string]*createFlight),
 		taskLocks:           make(map[string]*taskTransition),
 		retire:              make(chan struct{}, 1),
@@ -360,11 +378,11 @@ func (s *Service) Create(ctx context.Context, request *task.CreateTaskRequest) (
 		return nil, s.refuseCreate(request.GetID(), "invalid_argument", status.Error(codes.InvalidArgument, "invalid stderr path"))
 	}
 	fingerprint := createFingerprint(bundleDir, loaded, kind, stdout, stderr, false)
-	joinedFlight, err := s.captureCreateFlight(request.GetID(), fingerprint)
+	joinedFlight, transition, arrival, ends, err := s.captureCreateFlight(request.GetID(), fingerprint)
 	if err != nil {
 		return nil, s.refuseCreate(request.GetID(), "already_exists", serviceError(err))
 	}
-	unlock, err := s.lockTaskTransition(ctx, request.GetID())
+	unlock, err := s.awaitTaskTransition(ctx, request.GetID(), transition, taskEnder{})
 	if err != nil {
 		// Only the caller's own end: its observation, not a decision.
 		return nil, serviceError(err)
@@ -380,44 +398,36 @@ func (s *Service) Create(ctx context.Context, request *task.CreateTaskRequest) (
 		admitted = true
 		var entry *taskEntry
 		if joinedFlight != nil {
-			var currentFlight *createFlight
-			var joinedErr error
-			refused := func() bool {
+			var failed error
+			var ended bool
+			func() {
 				s.mu.Lock()
 				defer s.mu.Unlock()
-				joinedErr = joinedFlight.err
-				if joinedFlight.err != nil && !joinedFlight.uncertain {
-					return true
+				if !joinedFlight.uncertain {
+					failed = joinedFlight.err
 				}
 				entry = joinedFlight.entry
-				currentFlight = s.creates[request.GetID()]
-				return false
+				ended = transition.ends != ends
 			}()
-			if refused {
-				return nil, serviceError(joinedErr)
+			switch {
+			case failed != nil:
+				return nil, serviceError(failed)
+			case entry == nil && ended:
+				// A Delete or Shutdown of the task came in between: the pending
+				// Create this request captured is not sent again.
+				return nil, serviceError(api.ErrFailedPrecondition)
 			}
-			if entry != nil && entry.fingerprint != fingerprint {
-				return nil, serviceError(api.ErrAlreadyExists)
-			}
-			if entry == nil && currentFlight != joinedFlight {
-				if joinedErr == nil {
-					joinedErr = api.ErrFailedPrecondition
-				}
-				return nil, serviceError(joinedErr)
-			}
+			// Else the Create is still to be made: its abort's result is
+			// unknown, or whoever confirmed it (retryAborts or another Create)
+			// changes nothing about this one.
 		}
 		if entry == nil {
-			entry, err = s.createTask(ctx, request.GetID(), bundleDir, bundleFD, bundleIdentity, loaded, kind, stdout, stderr, fingerprint)
+			entry, err = s.createTask(ctx, request.GetID(), transition, arrival, bundleDir, bundleFD, bundleIdentity, loaded, kind, stdout, stderr, fingerprint)
 		}
 		if err != nil {
 			return nil, serviceError(err)
 		}
-		snapshot, err := s.manager.State(ctx, entry.key)
-		if err != nil {
-			return nil, serviceError(err)
-		}
-		s.observeTaskState(snapshot.Key, statusForManager(snapshot.State))
-		return &task.CreateTaskResponse{Pid: uint32(max(snapshot.TaskPID, 0))}, nil
+		return &task.CreateTaskResponse{Pid: uint32(max(entry.pid, 0))}, nil
 	}()
 	if admitted {
 		s.endCreateAdmission()
@@ -426,19 +436,34 @@ func (s *Service) Create(ctx context.Context, request *task.CreateTaskRequest) (
 	return response, createErr
 }
 
-// captureCreateFlight records the transaction an exact public retry joins
-// before it can wait behind a Delete or Shutdown transition.
-func (s *Service) captureCreateFlight(taskID, fingerprint string) (*createFlight, error) {
+// captureCreateFlight records the pending Create, if there is one, that an exact
+// public retry joins before it can wait behind a Delete or Shutdown transition,
+// and in the same hold takes its reference to that transition, with the
+// Create's arrival number on it, and counts the Deletes and Shutdowns that have
+// passed under it. Only a retry that captured a pending Create is kept from
+// sending it again by one that passes before its turn: with none left to
+// capture, the same Create is a new one, in the ordinary order of a Create that
+// comes while a Delete runs and follows it.
+func (s *Service) captureCreateFlight(taskID, fingerprint string) (_ *createFlight, _ *taskTransition, arrival, ends int, _ error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	flight := s.creates[taskID]
-	if flight == nil {
-		return nil, nil
+	if flight != nil && flight.fingerprint != fingerprint {
+		return nil, nil, 0, 0, api.ErrAlreadyExists
 	}
-	if flight.fingerprint != fingerprint {
-		return nil, api.ErrAlreadyExists
+	transition, arrival := s.arriveTaskTransitionLocked(taskID)
+	return flight, transition, arrival, transition.ends, nil
+}
+
+// noteTaskEnd counts a Delete or Shutdown that holds the task's transition and
+// has confirmed there is no pending Create left: a Create that captured one
+// before does not send it again. A Create that captured none is not affected.
+func (s *Service) noteTaskEnd(taskID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if transition := s.taskLocks[taskID]; transition != nil {
+		transition.ends++
 	}
-	return flight, nil
 }
 
 func (s *Service) Start(ctx context.Context, request *task.StartRequest) (*task.StartResponse, error) {
@@ -455,28 +480,30 @@ func (s *Service) Start(ctx context.Context, request *task.StartRequest) (*task.
 	}
 	started, err := s.manager.State(ctx, snapshot.Key)
 	if err != nil {
+		// The task may have ended since, and another request be finishing its
+		// outputs: what it logged has to reach containerd before this failure.
+		wait, cancel := context.WithTimeout(ctx, s.outputGrace+s.outputDrainBudget)
+		defer cancel()
+		s.awaitTaskOutput(wait, snapshot.Key)
 		return nil, serviceError(err)
 	}
-	s.observeTaskState(started.Key, statusForManager(started.State))
+	s.seeSnapshot(started)
 	return &task.StartResponse{Pid: uint32(max(started.TaskPID, 0))}, nil
 }
 
 // endFailedStartOutput ends the outputs of a task whose failed Start left its
-// exit confirmed, and waits for that until ctx ends, and for no longer than
-// outputGrace+outputDrainBudget, the State it asks included. containerd closes
-// its ends of the outputs as soon as it gets the failure, without reading them
-// to their end, so what the task logged has to reach it before the answer.
+// exit confirmed, and waits for that, or for a finishing another request has
+// begun, until ctx ends, and for no longer than outputGrace+outputDrainBudget,
+// the State it asks included. containerd closes its ends of the outputs as soon
+// as it gets the failure, without reading them to their end, so what the task
+// logged has to reach it before the answer.
 func (s *Service) endFailedStartOutput(ctx context.Context, key api.TaskKey) {
 	ctx, cancel := context.WithTimeout(ctx, s.outputGrace+s.outputDrainBudget)
 	defer cancel()
-	snapshot, err := s.manager.State(ctx, key)
-	if err != nil || snapshot.Exit == nil || !snapshot.Exit.Confirmed {
-		return
+	if snapshot, err := s.manager.State(ctx, key); err == nil {
+		s.seeSnapshot(snapshot)
 	}
-	select {
-	case <-s.finishTaskOutput(key, snapshot.Exit):
-	case <-ctx.Done():
-	}
+	s.awaitTaskOutput(ctx, key)
 }
 
 func (s *Service) State(ctx context.Context, request *task.StateRequest) (*task.StateResponse, error) {
@@ -486,9 +513,6 @@ func (s *Service) State(ctx context.Context, request *task.StateRequest) (*task.
 	snapshot, err := s.lookup(ctx, request.GetID())
 	if err != nil {
 		return nil, serviceError(err)
-	}
-	if statusForManager(snapshot.State) == tasktypes.Status_STOPPED && snapshot.Exit != nil && snapshot.Exit.Confirmed {
-		s.finishTaskOutput(snapshot.Key, snapshot.Exit)
 	}
 	return stateResponse(snapshot), nil
 }
@@ -550,9 +574,7 @@ func (s *Service) Wait(ctx context.Context, request *task.WaitRequest) (*task.Wa
 	if !hasConfirmedExit(exit) {
 		return nil, status.Error(codes.Unavailable, "manager returned no confirmed terminal evidence")
 	}
-	// The outputs end after the exit, not at Delete: containerd waits for
-	// their EOF before it deletes the task. Wait does not wait for them.
-	s.finishTaskOutput(snapshot.Key, &exit)
+	// The watch has begun the end of the outputs; Wait does not wait for it.
 	return &task.WaitResponse{ExitStatus: uint32(max(int(exit.Code), 0)), ExitedAt: timestamppb.New(exit.ExitedAt)}, nil
 }
 
@@ -560,7 +582,7 @@ func (s *Service) Delete(ctx context.Context, request *task.DeleteRequest) (*tas
 	if request == nil || request.GetExecID() != "" {
 		return nil, status.Error(codes.InvalidArgument, "exec IDs are unsupported")
 	}
-	unlock, err := s.lockTaskTransition(ctx, request.GetID())
+	unlock, err := s.lockTaskTransition(ctx, request.GetID(), false)
 	if err != nil {
 		return nil, serviceError(err)
 	}
@@ -571,15 +593,16 @@ func (s *Service) Delete(ctx context.Context, request *task.DeleteRequest) (*tas
 		if err != nil {
 			return nil, serviceError(err)
 		}
-		snapshot, err := s.lookup(ctx, request.GetID())
-		if aborted && (errors.Is(err, api.ErrUnknownTask) || errors.Is(err, api.ErrTaskFinalized)) {
+		s.noteTaskEnd(request.GetID())
+		snapshot, err := s.lookupHeld(ctx, request.GetID())
+		if aborted && taskGone(err) {
 			return &task.DeleteResponse{}, nil
 		}
 		if err != nil {
 			return nil, serviceError(err)
 		}
 		key := snapshot.Key
-		if err := s.manager.Delete(ctx, key); err != nil {
+		if err := s.deleteHeld(ctx, snapshot); err != nil {
 			return nil, serviceError(err)
 		}
 		// The exit carries the number of the task's last record, and the outputs
@@ -587,6 +610,7 @@ func (s *Service) Delete(ctx context.Context, request *task.DeleteRequest) (*tas
 		exit := snapshot.Exit
 		snapshot, err = s.manager.State(ctx, key)
 		if err == nil {
+			s.seeSnapshot(snapshot)
 			exit = snapshot.Exit
 		}
 		s.closeTaskSink(ctx, key, exit)
@@ -608,54 +632,132 @@ func (s *Service) Shutdown(ctx context.Context, request *task.ShutdownRequest) (
 	if request == nil {
 		return &emptypb.Empty{}, nil
 	}
-	unlock, err := s.lockTaskTransition(ctx, request.GetID())
+	unlock, err := s.lockTaskTransition(ctx, request.GetID(), true)
 	if err != nil {
 		return nil, serviceError(err)
 	}
 	// The release of the task's transition takes s.mu: it runs only after a
 	// normal return, so a panic under s.mu ends the process.
-	response, err := func() (*emptypb.Empty, error) {
-		if _, err := s.abortOrIgnorePending(ctx, request.GetID()); err != nil {
-			return nil, serviceError(err)
-		}
-		snapshot, err := s.lookup(ctx, request.GetID())
-		if errors.Is(err, api.ErrUnknownTask) || errors.Is(err, api.ErrTaskFinalized) {
-			if retireErr := s.reconcileOwnSocketRetirement(ctx); retireErr != nil {
-				if errors.Is(retireErr, api.ErrFailedPrecondition) || errors.Is(retireErr, api.ErrUnknownTask) {
-					return &emptypb.Empty{}, nil
-				}
-				return nil, serviceError(retireErr)
-			}
-			return &emptypb.Empty{}, nil
-		}
-		if err != nil {
-			return nil, serviceError(err)
-		}
-		if err := s.manager.Delete(ctx, snapshot.Key); err != nil {
-			return nil, serviceError(err)
-		}
-		// As in Delete, for the last number; read before the task is finalized.
-		exit := snapshot.Exit
-		if exit == nil || !exit.Confirmed {
-			if deleted, err := s.manager.State(ctx, snapshot.Key); err == nil {
-				exit = deleted.Exit
-			}
-		}
-		// The task is deleted: its outputs end also when it is not finalized.
-		err = s.manager.FinalizeTask(ctx, snapshot.Key)
-		s.closeTaskSink(ctx, snapshot.Key, exit)
-		if err != nil {
-			return nil, serviceError(err)
-		}
-		if snapshot.TaskKind == api.TaskInfra {
-			if err := s.reconcileOwnSocketRetirement(ctx); err != nil {
-				return nil, serviceError(err)
-			}
-		}
-		return &emptypb.Empty{}, nil
-	}()
+	err = s.shutdownHeld(ctx, request.GetID())
+	s.mu.Lock()
+	s.oweShutdownLocked(request.GetID())
+	s.mu.Unlock()
 	unlock()
-	return response, err
+	if err != nil {
+		return nil, err
+	}
+	return &emptypb.Empty{}, nil
+}
+
+// shutdownHeld is Shutdown under the task's transition.
+func (s *Service) shutdownHeld(ctx context.Context, taskID string) error {
+	if _, err := s.abortOrIgnorePending(ctx, taskID); err != nil {
+		return serviceError(err)
+	}
+	s.noteTaskEnd(taskID)
+	snapshot, err := s.lookupHeld(ctx, taskID)
+	if taskGone(err) {
+		if retireErr := s.reconcileOwnSocketRetirement(ctx); retireErr != nil {
+			if errors.Is(retireErr, api.ErrFailedPrecondition) || errors.Is(retireErr, api.ErrUnknownTask) {
+				return nil
+			}
+			return serviceError(retireErr)
+		}
+		return nil
+	}
+	if err != nil {
+		return serviceError(err)
+	}
+	if err := s.deleteHeld(ctx, snapshot); err != nil {
+		return serviceError(err)
+	}
+	// As in Delete, for the last number; read before the task is finalized.
+	exit := snapshot.Exit
+	if exit == nil || !exit.Confirmed {
+		if deleted, err := s.manager.State(ctx, snapshot.Key); err == nil {
+			s.seeSnapshot(deleted)
+			exit = deleted.Exit
+		}
+	}
+	// The task is deleted: its outputs end also when it is not finalized.
+	err = s.manager.FinalizeTask(ctx, snapshot.Key)
+	s.closeTaskSink(ctx, snapshot.Key, exit)
+	if err != nil {
+		return serviceError(err)
+	}
+	if snapshot.TaskKind != api.TaskInfra {
+		return nil
+	}
+	if err := s.reconcileOwnSocketRetirement(ctx); err != nil {
+		return serviceError(err)
+	}
+	return nil
+}
+
+// oweShutdownLocked has retryAborts carry on a Shutdown of the sandbox's ID that
+// left the retirement still to be begun. While the sandbox's task is registered
+// it is only noted: what ends that task is still to come from the runtime.
+func (s *Service) oweShutdownLocked(taskID string) {
+	if taskID == s.sandboxID && !s.shutdownOwed && !s.closed && !s.retirementSettledLocked() {
+		s.shutdownOwed = true
+		if s.shutdownDueLocked() {
+			s.startRetriesLocked(true)
+		}
+	}
+}
+
+// shutdownDueLocked reports an owed Shutdown which can be carried on now.
+func (s *Service) shutdownDueLocked() bool {
+	return s.shutdownOwed && s.tasks[s.sandboxID] == nil
+}
+
+// unregisterLocked drops the task's registration; an owed Shutdown which waited
+// for the sandbox's task to go is carried on from here.
+func (s *Service) unregisterLocked(taskID string) {
+	delete(s.tasks, taskID)
+	if taskID == s.sandboxID && s.shutdownDueLocked() {
+		s.startRetriesLocked(true)
+	}
+}
+
+// retryShutdown carries on the owed Shutdown. As retryAbort, it takes the
+// task's transition only if it is free; while a Create of the sandbox's task is
+// pending it leaves the pass to retryAbort, and while a Begin of the retirement
+// is unanswered it waits for that answer.
+func (s *Service) retryShutdown() {
+	s.mu.Lock()
+	if !s.shutdownDueLocked() || s.retirementAttempt != nil {
+		s.mu.Unlock()
+		return
+	}
+	var release func()
+	if s.creates[s.sandboxID] == nil {
+		release = s.takeFreeTransitionLocked(s.sandboxID)
+	}
+	s.mu.Unlock()
+	if release == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, cleanupContextBudget)
+	_ = s.shutdownHeld(ctx, s.sandboxID)
+	cancel()
+	release()
+}
+
+// retirementSettledLocked reports a Begin of the socket's retirement which has
+// been answered and whose attempt stays, the answer a success or unknown:
+// whoever asks again joins it, so no Shutdown is owed. A definite refusal takes
+// its attempt away.
+func (s *Service) retirementSettledLocked() bool {
+	if s.retirementAttempt == nil {
+		return false
+	}
+	select {
+	case <-s.retirementAttempt.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Service) reconcileOwnSocketRetirement(ctx context.Context) error {
@@ -708,12 +810,12 @@ func (s *Service) reconcileOwnSocketRetirement(ctx context.Context) error {
 }
 
 func (s *Service) waitRetirementBegin(ctx context.Context, attempt *retirementBeginAttempt) error {
-	if err := retirementWaitEnded(ctx); err != nil {
+	if err := requestEnded(ctx); err != nil {
 		return err
 	}
 	select {
 	case <-attempt.done:
-		if err := retirementWaitEnded(ctx); err != nil {
+		if err := requestEnded(ctx); err != nil {
 			return err
 		}
 		if attempt.err == nil {
@@ -736,11 +838,13 @@ func (s *Service) waitRetirementBegin(ctx context.Context, attempt *retirementBe
 		}
 		return attempt.err
 	case <-ctx.Done():
-		return retirementWaitEnded(ctx)
+		return requestEnded(ctx)
 	}
 }
 
-func retirementWaitEnded(ctx context.Context) error {
+// requestEnded is why ctx's request is over, nil while it is not: its deadline
+// is read from the clock, as ctx's own timer can fire after it.
+func requestEnded(ctx context.Context) error {
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 		return context.DeadlineExceeded
 	}
@@ -778,6 +882,9 @@ func (s *Service) observeRetirementBegin(attempt *retirementBeginAttempt, retain
 	}
 	attempt.err = result.Err
 	close(attempt.done)
+	if s.retirementSettledLocked() {
+		s.shutdownOwed = false
+	}
 	s.mu.Unlock()
 	if result.Err == nil && live {
 		s.scheduleRetirement()
@@ -820,9 +927,9 @@ func (s *Service) lockRetirementBegin(parent context.Context) (retirementHold, e
 	select {
 	case gate <- struct{}{}:
 	case <-parent.Done():
-		return retirementHold{}, parent.Err()
+		return retirementHold{}, requestEnded(parent)
 	}
-	if err := retirementWaitEnded(parent); err != nil {
+	if err := requestEnded(parent); err != nil {
 		<-gate
 		return retirementHold{}, err
 	}
@@ -904,7 +1011,7 @@ func (s *Service) lookup(ctx context.Context, taskID string) (api.Snapshot, erro
 	}
 	snapshot, err := s.manager.LookupTask(ctx, taskID)
 	if err == nil {
-		s.observeTaskState(snapshot.Key, statusForManager(snapshot.State))
+		s.seeSnapshot(snapshot)
 	}
 	return snapshot, err
 }
@@ -912,14 +1019,51 @@ func (s *Service) lookup(ctx context.Context, taskID string) (api.Snapshot, erro
 func (s *Service) beginCreateAdmission() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.retiring {
+	if s.retiring || s.closed {
 		return api.ErrFailedPrecondition
 	}
 	s.createActive++
 	return nil
 }
 
-func (s *Service) lockTaskTransition(ctx context.Context, taskID string) (func(), error) {
+// taskGone reports an answer of the Manager that it has no such task any more.
+func taskGone(err error) bool {
+	return errors.Is(err, api.ErrUnknownTask) || errors.Is(err, api.ErrTaskFinalized)
+}
+
+// lookupHeld is lookup under the task's transition. A registered task that the
+// Manager no longer knows is forgotten: no Create registered another since.
+func (s *Service) lookupHeld(ctx context.Context, taskID string) (api.Snapshot, error) {
+	snapshot, err := s.lookup(ctx, taskID)
+	if taskGone(err) {
+		s.mu.Lock()
+		entry := s.tasks[taskID]
+		s.mu.Unlock()
+		if entry != nil {
+			s.closeTaskSink(ctx, entry.key, nil)
+		}
+	}
+	return snapshot, err
+}
+
+// deleteHeld has the Manager delete the task of snapshot, under the task's
+// transition. One that is gone since the snapshot is forgotten here too.
+func (s *Service) deleteHeld(ctx context.Context, snapshot api.Snapshot) error {
+	err := s.manager.Delete(ctx, snapshot.Key)
+	if taskGone(err) {
+		s.closeTaskSink(ctx, snapshot.Key, snapshot.Exit)
+	}
+	return err
+}
+
+// taskEnder is a Delete or Shutdown that takes a task's transition: its arrival
+// number, and whether it is a Shutdown. The zero value is any other request.
+type taskEnder struct {
+	arrival  int
+	shutdown bool
+}
+
+func (s *Service) lockTaskTransition(ctx context.Context, taskID string, shutdown bool) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -927,6 +1071,22 @@ func (s *Service) lockTaskTransition(ctx context.Context, taskID string) (func()
 		return func() {}, nil
 	}
 	s.mu.Lock()
+	transition, arrival := s.arriveTaskTransitionLocked(taskID)
+	s.mu.Unlock()
+	return s.awaitTaskTransition(ctx, taskID, transition, taskEnder{arrival: arrival, shutdown: shutdown})
+}
+
+// arriveTaskTransitionLocked takes a request's reference to the task's
+// transition and numbers the requests in the order they take it, which need not
+// be the order their calls were received in.
+func (s *Service) arriveTaskTransitionLocked(taskID string) (*taskTransition, int) {
+	transition := s.referTaskTransitionLocked(taskID)
+	transition.arrived++
+	return transition, transition.arrived
+}
+
+// referTaskTransitionLocked takes a reference to the task's transition.
+func (s *Service) referTaskTransitionLocked(taskID string) *taskTransition {
 	if s.taskLocks == nil {
 		s.taskLocks = make(map[string]*taskTransition)
 	}
@@ -936,36 +1096,44 @@ func (s *Service) lockTaskTransition(ctx context.Context, taskID string) (func()
 		s.taskLocks[taskID] = transition
 	}
 	transition.refs++
-	s.mu.Unlock()
+	return transition
+}
+
+// awaitTaskTransition takes the transition the caller has a reference to, until
+// ctx ends. It returns its release, which gives up the reference; on an error
+// the reference is already given up, and that ender had no turn is recorded.
+func (s *Service) awaitTaskTransition(ctx context.Context, taskID string, transition *taskTransition, ender taskEnder) (func(), error) {
 	select {
 	case transition.gate <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			<-transition.gate
-			s.releaseTaskTransition(taskID, transition)
-			return nil, err
-		}
 	default:
 		select {
 		case transition.gate <- struct{}{}:
-			if err := ctx.Err(); err != nil {
-				<-transition.gate
-				s.releaseTaskTransition(taskID, transition)
-				return nil, err
-			}
 		case <-ctx.Done():
-			s.releaseTaskTransition(taskID, transition)
-			return nil, ctx.Err()
+			s.releaseTaskTransition(taskID, transition, ender)
+			return nil, requestEnded(ctx)
 		}
+	}
+	if requestEnded(ctx) != nil {
+		// Recorded before the gate is free: a Create waiting for it sees it.
+		s.releaseTaskTransition(taskID, transition, ender)
+		<-transition.gate
+		return nil, requestEnded(ctx)
 	}
 	return func() {
 		<-transition.gate
-		s.releaseTaskTransition(taskID, transition)
+		s.releaseTaskTransition(taskID, transition, taskEnder{})
 	}, nil
 }
 
-func (s *Service) releaseTaskTransition(taskID string, transition *taskTransition) {
+// releaseTaskTransition gives up a reference and, in the same hold, records the
+// gaveUp that ended without its turn: no Create registers between the two.
+func (s *Service) releaseTaskTransition(taskID string, transition *taskTransition, gaveUp taskEnder) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	transition.gaveUp = max(transition.gaveUp, gaveUp.arrival)
+	if gaveUp.shutdown {
+		s.oweShutdownLocked(taskID)
+	}
 	transition.refs--
 	if transition.refs == 0 && s.taskLocks[taskID] == transition {
 		delete(s.taskLocks, taskID)
@@ -990,13 +1158,13 @@ func (s *Service) beginRetirement(ctx context.Context) error {
 	waitCtx, cancel := boundedContext(ctx, cleanupContextBudget)
 	defer cancel()
 	for {
-		if err := retirementWaitEnded(waitCtx); err != nil {
+		if err := requestEnded(waitCtx); err != nil {
 			return err
 		}
 		s.mu.Lock()
 		idle := s.createActive == 0
 		s.mu.Unlock()
-		if err := retirementWaitEnded(waitCtx); err != nil {
+		if err := requestEnded(waitCtx); err != nil {
 			return err
 		}
 		if idle {
@@ -1005,20 +1173,32 @@ func (s *Service) beginRetirement(ctx context.Context) error {
 		select {
 		case <-s.createChange:
 		case <-waitCtx.Done():
-			return waitCtx.Err()
+			return requestEnded(waitCtx)
 		}
 	}
 }
 
-func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bundleFD *os.File, bundleIdentity bundleDirectoryIdentity, loaded bundle.Bundle, kind api.TaskKind, stdout, stderr, fingerprint string) (*taskEntry, error) {
+// createTask is called with the task's transition held; arrival is the Create's
+// number on it.
+func (s *Service) createTask(ctx context.Context, taskID string, transition *taskTransition, arrival int, bundleDir string, bundleFD *os.File, bundleIdentity bundleDirectoryIdentity, loaded bundle.Bundle, kind api.TaskKind, stdout, stderr, fingerprint string) (*taskEntry, error) {
 	s.mu.Lock()
 	if existing := s.tasks[taskID]; existing != nil {
-		if existing.fingerprint != fingerprint {
-			s.mu.Unlock()
-			return nil, api.ErrAlreadyExists
-		}
 		s.mu.Unlock()
-		return existing, nil
+		// The Manager can have deleted the task without this service being
+		// told: it is asked, and a task it no longer has is forgotten.
+		snapshot, err := s.manager.State(ctx, existing.key)
+		if err != nil && !taskGone(err) {
+			return nil, err
+		}
+		if err == nil && snapshot.State != api.StateDeleted {
+			s.seeSnapshot(snapshot)
+			if existing.fingerprint != fingerprint {
+				return nil, api.ErrAlreadyExists
+			}
+			return existing, nil
+		}
+		s.closeTaskSink(ctx, existing.key, snapshot.Exit)
+		s.mu.Lock()
 	}
 	flight := s.creates[taskID]
 	if flight != nil {
@@ -1026,45 +1206,27 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 			s.mu.Unlock()
 			return nil, api.ErrAlreadyExists
 		}
-		if flight.running {
-			flight.waiters++
-			done := flight.done
-			s.mu.Unlock()
-			select {
-			case <-done:
-			case <-ctx.Done():
-				s.releaseCreateWaiter(flight)
-				return nil, ctx.Err()
-			}
-			s.mu.Lock()
-			flight.waiters--
-			if entry := s.tasks[taskID]; entry != nil && entry.fingerprint == fingerprint {
-				s.mu.Unlock()
-				return entry, nil
-			}
-			flight = s.creates[taskID]
-			if flight == nil {
-				s.mu.Unlock()
-				return nil, api.ErrFailedPrecondition
-			}
-			if flight.err != nil {
-				err := flight.err
-				s.mu.Unlock()
-				return nil, err
-			}
-			s.mu.Unlock()
-			return nil, api.ErrFailedPrecondition
+		// The caller holds the task's transition, so this flight is one whose
+		// abort's result is unknown. A Create whose AbortCreate was sent is
+		// never sent again under its sequence: the abort is confirmed first,
+		// and the retry is a new Create.
+		s.mu.Unlock()
+		if _, err := s.abortOrIgnorePending(ctx, taskID); err != nil {
+			return nil, err
 		}
-		if flight.uncertain {
-			// A Create whose AbortCreate was sent is never sent again under
-			// its sequence: the abort is confirmed first, and the retry is a
-			// new Create.
-			s.mu.Unlock()
-			if _, err := s.abortOrIgnorePending(ctx, taskID); err != nil {
-				return nil, err
-			}
-			s.mu.Lock()
-		}
+		s.mu.Lock()
+	}
+	if err := requestEnded(ctx); err != nil {
+		// The request can have ended above. No flight is put there for it: its
+		// failure would be the answer of a Create which joins it.
+		s.mu.Unlock()
+		return nil, err
+	}
+	if s.closed {
+		// close has taken the registers: no flight is put there after it.
+		s.mu.Unlock()
+		s.recordCreateRefusal(taskID, 0, "stopped", api.StageAdmission)
+		return nil, api.ErrFailedPrecondition
 	}
 	if s.sequence == ^uint64(0) {
 		s.mu.Unlock()
@@ -1072,19 +1234,24 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 		return nil, api.ErrResourceExhausted
 	}
 	s.sequence++
-	flight = &createFlight{fingerprint: fingerprint, sequence: s.sequence}
+	flight = &createFlight{fingerprint: fingerprint, sequence: s.sequence, infra: kind == api.TaskInfra}
 	s.creates[taskID] = flight
-	flight.running = true
-	flight.done = make(chan struct{})
 	if s.createSubmitGate == nil {
 		s.createSubmitGate = make(chan struct{}, 1)
 	}
 	submitGate := s.createSubmitGate
 	sequence := flight.sequence
-	var sink *stdio.Sink
 	s.mu.Unlock()
 
+	var sink *stdio.Sink
 	if stdout != "" || stderr != "" {
+		// An earlier task of this ID can have written to the same FIFOs: they
+		// are opened again once its output has ended, or two writers would share
+		// them.
+		if err := s.awaitEarlierOutputs(ctx, taskID); err != nil {
+			s.finishCreate(taskID, flight, nil, err, false)
+			return nil, err
+		}
 		var err error
 		sink, err = stdio.Open(s.ctx, stdio.Paths{Root: s.stdioRoot(stdout, stderr), Stdout: stdout, Stderr: stderr})
 		if err != nil {
@@ -1092,10 +1259,8 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 			s.finishCreate(taskID, flight, nil, err, false)
 			return nil, err
 		}
-		s.mu.Lock()
-		flight.sink = sink
-		s.mu.Unlock()
 	}
+	out := newTaskOutput(sink)
 	identity := api.BundleIdentity{
 		Directory: api.BundleFileIdentity(loaded.Identity.Directory),
 		Config:    api.BundleFileIdentity(loaded.Identity.Config), ConfigSHA256: loaded.Identity.ConfigSHA256,
@@ -1119,7 +1284,7 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 		request.Env = loaded.Environment()
 	}
 	callCtx, cancel := boundedContext(ctx, maxRPCContext)
-	var generation api.Generation
+	var created api.Created
 	needsAbort := false
 	// localRefusal is the reason of a failure that is this service's own
 	// decision, before the Manager was asked (a Manager refusal is the
@@ -1138,6 +1303,25 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 			return err
 		}
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			localRefusal = "stopped"
+			return api.ErrFailedPrecondition
+		}
+		// Already given up (see the registration below): a task sent now would
+		// only be aborted, and an infra task's end takes the sandbox with it.
+		if transition.gaveUp > arrival {
+			s.mu.Unlock()
+			localRefusal = "create_aborted"
+			return api.ErrFailedPrecondition
+		}
+		// Asked in the hold of the gate, which the infra task's Create holds
+		// while the Manager decides it.
+		if s.infraUnsettledLocked(flight) {
+			s.mu.Unlock()
+			localRefusal = "not_ready"
+			return status.Error(codes.Unavailable, "runv8: the sandbox's task is not registered yet; a retry can succeed")
+		}
 		if sequence < s.lastCreateSubmitted {
 			if s.sequence == ^uint64(0) {
 				s.mu.Unlock()
@@ -1149,18 +1333,13 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 			flight.sequence = sequence
 		}
 		s.lastCreateSubmitted = sequence
+		// From here the task may exist and write records or end: its output is
+		// found by the key it will have.
+		s.outputs[s.outputKey(taskID, sequence)] = out
 		s.mu.Unlock()
 		request.CreateSequence = sequence
-		attemptCtx := callCtx
-		if s.diag != nil {
-			s.mu.Lock()
-			flight.createCalls++
-			attempt := flight.createCalls
-			s.mu.Unlock()
-			attemptCtx = context.WithValue(callCtx, managerRPCAttemptKey{}, attempt)
-		}
 		var err error
-		generation, err = s.manager.Create(attemptCtx, request)
+		created, err = s.manager.Create(callCtx, request)
 		// Once submitted, a failed Create may have been recorded.
 		needsAbort = true
 		return err
@@ -1168,13 +1347,10 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 	cancel()
 	if createErr != nil {
 		if !needsAbort {
-			if sink != nil {
-				s.closeFlightSink(flight)
-			}
 			if localRefusal != "" {
 				s.recordCreateRefusal(taskID, sequence, localRefusal, api.StageDispatch)
 			}
-			s.finishCreate(taskID, flight, nil, createErr, false)
+			s.finishCreate(taskID, flight, out, createErr, false)
 			return nil, createErr
 		}
 		cleanupCtx, cleanupCancel := context.WithTimeout(withTaskHandler(context.Background(), ctx), cleanupContextBudget)
@@ -1193,23 +1369,17 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 			joined := errors.Join(createErr, fmt.Errorf("abort original Create sequence %d: %w", sequence, cleanupErr))
 			uncertain := api.NewRefusal(api.ReasonCleanupUncertain, api.StageCleanup, joined)
 			s.recordCreateRefusal(taskID, sequence, api.ReasonCleanupUncertain, api.StageCleanup)
-			s.finishCreate(taskID, flight, nil, uncertain, true)
+			s.finishCreate(taskID, flight, out, uncertain, true)
 			return nil, uncertain
 		}
-		if sink != nil {
-			s.closeFlightSink(flight)
-		}
-		s.finishCreate(taskID, flight, nil, createErr, false)
+		s.finishCreate(taskID, flight, out, createErr, false)
 		return nil, createErr
 	}
-	key := api.TaskKey{TaskID: taskID, Generation: generation}
-	if err := key.Validate(); err != nil {
+	key := api.TaskKey{TaskID: taskID, Generation: created.Generation}
+	if key != s.outputKey(taskID, sequence) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(withTaskHandler(context.Background(), ctx), cleanupContextBudget)
 		cleanupErr := s.abortCreate(cleanupCtx, taskID, flight)
 		cleanupCancel()
-		if cleanupErr == nil && sink != nil {
-			s.closeFlightSink(flight)
-		}
 		// The Manager's answer is not a valid generation: this service's own
 		// decision, protocol_error once its cleanup is resolved.
 		refused := api.NewRefusal(api.ReasonProtocolError, api.StageCommit, errors.Join(api.ErrProtocol, cleanupErr))
@@ -1217,65 +1387,222 @@ func (s *Service) createTask(ctx context.Context, taskID, bundleDir string, bund
 			refused = api.NewRefusal(api.ReasonCleanupUncertain, api.StageCleanup, refused)
 		}
 		s.recordCreateRefusal(taskID, sequence, refused.Reason, refused.Stage)
-		s.finishCreate(taskID, flight, nil, refused, cleanupErr != nil)
+		s.finishCreate(taskID, flight, out, refused, cleanupErr != nil)
 		return nil, refused
 	}
-	entry := &taskEntry{key: key, observedState: tasktypes.Status_CREATED, fingerprint: fingerprint, sink: sink, drops: &entryDrops{}}
-	if err := publishAddressPinned(bundleFD, bundleDir, bundleIdentity, ttrpcAddress(s.address)); err != nil {
-		cleanupCtx, cleanupCancel := context.WithTimeout(withTaskHandler(context.Background(), ctx), cleanupContextBudget)
-		cleanupErr := s.abortCreate(cleanupCtx, taskID, flight)
-		cleanupCancel()
-		if cleanupErr == nil && sink != nil {
-			s.closeFlightSink(flight)
+	entry := &taskEntry{key: key, observedState: tasktypes.Status_CREATED, fingerprint: fingerprint, pid: created.TaskPID}
+	err := publishAddressPinned(bundleFD, bundleDir, bundleIdentity, ttrpcAddress(s.address))
+	reason := "publish_failed"
+	if err == nil {
+		// The Service can have closed meanwhile, and the runtime can have given
+		// this Create up: both are read in the hold that registers the task.
+		s.mu.Lock()
+		given := requestEnded(ctx)
+		if given == nil && transition.gaveUp > arrival {
+			// A Delete or Shutdown which came after this Create ended before its
+			// turn: nothing says that the runtime sends it again.
+			given = api.ErrFailedPrecondition
 		}
-		// Publishing the address failed: this service's own decision, a
-		// fixed internal answer (the error stays behind it) once the cleanup
-		// is resolved.
-		refused := api.NewRefusal(api.ReasonInternalError, api.StageCommit, errors.Join(err, cleanupErr))
-		reason := "publish_failed"
-		if cleanupErr != nil {
-			refused = api.NewRefusal(api.ReasonCleanupUncertain, api.StageCleanup, refused)
-			reason = api.ReasonCleanupUncertain
+		switch {
+		case s.closed:
+			reason, err = "stopped", api.ErrFailedPrecondition
+		case given != nil:
+			reason, err = "create_aborted", given
+		default:
+			// Only an exit seen while the Create was pending has begun its output's end.
+			if out.ending {
+				entry.observedState = tasktypes.Status_STOPPED
+			}
+			s.tasks[taskID] = entry
+			if taskID == s.sandboxID {
+				// What ends this task is still to come from the runtime.
+				s.shutdownOwed = false
+			}
+			delete(s.creates, taskID)
+			flight.entry, flight.err, flight.uncertain = entry, nil, false
+			s.mu.Unlock()
+			return entry, nil
 		}
-		s.recordCreateRefusal(taskID, sequence, reason, refused.Stage)
-		s.finishCreate(taskID, flight, nil, refused, cleanupErr != nil)
-		return nil, refused
-	}
-	s.mu.Lock()
-	if s.creates[taskID] != flight || !flight.running {
 		s.mu.Unlock()
-		s.recordCreateRefusal(taskID, sequence, "internal_error", api.StageCommit)
-		return nil, api.ErrFailedPrecondition
 	}
-	flight.sink = nil // ownership moves to taskEntry while holding s.mu
-	s.tasks[taskID] = entry
-	s.byKey[key] = entry
-	delete(s.creates, taskID)
-	flight.entry, flight.err, flight.uncertain, flight.running = entry, nil, false, false
-	close(flight.done)
-	s.mu.Unlock()
-	return entry, nil
+	cleanupCtx, cleanupCancel := context.WithTimeout(withTaskHandler(context.Background(), ctx), cleanupContextBudget)
+	cleanupErr := s.abortCreate(cleanupCtx, taskID, flight)
+	cleanupCancel()
+	// Only a failed publication is answered as an internal error: a closed
+	// Service and a Create given up answer with their own cause.
+	var refused error = api.NewRefusal(api.ReasonInternalError, api.StageCommit, errors.Join(err, cleanupErr))
+	if reason != "publish_failed" {
+		refused = errors.Join(err, cleanupErr)
+	}
+	stage := api.StageCommit
+	if cleanupErr != nil {
+		refused = api.NewRefusal(api.ReasonCleanupUncertain, api.StageCleanup, refused)
+		reason, stage = api.ReasonCleanupUncertain, api.StageCleanup
+	}
+	s.recordCreateRefusal(taskID, sequence, reason, stage)
+	s.finishCreate(taskID, flight, out, refused, cleanupErr != nil)
+	return nil, refused
 }
 
-func (s *Service) releaseCreateWaiter(flight *createFlight) {
-	s.mu.Lock()
-	if flight.waiters > 0 {
-		flight.waiters--
+// infraUnsettledLocked reports that the Create of the sandbox's infra task,
+// other than flight's own, has neither registered its task nor had its abort
+// confirmed. A task created beside it would keep the Manager from retiring the
+// infra task, should that Create fail.
+func (s *Service) infraUnsettledLocked(flight *createFlight) bool {
+	for _, other := range s.creates {
+		if other != flight && other.infra {
+			return true
+		}
 	}
-	s.mu.Unlock()
+	return false
 }
 
-func (s *Service) finishCreate(taskID string, flight *createFlight, entry *taskEntry, err error, uncertain bool) {
+// finishCreate ends a Create that registered no task, and releases its output,
+// unless the result of its abort is unknown: the task may still run, so the
+// flight and the output stay until a later abort is confirmed or the service
+// closes. out is nil if the FIFOs did not open.
+func (s *Service) finishCreate(taskID string, flight *createFlight, out *taskOutput, err error, uncertain bool) {
+	if !uncertain {
+		s.releaseOutput(s.outputKey(taskID, flight.sequence), out)
+	}
 	s.mu.Lock()
-	flight.entry, flight.err, flight.uncertain, flight.running = entry, err, uncertain, false
-	close(flight.done)
+	flight.err, flight.uncertain = err, uncertain
 	if !uncertain && s.creates[taskID] == flight {
 		delete(s.creates, taskID)
 	}
+	if uncertain && !s.closed {
+		// The delays grew for flights that are settled: not this one's.
+		s.startRetriesLocked(!s.otherUncertainLocked(flight))
+	}
 	s.mu.Unlock()
 }
 
-// AbortCreate can be retried by Delete or Shutdown on the same flight.
+// startRetriesLocked starts retryAborts, or, with again, has the running one
+// start its delays again.
+func (s *Service) startRetriesLocked(again bool) {
+	if s.abortRetries == nil {
+		s.abortRetries = make(chan struct{}, 1)
+		go s.retryAborts(s.abortRetries)
+	} else if again {
+		select {
+		case s.abortRetries <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// otherUncertainLocked reports a Create other than flight's whose abort's
+// result is unknown.
+func (s *Service) otherUncertainLocked(flight *createFlight) bool {
+	for _, other := range s.creates {
+		if other != flight && other.uncertain {
+			return true
+		}
+	}
+	return false
+}
+
+// retryAborts aborts again every Create whose abort's result is unknown, and
+// then carries on an owed Shutdown, in passes, until there is neither such a
+// Create nor a Shutdown that can be carried on now, or the service closes. It
+// is one goroutine for the service. The delay before a pass doubles
+// (abortRetryFirst, abortRetryMax) and starts again when a send on again asks,
+// or once nothing the last pass took is left. A pass waits for no task's
+// transition: a task that a request holds is left to a later pass.
+func (s *Service) retryAborts(again <-chan struct{}) {
+	delay := abortRetryFirst
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-again:
+			delay = abortRetryFirst
+			continue
+		case <-time.After(delay):
+		}
+		taken := make(map[*createFlight]string)
+		s.mu.Lock()
+		select {
+		case <-again:
+			// Asked as the timer fired: that flight waits its delay all the same.
+			s.mu.Unlock()
+			delay = abortRetryFirst
+			continue
+		default:
+		}
+		for taskID, flight := range s.creates {
+			if flight.uncertain {
+				taken[flight] = taskID
+			}
+		}
+		owed := s.shutdownDueLocked()
+		s.mu.Unlock()
+		for flight, taskID := range taken {
+			if s.ctx.Err() != nil {
+				return
+			}
+			s.retryAbort(taskID, flight)
+		}
+		s.retryShutdown()
+		left, old := false, false
+		s.mu.Lock()
+		if s.shutdownDueLocked() {
+			left, old = true, owed
+		}
+		for _, flight := range s.creates {
+			if flight.uncertain {
+				_, was := taken[flight]
+				left, old = true, old || was
+			}
+		}
+		if !left {
+			s.abortRetries = nil
+		}
+		s.mu.Unlock()
+		if !left {
+			return
+		}
+		delay = min(2*delay, abortRetryMax)
+		if !old {
+			delay = abortRetryFirst
+		}
+	}
+}
+
+// retryAbort aborts flight again, if it is still the pending Create of its task
+// and no request has the task's transition or waits for it.
+func (s *Service) retryAbort(taskID string, flight *createFlight) {
+	s.mu.Lock()
+	if s.creates[taskID] != flight || !flight.uncertain {
+		s.mu.Unlock()
+		return
+	}
+	release := s.takeFreeTransitionLocked(taskID)
+	s.mu.Unlock()
+	if release == nil {
+		return
+	}
+	_, _ = s.abortOrIgnorePending(s.ctx, taskID)
+	release()
+}
+
+// takeFreeTransitionLocked takes the task's transition if no request has it or
+// waits for it, and returns its release, which is called with s.mu released;
+// nil otherwise.
+func (s *Service) takeFreeTransitionLocked(taskID string) func() {
+	if s.taskLocks[taskID] != nil {
+		return nil
+	}
+	transition := s.referTaskTransitionLocked(taskID)
+	transition.gate <- struct{}{} // made here, so free
+	return func() {
+		<-transition.gate
+		s.releaseTaskTransition(taskID, transition, taskEnder{})
+	}
+}
+
+// The abort of a pending Create is asked again on the same flight: by Delete,
+// Shutdown, a Create of the same ID and retryAborts.
 func (s *Service) abortCreate(ctx context.Context, taskID string, flight *createFlight) error {
 	attemptCtx := ctx
 	if s.diag != nil {
@@ -1290,40 +1617,20 @@ func (s *Service) abortCreate(ctx context.Context, taskID string, flight *create
 
 // The result is true only when this call confirmed AbortCreate for the exact
 // pending transaction. A later request for an unknown ID cannot reuse it.
-// Confirmed does not mean that no task is left: an infra Create the Manager had
-// committed keeps its task, which Delete and Shutdown then find by its ID.
+// Confirmed means that the Manager has taken the task over: it has ended it, or
+// ends and finalizes it without another request.
 func (s *Service) abortOrIgnorePending(ctx context.Context, taskID string) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// The caller holds the task's transition, as its Create did: a flight
+	// found here is one whose abort's result is unknown.
 	s.mu.Lock()
 	flight := s.creates[taskID]
-	if flight == nil {
-		s.mu.Unlock()
-		return false, nil
-	}
-	if flight.running {
-		done := flight.done
-		s.mu.Unlock()
-		timer := time.NewTimer(cleanupContextBudget)
-		defer timer.Stop()
-		select {
-		case <-done:
-			return s.abortOrIgnorePending(ctx, taskID)
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-timer.C:
-			return false, context.DeadlineExceeded
-		}
-	}
-	if !flight.uncertain {
-		delete(s.creates, taskID)
-		s.mu.Unlock()
-		return false, nil
-	}
-	flight.running = true
-	flight.done = make(chan struct{})
 	s.mu.Unlock()
+	if flight == nil {
+		return false, nil
+	}
 	cleanupCtx, cancel := boundedContext(ctx, cleanupContextBudget)
 	err := s.abortCreate(cleanupCtx, taskID, flight)
 	cancel()
@@ -1332,53 +1639,26 @@ func (s *Service) abortOrIgnorePending(ctx context.Context, taskID string) (bool
 		// later: its Create is never sent again.
 		err = nil
 	}
+	s.mu.Lock()
 	if err != nil {
-		s.mu.Lock()
-		if s.creates[taskID] == flight {
-			flight.err = err
-			flight.uncertain = true
-			flight.running = false
-			close(flight.done)
-		}
 		s.mu.Unlock()
 		return false, err
 	}
-	s.mu.Lock()
-	var sink *stdio.Sink
-	aborted := false
-	if s.creates[taskID] == flight {
-		aborted = true
-		sink, flight.sink = flight.sink, nil
-		flight.uncertain = false
-		// Callers that captured this flight before waiting on the transition
-		// gate must observe the aborted transaction after it is removed from the
-		// public map. A later independent Create may allocate a new sequence.
-		flight.err = api.ErrFailedPrecondition
-		flight.running = false
-		delete(s.creates, taskID)
-		close(flight.done)
-	}
+	// The flight stays marked uncertain: a Create that captured it goes on as
+	// though it had confirmed the abort itself, unless a Delete or Shutdown
+	// passes before its turn (noteTaskEnd).
+	delete(s.creates, taskID)
+	key := s.outputKey(taskID, flight.sequence)
+	out := s.outputs[key]
 	s.mu.Unlock()
-	if sink != nil {
-		_ = sink.Close()
-	}
-	return aborted, nil
-}
-
-func (s *Service) closeFlightSink(flight *createFlight) {
-	s.mu.Lock()
-	sink := flight.sink
-	flight.sink = nil
-	s.mu.Unlock()
-	if sink != nil {
-		_ = sink.Close()
-	}
+	s.releaseOutput(key, out)
+	return true, nil
 }
 
 // closeTaskSink finishes the task's outputs, waiting until ctx ends at most,
 // and then forgets the task. Only the finishing ends the outputs: one still
-// running keeps the entry routable and drops it when it ends. exit is the
-// task's exit, when one is known.
+// running stays routable and is forgotten when it ends. exit is the task's
+// exit, when one is known.
 func (s *Service) closeTaskSink(ctx context.Context, key api.TaskKey, exit *api.Exit) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1389,134 +1669,12 @@ func (s *Service) closeTaskSink(ctx context.Context, key api.TaskKey, exit *api.
 	case <-ctx.Done():
 	}
 	s.mu.Lock()
-	if entry := s.byKey[key]; entry != nil {
-		if s.tasks[key.TaskID] == entry {
-			delete(s.tasks, key.TaskID)
-		}
-		select {
-		case <-done:
-			delete(s.byKey, key)
-		default:
-		}
+	if s.entryLocked(key) != nil {
+		s.unregisterLocked(key.TaskID)
 	}
+	out := s.outputs[key]
 	s.mu.Unlock()
-}
-
-// recordUnwritten records, once the sink has ended and once per task, the
-// task's lost records whose report no FIFO took.
-func (s *Service) recordUnwritten(entry *taskEntry) {
-	select {
-	case <-entry.sink.Done():
-	default:
-		return
-	}
-	entry.unwritten.Do(func() {
-		s.countLogDrop(dropNoLog, entry, entry.sink.Unwritten())
-	})
-}
-
-var closedOutput = func() chan struct{} {
-	done := make(chan struct{})
-	close(done)
-	return done
-}()
-
-// finishTaskOutput starts finishing the outputs of the task entry once and
-// returns the channel closed when they are finished. It is called when the
-// task's exit is confirmed and before the task is forgotten; the first call
-// decides, so each passes the exit it knows.
-func (s *Service) finishTaskOutput(key api.TaskKey, exit *api.Exit) <-chan struct{} {
-	s.mu.Lock()
-	entry := s.byKey[key]
-	if entry == nil || entry.sink == nil {
-		s.mu.Unlock()
-		return closedOutput
-	}
-	if entry.outputDone != nil {
-		done := entry.outputDone
-		s.mu.Unlock()
-		return done
-	}
-	done := make(chan struct{})
-	entry.outputDone = done
-	// The deadline counts from this first observation, not from when the
-	// goroutine runs.
-	start := time.Now()
-	graceEnd := start.Add(s.outputGrace)
-	deadline := graceEnd.Add(s.outputDrainBudget)
-	last, known := uint64(0), exit != nil && exit.LogSeq != nil
-	if known {
-		last = *exit.LogSeq
-		// The records still on their way may arrive until half the budget
-		// is left for writing them.
-		graceEnd = start.Add((s.outputGrace + s.outputDrainBudget) / 2)
-	}
-	s.mu.Unlock()
-	go s.finishOutput(key, entry, last, known, graceEnd, deadline, done)
-	return done
-}
-
-// outputArrivalPoll is how often the finishing looks whether the task's last
-// record has reached the sink; outputArrivalStall is how long it waits while
-// none of the task's records arrives: a last record lost on the way never
-// arrives, and the loss is reported at the end all the same.
-const (
-	outputArrivalPoll  = 5 * time.Millisecond
-	outputArrivalStall = 100 * time.Millisecond
-)
-
-// finishOutput waits for the task's records that follow its exit - until the
-// last one has reached the sink when its number is known, or none has arrived
-// for outputArrivalStall, else for the grace window - lets forwardEvents route the task's records it already holds, and
-// finishes the sink with the last number, all by one deadline. Whatever ends
-// a wait (the deadline, the sink closed elsewhere, the forwarder gone), the
-// sink is finished and its end awaited, so its writers are always closed. The
-// route of a task forgotten meanwhile is dropped here, at the end.
-func (s *Service) finishOutput(key api.TaskKey, entry *taskEntry, last uint64, known bool, graceEnd, deadline time.Time, done chan struct{}) {
-	sink := entry.sink
-	expiry, cancel := context.WithDeadline(context.Background(), deadline)
-	defer cancel()
-	sinkDone := sink.Done()
-	if grace := time.Until(graceEnd); grace > 0 {
-		timer := time.NewTimer(grace)
-		poll := time.NewTicker(outputArrivalPoll)
-		passed, moved := sink.Passed(), time.Now()
-	wait:
-		for !known || passed < last {
-			select {
-			case <-timer.C:
-				break wait
-			case <-sinkDone:
-				break wait
-			case <-expiry.Done():
-				break wait
-			case <-poll.C:
-				if !known {
-					continue
-				}
-				s.awaitForwardedEvents(key, sinkDone, expiry.Done())
-				if now := sink.Passed(); now != passed {
-					passed, moved = now, time.Now()
-				} else if time.Since(moved) >= outputArrivalStall {
-					break wait
-				}
-			}
-		}
-		poll.Stop()
-		timer.Stop()
-	}
-	s.awaitForwardedEvents(key, sinkDone, expiry.Done())
-	sink.Finish(deadline, last, known)
-	<-sinkDone
-	s.recordUnwritten(entry)
-	// done is closed in the hold that looks whether the task was forgotten:
-	// closeTaskSink reads both under s.mu, so one of the two drops the route.
-	s.mu.Lock()
-	if s.tasks[key.TaskID] != entry {
-		delete(s.byKey, key)
-	}
-	close(done)
-	s.mu.Unlock()
+	s.releaseOutput(key, out)
 }
 
 // awaitForwardedEvents sends one barrier to forwardEvents and waits for its
@@ -1605,33 +1763,30 @@ func (s *Service) serveBarrier(logs *logbuf.Buffer[api.TaskKey], barrier *output
 
 // routeLog writes a console record to its task's sink, or counts it as
 // dropped. The sink reports in the Pod's log the records whose numbers it
-// never sees. A task whose Create has not published its entry yet (a Start can
-// overlap it) has the sink in its flight.
+// never sees. A Start can overlap its task's Create: the output is there from
+// when the Create is sent.
 func (s *Service) routeLog(item logbuf.Item[api.TaskKey]) {
 	var sink *stdio.Sink
 	s.mu.Lock()
-	entry := s.byKey[item.Key]
-	if entry != nil {
-		sink = entry.sink
-	} else if flight := s.creates[item.Key.TaskID]; flight != nil &&
-		item.Key.Generation.OwnerSession == s.owner.Session && item.Key.Generation.CreateSequence == flight.sequence {
-		sink = flight.sink
+	out := s.outputs[item.Key]
+	if out != nil {
+		sink = out.sink
 	}
 	s.mu.Unlock()
 	switch {
-	case sink == nil && entry == nil:
+	case out == nil:
 		s.countLogDrop(dropNoEntry, nil, 1)
 	case sink == nil:
-		s.countLogDrop(dropNoSink, entry, 1)
+		s.countLogDrop(dropNoSink, &out.drops, 1)
 	default:
 		// The Host sends one console call without a terminator; the
 		// sink appends the LF after its size cut. Other errors
 		// (invalid UTF-8 or level) are input rejections, not drops.
 		switch err := sink.Write(stdio.LogEvent{Level: level(item.Stderr), Seq: item.Seq, Message: item.Message}); {
 		case errors.Is(err, stdio.ErrClosed):
-			s.countLogDrop(dropSinkClosed, entry, 1)
+			s.countLogDrop(dropSinkClosed, &out.drops, 1)
 		case errors.Is(err, stdio.ErrSequence):
-			s.countLogDrop(dropOutOfOrder, entry, 1)
+			s.countLogDrop(dropOutOfOrder, &out.drops, 1)
 		}
 	}
 }
@@ -1671,21 +1826,20 @@ func (s *Service) close() error {
 		s.mu.Lock()
 		contacts := s.taskContacts
 		summary, queues := s.taskServiceSummaryTasksLocked()
-		entries := make([]*taskEntry, 0, len(s.byKey))
-		for _, entry := range s.byKey {
-			entries = append(entries, entry)
-		}
-		s.byKey = make(map[api.TaskKey]*taskEntry)
+		outputs := s.outputs
+		s.closed = true
+		s.outputs = make(map[api.TaskKey]*taskOutput)
 		s.tasks = make(map[string]*taskEntry)
+		s.creates = make(map[string]*createFlight)
 		s.mu.Unlock()
 		if contacts != nil {
 			closeErr = errors.Join(closeErr, contacts.close())
 		}
-		for _, entry := range entries {
-			if entry.sink != nil {
-				closeErr = errors.Join(closeErr, entry.sink.Close())
+		for _, out := range outputs {
+			if sink := out.sink; sink != nil {
+				closeErr = errors.Join(closeErr, sink.Close())
 				// A finishing still running may come to it after the last report.
-				s.recordUnwritten(entry)
+				s.recordUnwritten(out)
 			}
 		}
 		closeErr = errors.Join(closeErr, s.closeRootfs())
@@ -1718,9 +1872,13 @@ func stateResponse(snapshot api.Snapshot) *task.StateResponse {
 		Stderr:   snapshot.Stderr,
 		Terminal: snapshot.Terminal,
 	}
+	confirmed := snapshot.Exit != nil && snapshot.Exit.Confirmed
+	if !confirmed {
+		response.ExitStatus = criruntime.UnendedExitStatus(snapshot.AnnotationFamily)
+	}
 	if response.Status == tasktypes.Status_STOPPED {
 		response.Pid = 0
-		if snapshot.Exit != nil && snapshot.Exit.Confirmed {
+		if confirmed {
 			response.ExitStatus = uint32(max(int(snapshot.Exit.Code), 0))
 			if !snapshot.Exit.ExitedAt.IsZero() {
 				response.ExitedAt = timestamppb.New(snapshot.Exit.ExitedAt)
@@ -1817,7 +1975,7 @@ func serviceError(err error) error {
 		return status.Error(codes.FailedPrecondition, "task initialization failed")
 	case errors.Is(err, api.ErrInitializeDeadlineExceeded):
 		return status.Error(codes.DeadlineExceeded, "task initialization exceeded its execution deadline")
-	case errors.Is(err, api.ErrUnknownTask), errors.Is(err, api.ErrTaskFinalized):
+	case taskGone(err):
 		return status.Error(codes.NotFound, "task was not found")
 	case errors.Is(err, api.ErrAlreadyExists):
 		return status.Error(codes.AlreadyExists, "task ID already has a different Create transaction")

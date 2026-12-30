@@ -339,9 +339,9 @@ func (m *Manager) hasFinalizedInfraEvidenceLocked(sandbox string) bool {
 			continue
 		}
 		owners++
-		// LastCreateSequence is an issued high-water, not a count of task
-		// records. Sequences skipped by a caller, or taken by a Create that
-		// ended before its task existed, are permanent gaps;
+		// LastCreateSequence is the highest sequence a recorded Create took,
+		// not a count of task records. Sequences skipped by a caller, or of a
+		// Create refused before its task was recorded, are permanent gaps;
 		// they must not require synthesized tombstones. The manager's actual
 		// task index determines whether any issued task remains unresolved.
 		resolved, err := m.finalizedHighWaterLocked(owner)
@@ -405,11 +405,11 @@ func (m *Manager) hasFinalizedInfraEvidenceLocked(sandbox string) bool {
 	return infraSeen
 }
 
-// advanceResolvedCreateHighWaterLocked records a recomputed owner high-water
-// only after the caller has validated all actual task/tombstone evidence for
-// the sandbox. Missing tasks below LastCreateSequence are consumed gaps:
-// Create takes the owner sequence before the task exists or any external
-// operation. It never manufactures a tombstone for a gap.
+// resolvedCreateHighWaterUpdatesLocked answers the recomputed high water of
+// each owner of the sandbox, for a caller that has validated all actual
+// task/tombstone evidence for it. Missing tasks below LastCreateSequence are
+// gaps: a Create takes its sequence in the hold that records its task, and one
+// refused before that took none. It never manufactures a tombstone for a gap.
 func (m *Manager) resolvedCreateHighWaterUpdatesLocked(sandbox string) (map[*ownerRow]uint64, error) {
 	if m.poisoned {
 		return nil, ErrManagerNotReady

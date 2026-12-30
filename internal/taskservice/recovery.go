@@ -1056,10 +1056,6 @@ func publishAddressPinned(directory *os.File, bundleDir string, expected bundleD
 		return err
 	}
 	ownedTemp = false
-	if err := verifyBundleEntryIdentity(dirFD, "address", tempIdentity); err != nil {
-		_ = temp.Close()
-		return errors.New("published address does not name the owned temporary inode")
-	}
 	if err := temp.Close(); err != nil {
 		return err
 	}
@@ -1069,7 +1065,34 @@ func publishAddressPinned(directory *os.File, bundleDir string, expected bundleD
 	if err := verifyBundlePathIdentity(bundleDir, expected); err != nil {
 		return err
 	}
-	return verifyBundleEntryIdentity(dirFD, "address", tempIdentity)
+	return verifyPublishedAddress(dirFD, address)
+}
+
+// verifyPublishedAddress checks that "address" is a regular file holding
+// address, whoever renamed it there: a sandbox's address is one value, and
+// another publication of it may replace the file at any time.
+func verifyPublishedAddress(dirFD int, address string) error {
+	fd, err := syscall.Openat(dirFD, "address", syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(fd), "address")
+	defer file.Close()
+	var stat syscall.Stat_t
+	if err := syscall.Fstat(fd, &stat); err != nil {
+		return err
+	}
+	if stat.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return errors.New("published address is not a regular file")
+	}
+	content, err := io.ReadAll(io.LimitReader(file, int64(len(address))+1))
+	if err != nil {
+		return err
+	}
+	if string(content) != address {
+		return errors.New("published address holds another value")
+	}
+	return nil
 }
 
 func verifyBundleEntryIdentity(dirFD int, name string, expected bundleDirectoryIdentity) error {
@@ -1166,12 +1189,9 @@ func DeleteLaunch(ctx context.Context, args []string, directory string) (*taskap
 	}
 	defer pinned.Close()
 	route := currentRoute()
-	request := api.DeleteDeadRequest{SandboxID: loaded.SandboxID, TaskID: parsed.taskID, BundleIdentity: api.BundleIdentity{
+	request := api.DeleteDeadRequest{SandboxID: loaded.SandboxID, TaskID: parsed.taskID, BundleDir: canonical, BundleIdentity: api.BundleIdentity{
 		Directory: api.BundleFileIdentity(loaded.Identity.Directory), Config: api.BundleFileIdentity(loaded.Identity.Config), ConfigSHA256: loaded.Identity.ConfigSHA256,
 	}}
-	if route.placement {
-		request.BundleDir = canonical
-	}
 	response, err := deleteDeadDuringRestart(ctx, route, request)
 	if err != nil {
 		return nil, err
@@ -1188,8 +1208,9 @@ func DeleteLaunch(ctx context.Context, args []string, directory string) (*taskap
 
 // A normal Manager restart can outlast containerd's single cleanup invocation.
 // Keep the same idempotent identity and the caller's original 4.5s budget; only
-// retry an absent/refused socket or an explicit UNAVAILABLE response. Unknown
-// outcomes, other RPC refusals and malformed results still fail closed.
+// retry an absent/refused socket, an explicit UNAVAILABLE response, or a record
+// that cannot be read now. Unknown outcomes, other RPC refusals and malformed
+// answers still fail closed.
 func deleteDeadDuringRestart(ctx context.Context, route launcherRoute, request api.DeleteDeadRequest) (api.DeleteDeadResponse, error) {
 	runtimeDir, socket := route.runtimeDir, route.managerSocket
 	var lastFailure error
@@ -1207,43 +1228,42 @@ func deleteDeadDuringRestart(ctx context.Context, route launcherRoute, request a
 		// Under placement every attempt chooses its route again: a result
 		// recorded for the task, then the Gateway of its assignment if that one
 		// answers, and otherwise the placement Manager at manager.sock.
-		var retry error
+		var retry, refused error
 		attempt := request
 		attempt.GatewayAssignmentID, attempt.GatewayGeneration = "", ""
-		placed := false
 		if route.placement {
 			answer, done, err := placedDelete(ctx, runtimeDir, request)
 			if errors.Is(err, errPlacedRetry) {
-				retry, placed = launchError("manager_unreachable", err), true
-			} else if err != nil {
-				return response, err
+				retry = launchError("manager_unreachable", err)
+			} else {
+				refused = err
 			}
 			if done {
 				return answer, nil
 			}
 		}
-		if placed {
-			// wait and choose the route again
-		} else if err := validateManagerSocket(runtimeDir, socket); err != nil {
-			retry = launchError("manager_unreachable", err)
-			if !errors.Is(err, os.ErrNotExist) {
-				return response, retry
-			}
-		} else if conn, err := dialManager(ctx, socket); err != nil {
-			retry = launchError("manager_unreachable", err)
-			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
-				return response, retry
-			}
-		} else {
-			err := callManagerOnce(ctx, conn, api.MethodDeleteDead, attempt, &response, nil)
+		if retry == nil && refused == nil {
+			response, retry, refused = managerDelete(ctx, runtimeDir, socket, attempt)
+		}
+		if retry == nil && route.placement {
+			// A Gateway forgets a task once its result is recorded, and the
+			// placement Manager answers for one that has stopped without reading
+			// the result: it can have been recorded since the look above. Nor does
+			// a Manager that cannot be asked take away what is recorded.
+			claim, err := placement.LoadTaskClaim(filepath.Join(runtimeDir, "assignments"), runtimeDir, taskClaimKey(request))
 			if err == nil {
-				return response, nil
+				var answer api.DeleteDeadResponse
+				var recorded bool
+				if answer, recorded, err = recordedDelete(runtimeDir, claim); recorded {
+					return answer, nil
+				}
 			}
-			failed := &LaunchError{Reason: "delete_refused", Err: err, Code: deleteDeadErrorCode(err)}
-			if failed.Code != api.CodeUnavailable {
-				return response, failed
+			if err != nil && !placement.NotTaskRecord(err) {
+				retry = launchError("manager_unreachable", err)
 			}
-			retry = failed
+		}
+		if retry == nil {
+			return response, refused
 		}
 		lastFailure = retry
 		timer := time.NewTimer(20 * time.Millisecond)
@@ -1256,6 +1276,34 @@ func deleteDeadDuringRestart(ctx context.Context, route launcherRoute, request a
 	}
 }
 
+// managerDelete asks the Manager at socket once. What it fails with is either to
+// be tried again (retry) or not (refused).
+func managerDelete(ctx context.Context, runtimeDir, socket string, request api.DeleteDeadRequest) (response api.DeleteDeadResponse, retry, refused error) {
+	if err := validateManagerSocket(runtimeDir, socket); err != nil {
+		failed := launchError("manager_unreachable", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return response, failed, nil
+		}
+		return response, nil, failed
+	}
+	conn, err := dialManager(ctx, socket)
+	if err != nil {
+		failed := launchError("manager_unreachable", err)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+			return response, failed, nil
+		}
+		return response, nil, failed
+	}
+	if err := callManagerOnce(ctx, conn, api.MethodDeleteDead, request, &response, nil); err != nil {
+		failed := &LaunchError{Reason: "delete_refused", Err: err, Code: deleteDeadErrorCode(err)}
+		if failed.Code == api.CodeUnavailable {
+			return response, failed, nil
+		}
+		return response, nil, failed
+	}
+	return response, nil, nil
+}
+
 // errPlacedRetry asks for the same attempt again after a short wait.
 var errPlacedRetry = errors.New("recorded delete result not readable")
 
@@ -1265,30 +1313,17 @@ var errPlacedRetry = errors.New("recorded delete result not readable")
 // assignment is the one that holds the task's claim (or no claim says
 // otherwise), and only an answer from it ends the attempt: a socket that cannot
 // be validated or reached, and an UNAVAILABLE answer, leave the attempt to the
-// placement Manager. Any other refusal by the Gateway is final.
+// placement Manager. Any other refusal by the Gateway is the answer, unless a
+// second look finds a recorded result.
 func placedDelete(ctx context.Context, runtimeDir string, request api.DeleteDeadRequest) (api.DeleteDeadResponse, bool, error) {
 	var response api.DeleteDeadResponse
 	assignmentsDir := filepath.Join(runtimeDir, "assignments")
-	key := placement.TaskClaimKey{SandboxID: request.SandboxID, TaskID: request.TaskID, BundleDir: request.BundleDir, Bundle: bundle.Identity{
-		Directory:    bundle.FileIdentity(request.BundleIdentity.Directory),
-		Config:       bundle.FileIdentity(request.BundleIdentity.Config),
-		ConfigSHA256: request.BundleIdentity.ConfigSHA256,
-	}}
-	claim, claimErr := placement.LoadTaskClaim(assignmentsDir, runtimeDir, key)
+	claim, claimErr := placement.LoadTaskClaim(assignmentsDir, runtimeDir, taskClaimKey(request))
 	if claimErr == nil {
-		result, err := placement.LoadTaskDeleteResult(assignmentsDir, runtimeDir, claim)
-		if err == nil {
-			return api.DeleteDeadResponse{
-				Exit:       api.Exit{Code: int32(result.ExitCode), ExitedAt: result.ExitedAt, Confirmed: true},
-				SandboxPID: int(result.PID),
-			}, true, nil
+		if answer, recorded, err := recordedDelete(runtimeDir, claim); recorded || err != nil {
+			return answer, recorded, err
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			// A result that cannot be read may still be there: the first one
-			// written stands, so no other route may answer before it is read.
-			return response, false, errPlacedRetry
-		}
-	} else if !errors.Is(claimErr, os.ErrNotExist) {
+	} else if !placement.NotTaskRecord(claimErr) {
 		return response, false, nil
 	}
 	assignment, err := placement.LoadSandboxAssignment(assignmentsDir, runtimeDir, request.SandboxID)
@@ -1307,7 +1342,6 @@ func placedDelete(ctx context.Context, runtimeDir string, request api.DeleteDead
 		return response, false, nil
 	}
 	attempt := request
-	attempt.BundleDir = ""
 	attempt.GatewayAssignmentID, attempt.GatewayGeneration = assignment.AssignmentID, assignment.GatewayGeneration
 	err = callManagerOnce(ctx, conn, api.MethodDeleteDead, attempt, &response, nil)
 	if err == nil {
@@ -1318,6 +1352,32 @@ func placedDelete(ctx context.Context, runtimeDir string, request api.DeleteDead
 		return api.DeleteDeadResponse{}, false, failed
 	}
 	return api.DeleteDeadResponse{}, false, nil
+}
+
+func taskClaimKey(request api.DeleteDeadRequest) placement.TaskClaimKey {
+	return placement.TaskClaimKey{SandboxID: request.SandboxID, TaskID: request.TaskID, BundleDir: request.BundleDir, Bundle: bundle.Identity{
+		Directory:    bundle.FileIdentity(request.BundleIdentity.Directory),
+		Config:       bundle.FileIdentity(request.BundleIdentity.Config),
+		ConfigSHA256: request.BundleIdentity.ConfigSHA256,
+	}}
+}
+
+// recordedDelete is the result recorded for the Delete of claim's task, if
+// there is one; a file which is not a result counts as none. On errPlacedRetry
+// one may be there that cannot be read now: the first one written stands, so
+// nothing else may answer before it is read.
+func recordedDelete(runtimeDir string, claim placement.TaskClaim) (api.DeleteDeadResponse, bool, error) {
+	result, err := placement.LoadTaskDeleteResult(filepath.Join(runtimeDir, "assignments"), runtimeDir, claim)
+	switch {
+	case err == nil:
+		return api.DeleteDeadResponse{
+			Exit:       api.Exit{Code: int32(result.ExitCode), ExitedAt: result.ExitedAt, Confirmed: true},
+			SandboxPID: int(result.PID),
+		}, true, nil
+	case placement.NotTaskRecord(err):
+		return api.DeleteDeadResponse{}, false, nil
+	}
+	return api.DeleteDeadResponse{}, false, errPlacedRetry
 }
 
 // Manager errors can keep their wire code with or without the client wrapper.

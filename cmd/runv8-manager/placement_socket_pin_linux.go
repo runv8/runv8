@@ -17,10 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const (
-	placementSocketPinName     = ".placement-socket-pin"
-	placementSocketPinMaxBytes = 8192
-)
+const placementSocketPinMaxBytes = 8192
 
 // The caller holds owner.mu and the runtime writer lock throughout both helpers.
 func storePlacementSocketPin(owner *managerControlSocketOwner, record managerControlSocketRecord) error {
@@ -41,11 +38,17 @@ func storePlacementSocketPin(owner *managerControlSocketOwner, record managerCon
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return fmt.Errorf("generate placement socket pin staging name: %w", err)
 	}
-	stage := placementSocketPinName + ".tmp-" + hex.EncodeToString(nonce[:])
+	stage := placementSocketPinStagePrefix + hex.EncodeToString(nonce[:])
 	fd, err := unix.Openat(owner.socketParentFD, stage, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return fmt.Errorf("create placement socket pin staging file: %w", err)
 	}
+	published := false
+	defer func() {
+		if !published {
+			_ = unix.Unlinkat(owner.socketParentFD, stage, 0)
+		}
+	}()
 	file := os.NewFile(uintptr(fd), stage)
 	writeErr := file.Chmod(0o600)
 	if writeErr == nil {
@@ -64,6 +67,7 @@ func storePlacementSocketPin(owner *managerControlSocketOwner, record managerCon
 	if err := unix.Renameat2(owner.socketParentFD, stage, owner.socketParentFD, placementSocketPinName, unix.RENAME_NOREPLACE); err != nil {
 		return fmt.Errorf("publish placement socket pin: %w", err)
 	}
+	published = true
 	if err := unix.Fsync(owner.socketParentFD); err != nil {
 		return fmt.Errorf("sync placement socket pin directory: %w", err)
 	}
@@ -72,10 +76,7 @@ func storePlacementSocketPin(owner *managerControlSocketOwner, record managerCon
 
 // reconcilePlacement runs with the writer lock and pinned parent held.
 func (owner *managerControlSocketOwner) reconcilePlacement(ctx context.Context) error {
-	const stage = ".placement-sock"
-	if owner.socketName == stage {
-		return errors.New("placement socket path conflicts with staging name")
-	}
+	const stage = placementSocketStageName
 	var public, staged unix.Stat_t
 	publicErr := owner.fileOperations().Fstatat(owner.socketParentFD, owner.socketName, &public, unix.AT_SYMLINK_NOFOLLOW)
 	stageErr := owner.fileOperations().Fstatat(owner.socketParentFD, stage, &staged, unix.AT_SYMLINK_NOFOLLOW)

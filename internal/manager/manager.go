@@ -14,12 +14,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/criruntime"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/fsguard"
 	"github.com/runv8/runv8/internal/hostpool"
@@ -136,6 +138,9 @@ type taskRecord struct {
 
 	backend hostpool.Backend
 	changed chan struct{}
+	// untold: an AbortCreate came for the task, so the container runtime is
+	// told nothing of its exit (tellExitLocked).
+	untold bool
 	// invokesInHost counts this task's Invokes from their write to the hold
 	// of their applier (in memory only): the record's invokes. A receipt is
 	// committed only at zero (task_settle.go).
@@ -290,11 +295,14 @@ type Manager struct {
 	taskServiceContacts    map[taskServiceContactKey]*taskServiceContact
 	cfg                    Config
 	deps                   Dependencies
+	exits                  criruntime.ExitNotices
 	bootID                 string
 	ready                  bool
 	poisoned               bool
 	groupClosed            map[string]bool     // known admission groups, including open ones
 	observedSandboxes      map[string]struct{} // sandboxes known to admission
+	// unstoredWarned is when warnAnswerUnstored last left a record.
+	unstoredWarned atomic.Pointer[time.Time]
 	// diagFenced holds the first reason for each group fence.
 	diagFenced map[string]string
 	// groupDoubts holds, for each closed group, what the reasons that closed
@@ -457,6 +465,7 @@ func NewManagerWithStartupContext(parent context.Context, config Config, depende
 		lifecycleCancel:        lifecycleCancel,
 		cfg:                    config,
 		deps:                   dependencies,
+		exits:                  config.ExitNotices,
 		bootID:                 config.BootID,
 		sandboxLifetimes:       make(map[string]*sandboxLifetime),
 		deleteRequests:         make(map[hostproto.TaskKey]deleteRequestRow),
@@ -479,6 +488,9 @@ func NewManagerWithStartupContext(parent context.Context, config Config, depende
 		rssObservers:           make(map[string]supervisor.ProcessIdentity),
 		taskServices:           make(map[string]rolerun.Identity),
 		sandboxTransitions:     make(map[string]*sandboxTransition),
+	}
+	if m.exits == nil {
+		m.exits = criruntime.NoExitNotices{}
 	}
 	startupSucceeded := false
 	defer func() {
@@ -511,6 +523,9 @@ func NewManagerWithStartupContext(parent context.Context, config Config, depende
 	}
 	startupSucceeded = true
 	m.startSandboxRetention()
+	if ticket, ok := m.reserveManagerWorker(); ok {
+		ticket.start(func() { m.exits.Run(m.lifecycleContext(), m.warnExitNotice) })
+	}
 	return m, nil
 }
 
@@ -714,9 +729,14 @@ func (m *Manager) validateRetainedOwnerLocked(ctx context.Context, retained *own
 	return ctx.Err()
 }
 
-// Create creates a task.
-func (m *Manager) Create(ctx context.Context, request CreateRequest) (hostproto.Generation, error) {
-	return m.createTask(ctx, request)
+// Create creates a task. A created task has its sandbox's Front, so its PID is
+// this process's, as State shows it (taskPID).
+func (m *Manager) Create(ctx context.Context, request CreateRequest) (api.Created, error) {
+	generation, err := m.createTask(ctx, request)
+	if err != nil {
+		return api.Created{}, err
+	}
+	return api.Created{Generation: apiGeneration(generation), TaskPID: os.Getpid()}, nil
 }
 
 func (m *Manager) Start(ctx context.Context, key hostproto.TaskKey) error {
@@ -1096,17 +1116,45 @@ func (m *Manager) AbortCreate(ctx context.Context, ownerSession string, sequence
 	if owner.session != ownerSession {
 		return ErrInvalidOwner
 	}
+	// What the abort is for is decided here, once: a recorded task, or a
+	// finalized one. A caller sends an abort only once its Create returned or
+	// ended its context, and a Create records its task in the hold that checks
+	// that context: with neither found, no task is recorded from now on.
 	m.lockRPC(ctx)
 	task := m.byOwnerSequence[ownerSequence{session: ownerSession, sequence: sequence}]
-	if task == nil && m.finalizedTombstoneLocked(ownerSession, sequence, taskID) {
+	if task != nil && task.Key.TaskID != taskID {
+		task = nil
+	}
+	if task == nil {
+		if !m.finalizedTombstoneLocked(owner, sequence, taskID) {
+			m.unlockRPC()
+			return ErrUnknownTask
+		}
+	} else {
+		task.untold = true
+	}
+	m.unlockRPC()
+	// A Create its caller did not accept is told of nothing. That is done
+	// before its end is asked; a marker that could not be removed leaves the
+	// answer unknown, and does not keep the end from being asked.
+	forgetErr := m.forgetExit(criruntime.Container{ID: taskID, Owner: ownerSession, Sequence: sequence})
+	if task != nil {
+		err = m.abortCreate(ctx, owner, task)
+	}
+	if forgetErr != nil && (err == nil || errors.Is(err, ErrUnknownTask)) {
+		err = fmt.Errorf("%w: forget the exit of the aborted Create: %w", ErrUncertainCleanup, forgetErr)
+	}
+	return err
+}
+
+// abortCreate is AbortCreate's end of the task.
+func (m *Manager) abortCreate(ctx context.Context, owner *ownerCapability, task *taskRecord) error {
+	m.lockRPC(ctx)
+	if m.tasks[task.Key] != task {
 		// Finalized meanwhile (its Host's exit batch finalized an aborted
-		// Create): the abort is done.
+		// Create) or gone with its sandbox: the abort is done.
 		m.unlockRPC()
 		return nil
-	}
-	if task == nil || task.Key.TaskID != taskID {
-		m.unlockRPC()
-		return ErrUnknownTask
 	}
 	if task.Kind == TaskApp {
 		cancelCreate := m.abortAppCreateLocked(task)
@@ -1126,16 +1174,19 @@ func (m *Manager) AbortCreate(ctx context.Context, ownerSession string, sequence
 		m.unlockRPC()
 		return ErrUncertainCleanup
 	}
-	// An infra task's AbortCreate answers from the task's state. A committed
-	// Create is not aborted: nothing of it is left unsettled, so the answer is
-	// OK and the task stays as it is. Its caller can have missed the result (it
-	// left after the commit, or failed to publish the task's address), and it
-	// retires the task by the ordinary Delete and FinalizeTask. A Create that
-	// failed (closed with an error) answers OK only after its known Front is
-	// released or a shared Front is settled.
+	// An infra task's AbortCreate answers from the task's state, and OK says
+	// that nothing of the task is left for its caller. A committed Create its
+	// caller did not accept (it left after the commit, or failed to publish the
+	// task's address) is retired here. A Create that failed (closed with an
+	// error) answers OK only after its known Front is released or a shared
+	// Front is settled.
 	if createPublished(task) {
+		key, finalized := task.Key, task.Finalized
 		m.unlockRPC()
-		return nil
+		if finalized {
+			return nil
+		}
+		return m.retireInfra(ctx, key)
 	}
 	if task.createClosed {
 		var err error
@@ -1184,6 +1235,27 @@ func (m *Manager) AbortCreate(ctx context.Context, ownerSession string, sequence
 	return ErrUncertainCleanup
 }
 
+// retireInfra retires an infra task by the ordinary Delete and FinalizeTask.
+// One started meanwhile cannot be deleted yet: it is stopped, which ends it, and
+// deleted then, unless the request has ended by that time. Once the task is
+// deleted, FinalizeTask is tried even then; it can itself fail for that.
+func (m *Manager) retireInfra(ctx context.Context, key hostproto.TaskKey) error {
+	err := m.Delete(ctx, key)
+	if errors.Is(err, ErrFailedPrecondition) {
+		if err := m.Stop(ctx, key, StopRequest{Signal: uint32(syscall.SIGKILL)}); err != nil {
+			return err
+		}
+		if err := stopContextError(ctx); err != nil {
+			return err
+		}
+		err = m.Delete(ctx, key)
+	}
+	if err != nil {
+		return err
+	}
+	return m.FinalizeTask(ctx, key)
+}
+
 // abortAppCreateLocked is AbortCreate of an app task, in every state, a
 // published Create's too (its caller sends it only for a Create it did not
 // accept): the record is asked its end (Create aborted, kill) and its
@@ -1214,13 +1286,8 @@ func (m *Manager) abortAppCreateLocked(task *taskRecord) func() {
 
 // finalizedTombstoneLocked reports whether the task of an owner's Create
 // sequence has a finalized tombstone.
-func (m *Manager) finalizedTombstoneLocked(session string, sequence uint64, taskID string) bool {
-	for key, tombstone := range m.tombstones {
-		if key.TaskID == taskID && key.Generation.OwnerSession == session && key.Generation.CreateSequence == sequence {
-			return tombstone.Finalized
-		}
-	}
-	return false
+func (m *Manager) finalizedTombstoneLocked(owner *ownerCapability, sequence uint64, taskID string) bool {
+	return m.tombstones[hostproto.TaskKey{TaskID: taskID, Generation: hostproto.Generation{BootID: owner.bootID, OwnerSession: owner.session, CreateSequence: sequence}}].Finalized
 }
 
 func (m *Manager) State(ctx context.Context, key hostproto.TaskKey) (Snapshot, error) {
@@ -1333,13 +1400,17 @@ func (m *Manager) Wait(ctx context.Context, key hostproto.TaskKey) (Exit, error)
 			diagAdmitted = true
 			m.rpcStage(ctx, "admitted")
 		}
+		// The caller's end is answered here alone, in the hold that found the
+		// exit not confirmed: one confirmed before the end was seen wins.
+		err = ctx.Err()
 		m.mu.Unlock()
+		if err != nil {
+			m.logOperationDeadline(ctx, api.MethodWait, "wait", err)
+			return Exit{}, err
+		}
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			err := ctx.Err()
-			m.logOperationDeadline(ctx, api.MethodWait, "wait", err)
-			return Exit{}, err
 		}
 	}
 }
@@ -1350,10 +1421,28 @@ func (m *Manager) Wait(ctx context.Context, key hostproto.TaskKey) (Exit, error)
 // and its callees, and a deferred release would wait for it for ever instead of
 // letting the panic end the process.
 func (m *Manager) Delete(ctx context.Context, key hostproto.TaskKey) error {
-	var release func()
-	err := m.deleteTask(ctx, key, &release)
-	if release != nil {
-		release()
+	attempt := func() error {
+		var release func()
+		err := m.deleteTask(ctx, key, &release)
+		if release != nil {
+			release()
+		}
+		return err
+	}
+	err := attempt()
+	if errors.Is(err, errTaskGone) {
+		// Answered as for a task that is gone. Once is enough: a finalized or
+		// removed task is not found as a live one again.
+		err = attempt()
+	}
+	if err == nil {
+		// Before the answer: the container runtime removes its exit file once
+		// its Delete has succeeded, so a first telling later than that would
+		// leave one behind. A telling that fails does not fail the Delete: it
+		// is tried again.
+		if tellErr := m.exits.TellNow(container(key)); tellErr != nil {
+			m.warnExitNotice(tellErr, 1)
+		}
 	}
 	return err
 }
@@ -1379,7 +1468,7 @@ func (m *Manager) deleteTask(ctx context.Context, key hostproto.TaskKey, held *f
 			}
 			m.unlockRPC()
 			if accessErr == nil && answered {
-				_, accessErr = m.confirmDeleteAnswer(settled, answer)
+				_, _, accessErr = m.confirmDeleteAnswer(settled, answer)
 			}
 			return accessErr
 		}
@@ -1387,11 +1476,7 @@ func (m *Manager) deleteTask(ctx context.Context, key hostproto.TaskKey, held *f
 		return err
 	}
 	if task.BundleIdentity == nil {
-		err := m.deleteTaskLocked(ctx, task)
-		if errors.Is(err, errTaskGone) {
-			return m.Delete(ctx, key)
-		}
-		return err
+		return m.deleteTaskLocked(ctx, task)
 	}
 	target := deleteTargetForTask(task)
 	if task.Kind == TaskInfra && !taskExitConfirmed(task) {
@@ -1410,10 +1495,16 @@ func (m *Manager) deleteTask(ctx context.Context, key hostproto.TaskKey, held *f
 			m.lockRPC(ctx)
 			defer m.unlockRPC()
 			task, _, err = m.authorizeKeyLocked(ctx, key)
+			if errors.Is(err, ErrTaskFinalized) {
+				return errTaskGone // by another Delete, while this one waited
+			}
 			if err != nil {
 				return err
 			}
-			if !infraDeletable(task) || taskExitConfirmed(task) || m.hasUnsettledChildrenLocked(sandbox, key) {
+			if taskExitConfirmed(task) {
+				return nil // meanwhile: the fence below finds nothing to stop
+			}
+			if !infraDeletable(task) || m.hasUnsettledChildrenLocked(sandbox, key) {
 				return ErrFailedPrecondition
 			}
 			// Reserve the stop while still locked; Start does not use the sandbox
@@ -1446,9 +1537,7 @@ func (m *Manager) deleteTask(ctx context.Context, key hostproto.TaskKey, held *f
 			return err
 		}
 	}
-	if err := m.deleteTaskLocked(ctx, task); errors.Is(err, errTaskGone) {
-		return m.Delete(ctx, key)
-	} else if err != nil {
+	if err := m.deleteTaskLocked(ctx, task); err != nil {
 		return err
 	}
 	m.lockRPC(ctx)
@@ -1458,15 +1547,16 @@ func (m *Manager) deleteTask(ctx context.Context, key hostproto.TaskKey, held *f
 	}
 	answer, answered := m.deleteAnswerLocked(key)
 	m.unlockRPC()
-	if answered && target.identity != nil {
-		_, err := m.confirmDeleteAnswer(target, answer)
+	if answered {
+		_, _, err := m.confirmDeleteAnswer(target, answer)
 		return err
 	}
 	return nil
 }
 
 // errTaskGone: the task a handler retained was finalized and removed while the
-// handler waited without m.mu. It never reaches a caller.
+// handler waited without m.mu. It never reaches a caller: Delete runs once more
+// on it, and the deletion worker takes it as done.
 var errTaskGone = errors.New("task finalized and removed meanwhile")
 
 // taskGoneLocked reports a retained task that is no longer the live entry. A
@@ -1477,8 +1567,8 @@ func (m *Manager) taskGoneLocked(task *taskRecord) bool {
 }
 
 // deleteTaskLocked enters with m.mu held and releases it on every return. When
-// the task is gone after the Host forgot it, it returns errTaskGone; Delete then
-// answers as for a task that is gone.
+// the task is gone after the wait for its exit, it returns errTaskGone; Delete
+// then answers as for a task that is gone.
 func (m *Manager) deleteTaskLocked(ctx context.Context, task *taskRecord) error {
 	if task.State == StateDeleted {
 		m.unlockRPC()
@@ -1844,7 +1934,7 @@ func (m *Manager) confirmInfraExitLocked(task *taskRecord, proof rolerun.Ended, 
 	return nil
 }
 
-// taskPID is the task PID containerd sees for a sandbox: the Front runs
+// taskPID is the task PID the runtime sees for a sandbox: the Front runs
 // inside the Manager, so it is the Manager's own PID once a Front is assigned.
 func taskPID(identity FrontIdentity) int {
 	if identity.RunID == "" {
@@ -2044,6 +2134,7 @@ func (m *Manager) closeCreateLocked(task *taskRecord, err error) {
 	task.createCtx, task.createLease = nil, nil
 	close(task.createDone)
 	m.signalTaskLocked(task)
+	m.tellExitLocked(task)
 }
 
 func (m *Manager) finishCreateLocked(task *taskRecord, err error) {
@@ -2445,21 +2536,6 @@ func (m *Manager) watchOwnerLease(owner *ownerCapability) {
 	}
 }
 
-// errSecondInfraTask refuses an infra task for a sandbox that has one: a
-// sandbox has one Front, which belongs to its one infra task.
-var errSecondInfraTask = fmt.Errorf("%w: the sandbox already has an infra task", supervisor.ErrIdentityMismatch)
-
-// otherInfraTaskLocked reports whether sandbox has an infra task other than
-// taskID whose Front may still serve: one not yet stopped or deleted.
-func (m *Manager) otherInfraTaskLocked(sandbox, taskID string) bool {
-	for _, task := range m.tasks {
-		if task.SandboxID == sandbox && task.Kind == TaskInfra && task.Key.TaskID != taskID && !task.Finalized {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *Manager) hasUnsettledChildrenLocked(sandbox string, infra hostproto.TaskKey) bool {
 	for _, task := range m.tasks {
 		if task.SandboxID == sandbox && task.Key != infra && task.Kind == TaskApp && !task.Finalized {
@@ -2480,7 +2556,7 @@ func childrenTerminalLocked(m *Manager, sandbox string, infra hostproto.TaskKey)
 
 func snapshotOf(task *taskRecord) Snapshot {
 	snapshot := Snapshot{
-		Key: task.Key, State: shownState(task), TaskKind: task.Kind, BundleDir: task.BundleDir,
+		Key: task.Key, State: shownState(task), TaskKind: task.Kind, BundleDir: task.BundleDir, AnnotationFamily: task.AnnotationFamily,
 		Stdout: task.Stdout, Stderr: task.Stderr, Terminal: task.Terminal,
 		TaskPID: taskPID(task.Front), HostID: task.Host.SpawnID, HostPID: task.Host.PID, WorkerID: task.WorkerID,
 	}

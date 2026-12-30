@@ -60,4 +60,7 @@ func (m *Manager) setTaskLifecycleLocked(task *taskRecord, state State, finalize
 		}
 	}
 	task.State, task.Finalized = state, finalized
+	if task.Kind == TaskInfra && (state == StateDeleted || finalized) {
+		m.noteInfraGoneLocked(task.SandboxID, task.SandboxIncarnation)
+	}
 }

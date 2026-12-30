@@ -23,6 +23,10 @@ const (
 	ReasonProtocolError      = "protocol_error"
 	ReasonInternalError      = "internal_error"
 	ReasonCleanupUncertain   = "cleanup_uncertain"
+	// ReasonTaskIDReclaiming: the owner's earlier Create of the task ID failed
+	// and its task is not finalized yet; the Manager does that without another
+	// request.
+	ReasonTaskIDReclaiming = "task_id_reclaiming"
 	// ReasonHandlerNotServed: the Pod's runtime handler is not one this
 	// Manager takes (a dedicated Pod at a Manager that starts no dedicated
 	// Host, or a shared Pod at one that takes dedicated Pods alone).
@@ -70,7 +74,8 @@ var refusals = map[string]refusalInfo{
 	ReasonManagerNotReady:      {CodeUnavailable, "manager is not ready to admit this operation"},
 	ReasonProtocolError:        {CodeProtocol, "manager RPC protocol violation"},
 	ReasonInternalError:        {CodeInternal, "manager operation failed"},
-	ReasonCleanupUncertain:     {CodeUnavailable, "the failed Create's cleanup is not confirmed yet; a retry completes once it is"},
+	ReasonCleanupUncertain:     {CodeUnavailable, "the failed Create's cleanup is not confirmed yet; the caller can retry"},
+	ReasonTaskIDReclaiming:     {CodeUnavailable, "the previous Create of this task ID failed and is still being cleaned up; a retry can succeed"},
 	ReasonHandlerNotServed:     {CodeFailedPrecondition, "this Manager does not take Pods of the Pod's runtime handler"},
 	ReasonPodCgroupInvalid:     {CodeInvalidArgument, "the Pod's cgroup location is invalid for the configured cgroup driver"},
 	ReasonPodCgroupConfig:      {CodeFailedPrecondition, "the Manager's Pod cgroup configuration does not fit this Pod"},

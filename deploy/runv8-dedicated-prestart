@@ -3,19 +3,66 @@
 # journal inside it stays across restarts). Its cgroup subtree is prepared by
 # runv8-delegate-memory.
 set -eu
+# RUNV8_BUNDLE_ROOTS and RUNV8_STDIO_ROOTS are comma-separated lists, split at commas only. Every
+# element of both is checked before anything is made: one the Manager refuses (empty, relative,
+# not a clean path, or /, or with a colon in a stdio root) fails the start with nothing made.
+set -f
+IFS=,
+check_roots() {
+	case ",$1," in *,,*) return 1 ;; esac
+	for root in $1; do
+		case $root in
+		/) return 1 ;;
+		/*) case $root/ in *//* | */./* | */../*) return 1 ;; esac ;;
+		*) return 1 ;;
+		esac
+	done
+}
+check_roots "$RUNV8_BUNDLE_ROOTS" || { echo 'runv8: RUNV8_BUNDLE_ROOTS must be comma-separated clean absolute paths other than /' >&2; exit 1; }
+case $RUNV8_STDIO_ROOTS in
+*:*) false ;;
+*) check_roots "$RUNV8_STDIO_ROOTS" ;;
+esac || { echo 'runv8: RUNV8_STDIO_ROOTS must be comma-separated clean absolute paths other than / and without a colon' >&2; exit 1; }
 # The directory's name is short on purpose: a task socket's path (<dir>/task-services/<64 characters>/task.sock)
 # must stay under the 108 bytes of a socket address.
 install -d -m 0700 -o root -g root /run/runv8-ded
-# A Manager that did not stop cleanly leaves its socket file, and the unit's ExecStartPost takes
-# the file as the sign that the Manager has started: remove it, so only this start's can be there.
-rm -f /run/runv8-ded/manager.sock
-# The Manager reads its policy only from below its runtime directory.
-install -m 0600 -o root -g root /etc/runv8/policy.json /run/runv8-ded/policy.json
-# CRI-O (RUNV8_ROOTS_PRIVATE=1) makes these 0700, parents included: a missing one is made so,
-# and one that is there is left as it is.
-if [ "${RUNV8_ROOTS_PRIVATE:-}" = 1 ]; then
-	(umask 077 && mkdir -p "$RUNV8_BUNDLE_ROOTS" "$RUNV8_STDIO_ROOTS")
-else
-	install -d -m 0711 "$RUNV8_BUNDLE_ROOTS"
-	install -d -m 0700 "$RUNV8_STDIO_ROOTS"
+# The Manager reads its policy only from below its runtime directory. It is put in place under
+# the Manager's writer lock, so that a running Manager keeps the one it started with and no two
+# prestarts write at once (one that finds the lock taken fails), and by a rename, so that a
+# reader sees one whole policy, the one put there last. A leftover of the staging name is
+# overwritten.
+lock=/run/runv8-ded/manager-writer.lock
+# A name that is there is checked to be a regular file before it is opened: opening a FIFO would
+# wait before flock could refuse. Its owner, mode and links are the Manager's to check.
+if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+	echo "runv8: $lock is not a regular file" >&2
+	exit 1
 fi
+mask=$(umask)
+umask 077
+exec 9>>"$lock"
+umask "$mask"
+flock -n 9 || { echo 'runv8: /run/runv8-ded is in use: the policy is left as it is' >&2; exit 1; }
+install -T -m 0600 -o root -g root /etc/runv8/policy.json /run/runv8-ded/.policy.tmp
+mv -fT /run/runv8-ded/.policy.tmp /run/runv8-ded/policy.json
+exec 9>&-
+# A directory that is there is left as it is, its mode too. A missing one is made: by CRI-O
+# (RUNV8_ROOTS_PRIVATE=1) 0700, parents included, and else with the mode containerd gives it.
+# Each is made with its mode at once, and from the top down: a root can lie below another, and
+# mkdir -p of the lower one alone would make the upper one as a mere parent.
+bundle_mode=0711
+if [ "${RUNV8_ROOTS_PRIVATE:-}" = 1 ]; then
+	umask 077
+	bundle_mode=0700
+fi
+make_root() {
+	case $1 in /*/*) make_root "${1%/*}" ;; esac
+	case ",$RUNV8_STDIO_ROOTS," in
+	*",$1,"*) mkdir -p -m 0700 -- "$1" ;;
+	*) case ",$RUNV8_BUNDLE_ROOTS," in
+		*",$1,"*) mkdir -p -m "$bundle_mode" -- "$1" ;;
+		*) mkdir -p -- "$1" ;;
+		esac ;;
+	esac
+}
+for root in $RUNV8_BUNDLE_ROOTS $RUNV8_STDIO_ROOTS; do make_root "$root"; done

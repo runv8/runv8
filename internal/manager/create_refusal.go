@@ -116,6 +116,8 @@ func (c *createCall) classify(err error) (error, createDecision, bool) {
 		switch reason {
 		case api.ReasonManagerNotReady:
 			decision.scope = diag.ScopeProcess
+		case api.ReasonTaskIDReclaiming:
+			decision.scope = diag.ScopeTask
 		case api.ReasonCleanupUncertain:
 			decision.next = diag.NextOperator
 		case api.ReasonRSSUnavailable:
@@ -155,6 +157,9 @@ func (c *createCall) emitDecision(d createDecision) {
 		sandbox = c.owner.sandbox
 	}
 	r.Set(diag.IDGroup, c.group).Set(diag.IDSandbox, sandbox)
+	if d.scope == diag.ScopeTask {
+		r.Set(diag.IDTask, c.request.TaskID)
+	}
 	stage := d.stage
 	if stage == "" {
 		stage = c.stage

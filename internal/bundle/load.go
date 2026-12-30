@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+
+	"github.com/runv8/runv8/internal/criruntime"
 )
 
 const (
@@ -21,7 +23,7 @@ const (
 var (
 	ErrInvalidBundle              = errors.New("invalid OCI bundle")
 	ErrInvalidIdentifier          = errors.New("invalid runtime identifier")
-	ErrInvalidAnnotations         = errors.New("invalid CRI-O annotations")
+	ErrInvalidAnnotations         = criruntime.ErrInvalidAnnotations
 	ErrInvalidManifest            = errors.New("invalid runv8 manifest")
 	ErrUnsupportedManifestAPI     = errors.New("unsupported runv8 manifest engine API")
 	ErrUnsupportedManifestVersion = errors.New("unsupported runv8 manifest format version")
@@ -37,22 +39,11 @@ var (
 )
 
 const (
-	AnnotationContainerType = "io.kubernetes.cri-o.ContainerType"
-	AnnotationSandboxID     = "io.kubernetes.cri-o.SandboxID"
-	// containerd's CRI plugin writes the same facts under its own names.
-	AnnotationContainerdContainerType = "io.kubernetes.cri.container-type"
-	AnnotationContainerdSandboxID     = "io.kubernetes.cri.sandbox-id"
-	AnnotationStopSignal              = "org.opencontainers.image.stopSignal"
-	AnnotationImageDigest             = reservedAnnotationPrefix + "image-digest"
-	// AnnotationSandboxNamespace is the Pod's namespace (containerd's CRI).
-	AnnotationSandboxNamespace = "io.kubernetes.cri.sandbox-namespace"
+	AnnotationStopSignal  = "org.opencontainers.image.stopSignal"
+	AnnotationImageDigest = reservedAnnotationPrefix + "image-digest"
 	// AnnotationHostGroup is a Pod annotation naming the Host group, passed
-	// through by containerd's pod_annotations setting.
-	AnnotationHostGroup     = podAnnotationPrefix + "host-group"
-	annotationCRIStopSignal = "io.kubernetes.cri-o.StopSignal"
-	// CRI-O's names for the Pod's namespace and cgroup parent.
-	annotationCRIONamespace    = "io.kubernetes.cri-o.Namespace"
-	annotationCRIOCgroupParent = "io.kubernetes.cri-o.CgroupParent"
+	// through by the container runtime where it is configured to.
+	AnnotationHostGroup = podAnnotationPrefix + "host-group"
 
 	// podAnnotationPrefix and reservedAnnotationPrefix are the one domain the
 	// product names, runv8.dev, in its two spellings: a Kubernetes annotation
@@ -83,7 +74,7 @@ type Manifest struct {
 // bundle has no module, so its Digest is empty.
 type Bundle struct {
 	// RootPath is the OCI root.path: where the rootfs is, or where a runtime
-	// that passes the rootfs as mounts (containerd) expects it.
+	// that passes the rootfs as mounts expects it.
 	RootPath string
 	Identity Identity
 	// CgroupsPath and CgroupParent are copied from the same validated config
@@ -91,7 +82,7 @@ type Bundle struct {
 	CgroupsPath  string
 	CgroupParent string
 	// NetworkNSPath is the Pod's network namespace a sandbox config names
-	// (containerd's CRI pins it under /run/netns); the Front listens there.
+	// (a CRI pins it under a directory of its own); the Front listens there.
 	NetworkNSPath string
 	// Namespace and HostGroup feed the Manager's group_by policy.
 	Namespace        string
@@ -120,8 +111,8 @@ func (b Bundle) Environment() map[string]string {
 }
 
 // LoadConfig validates config.json alone and reads no module: it identifies a
-// bundle whose rootfs is not mounted yet, such as containerd's when the launcher
-// starts. Create still pins the module with LoadRoot.
+// bundle whose rootfs is not mounted yet, as when the launcher starts for a
+// runtime that passes the rootfs as mounts. Create still pins the module with LoadRoot.
 // The caller authenticates the bundle root walk and passes its pinned proc-fd
 // path when this identity will authorize a Create or CLI delete; LoadConfig
 // alone does not establish trust in a pathname.

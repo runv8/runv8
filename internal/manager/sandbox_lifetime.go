@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"github.com/runv8/runv8/internal/criruntime"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/fsguard"
 	"math"
@@ -36,37 +37,69 @@ type sandboxLifetime struct {
 	changed       chan struct{}
 	accepted      uint64
 	workerRunning bool
+	// infraGone: the sandbox's infra task has been deleted or finalized, or its
+	// Delete recorded. Such a lifetime takes no further Create, of the infra task
+	// or of an app: the Front's HTTP socket is taken only once and the task's
+	// Delete has one saved answer, so a second infra task could use neither. A
+	// container runtime makes a failed sandbox again under a new ID. It is never
+	// cleared.
+	infraGone bool
 }
 
-// The incarnation high water outlives every sandbox; exhausting it closes this
-// writer.
-func (m *Manager) ensureSandboxIncarnationLocked(sandbox, family string) (uint64, error) {
-	if m.poisoned {
-		return 0, ErrManagerNotReady
+// noteInfraGoneLocked sets infraGone on the sandbox's lifetime, if that is still
+// the incarnation the infra task was made in.
+func (m *Manager) noteInfraGoneLocked(sandbox string, incarnation uint64) {
+	if lifetime := m.sandboxLifetimes[sandbox]; lifetime != nil && lifetime.row.Incarnation == incarnation {
+		lifetime.infraGone = true
 	}
-	if !fsguard.ValidID(sandbox) || family != "crio" && family != "containerd" {
-		return 0, ErrFailedPrecondition
+}
+
+// infraGoneLocked reports infraGone of the sandbox's current lifetime.
+func (m *Manager) infraGoneLocked(sandbox string) bool {
+	lifetime := m.sandboxLifetimes[sandbox]
+	return lifetime != nil && lifetime.infraGone
+}
+
+// sandboxForCreateLocked answers the lifetime a Create of sandbox with this
+// family is recorded in: the present one, or the one it would make. Nothing is
+// recorded and no incarnation is spent until recordSandboxLocked, in the same
+// hold: a Create which is refused meanwhile leaves no sandbox behind. The
+// incarnation high water outlives every sandbox; exhausting it closes this
+// writer.
+func (m *Manager) sandboxForCreateLocked(sandbox, family string) (*sandboxLifetime, error) {
+	if m.poisoned {
+		return nil, ErrManagerNotReady
+	}
+	if !fsguard.ValidID(sandbox) || !criruntime.Known(family) {
+		return nil, ErrFailedPrecondition
 	}
 	if m.sandboxRetirements[sandbox].SandboxID != "" {
-		return 0, ErrFailedPrecondition
+		return nil, ErrFailedPrecondition
 	}
 	if prior := m.sandboxLifetimes[sandbox]; prior != nil {
 		if prior.row.Retiring || prior.row.AnnotationFamily != family {
-			return 0, ErrFailedPrecondition
+			return nil, ErrFailedPrecondition
 		}
-		return prior.row.Incarnation, nil
+		return prior, nil
 	}
 	if m.sandboxHighWater == math.MaxUint64 {
 		m.poisonLocked("resource_exhausted", "reserve", ErrResourceExhausted)
-		return 0, ErrResourceExhausted
+		return nil, ErrResourceExhausted
 	}
-	next := m.sandboxHighWater + 1
-	m.sandboxHighWater = next
 	now := time.Now().UTC()
-	row := sandboxRow{SchemaVersion: diag.RecordSchema, SandboxID: sandbox, Incarnation: next, AnnotationFamily: family, LastAdapterStart: now}
-	if m.sandboxLifetimes == nil {
-		m.sandboxLifetimes = make(map[string]*sandboxLifetime)
+	row := sandboxRow{SchemaVersion: diag.RecordSchema, SandboxID: sandbox, Incarnation: m.sandboxHighWater + 1, AnnotationFamily: family, LastAdapterStart: now}
+	return &sandboxLifetime{row: row, changed: make(chan struct{})}, nil
+}
+
+// recordSandboxLocked records the lifetime sandboxForCreateLocked answered, if it
+// is a new one, for the owner session; a present one is that session's already.
+func (m *Manager) recordSandboxLocked(lifetime *sandboxLifetime, session string) {
+	sandbox := lifetime.row.SandboxID
+	if m.sandboxLifetimes[sandbox] == lifetime {
+		return
 	}
-	m.sandboxLifetimes[sandbox] = &sandboxLifetime{row: row, changed: make(chan struct{})}
-	return next, nil
+	m.sandboxHighWater = lifetime.row.Incarnation
+	m.sandboxLifetimes[sandbox] = lifetime
+	lifetime.row.OwnerSession = session
+	m.bindTaskServiceContactsLocked(sandbox, lifetime)
 }

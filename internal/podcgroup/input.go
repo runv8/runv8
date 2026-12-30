@@ -11,6 +11,8 @@ import (
 	"path"
 	"regexp"
 	"strings"
+
+	"github.com/runv8/runv8/internal/criruntime"
 )
 
 var sliceName = regexp.MustCompile(`^(?:[A-Za-z0-9_.:-]|\\x[0-9A-Fa-f]{2})+\.slice$`)
@@ -24,8 +26,8 @@ func cleanCgroupPath(value string) bool {
 }
 
 // parseInput selects the Pod's cgroup from the bundle's linux.cgroupsPath and
-// the CRI-O CgroupParent, for both drivers (systemd and cgroupfs) and for a
-// CRI-O parent. An input that does not fit the driver, is missing, or names
+// the cgroup parent its runtime names, if any, for both drivers (systemd and
+// cgroupfs). An input that does not fit the driver, is missing, or names
 // two Pods is the bundle's fault (pod_cgroup_invalid); a driver the Manager
 // does not know is its configuration's (pod_cgroup_config).
 func parseInput(driver, cgroupsPath, parent string) (string, error) {
@@ -43,7 +45,7 @@ func parseInput(driver, cgroupsPath, parent string) (string, error) {
 			fromPath = parts[0]
 		}
 		if parent != "" && !validSlice(parent) {
-			return "", refuse(ReasonInvalid, fmt.Errorf("CRI-O CgroupParent %q is not a slice", parent))
+			return "", refuse(ReasonInvalid, fmt.Errorf("%s %q is not a slice", criruntime.CgroupParentName, parent))
 		}
 	case "cgroupfs":
 		if cgroupsPath != "" {
@@ -53,14 +55,14 @@ func parseInput(driver, cgroupsPath, parent string) (string, error) {
 			fromPath = path.Dir(cgroupsPath)
 		}
 		if parent != "" && !cleanCgroupPath(parent) {
-			return "", refuse(ReasonInvalid, fmt.Errorf("CRI-O CgroupParent %q is not an absolute clean cgroup path", parent))
+			return "", refuse(ReasonInvalid, fmt.Errorf("%s %q is not an absolute clean cgroup path", criruntime.CgroupParentName, parent))
 		}
 	default:
 		return "", refuse(ReasonConfig, fmt.Errorf("unsupported cgroup_driver %q", driver))
 	}
 	if parent != "" {
 		if fromPath != "" && fromPath != parent {
-			return "", refuse(ReasonInvalid, fmt.Errorf("linux.cgroupsPath names Pod %q, but CRI-O CgroupParent is %q", fromPath, parent))
+			return "", refuse(ReasonInvalid, fmt.Errorf("linux.cgroupsPath names Pod %q, but %s is %q", fromPath, criruntime.CgroupParentName, parent))
 		}
 		return parent, nil
 	}

@@ -84,7 +84,8 @@ const (
 	ScopeIdle = "idle"
 )
 
-// Next actions, for WARN and ERROR.
+// Next actions, for WARN and ERROR. NextRetry says that trying again can
+// succeed, not who tries: a later request, or a retry of the program's own.
 const (
 	NextRetry          = "retry"
 	NextNone           = "none"
@@ -117,18 +118,22 @@ const (
 	// where it was found.
 	EventManagerAdmissionClosed = "manager.admission_closed"
 
-	EventTaskServiceCall       = "task_service.call"
-	EventTaskServiceHandler    = "task_service.handler"
-	EventTaskCreated           = "task.created"
-	EventTaskStartFailed       = "task.start_failed"
-	EventTaskPhase             = "task.phase"
-	EventTaskExitSettled       = "task.exit_settled"
-	EventTaskExitFileFailed    = "task.exit_file_failed"
+	EventTaskServiceCall    = "task_service.call"
+	EventTaskServiceHandler = "task_service.handler"
+	EventTaskCreated        = "task.created"
+	EventTaskStartFailed    = "task.start_failed"
+	EventTaskPhase          = "task.phase"
+	EventTaskExitSettled    = "task.exit_settled"
+	EventTaskExitFileFailed = "task.exit_file_failed"
+	// EventTaskExitFileRepeated: the exit file of one container was exchanged
+	// count times for the same exit.
+	EventTaskExitFileRepeated  = "task.exit_file_repeated"
 	EventTaskStop              = "task.stop"
 	EventTaskRetired           = "task.retired"
 	EventTaskDeleteRequested   = "task.delete_requested"
 	EventTaskTombstoneRecorded = "task.tombstone_recorded"
 	EventTaskDeleteAnswered    = "task.delete_answered"
+	EventTaskDeleteStoreFailed = "task.delete_store_failed"
 	EventSandboxRetired        = "sandbox.retired"
 	EventTaskDeleteRefused     = "task.delete_refused"
 	// EventTaskEnd: an app task's end reached a checkpoint (stage); reason is
@@ -212,11 +217,7 @@ const (
 	// The parent of a Pod's slice could not be made to keep the cpuset
 	// controller enabled for its Pod slices; kubelet may replace runv8 Pods
 	// there while Pods come and go.
-	EventNodeCpusetNotKept = "node.cpuset_not_kept"
-	// The runtime directory is too long for the task service socket of a
-	// sandbox with a 64-byte ID.
-	EventManagerSocketPathTooLong = "manager.socket_path_too_long"
-
+	EventNodeCpusetNotKept     = "node.cpuset_not_kept"
 	EventLauncherStart         = "launcher.start"
 	EventLauncherDelete        = "launcher.delete"
 	EventLauncherLevelKept     = "launcher.level_kept"
@@ -254,8 +255,8 @@ const (
 
 var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, EventManagerStart, EventManagerReady,
 	EventManagerStopBegin, EventManagerStopEnd, EventManagerExit, EventManagerLogFallback,
-	EventTaskCreated, EventTaskStartFailed, EventTaskPhase, EventTaskExitSettled, EventTaskExitFileFailed,
-	EventTaskServiceCall, EventTaskServiceHandler, EventTaskStop, EventTaskRetired, EventTaskDeleteRequested, EventTaskTombstoneRecorded, EventTaskDeleteAnswered, EventSandboxRetired, EventHostCallWritten, EventHostCallDone, EventHostExitRecorded, EventHostExitReturn, EventHostExitFailed, EventHostRetired,
+	EventTaskCreated, EventTaskStartFailed, EventTaskPhase, EventTaskExitSettled, EventTaskExitFileFailed, EventTaskExitFileRepeated,
+	EventTaskServiceCall, EventTaskServiceHandler, EventTaskStop, EventTaskRetired, EventTaskDeleteRequested, EventTaskTombstoneRecorded, EventTaskDeleteAnswered, EventTaskDeleteStoreFailed, EventSandboxRetired, EventHostCallWritten, EventHostCallDone, EventHostExitRecorded, EventHostExitReturn, EventHostExitFailed, EventHostRetired,
 	EventAuthRefused, EventAdmissionRefused, EventGroupFenceSet, EventGroupFenceClear, EventGroupBlocked, EventSandboxRetirementBegun, EventHostLossReleased, EventRPCStage, EventRPCDone,
 	EventRPCCall, EventRPCNotSubmitted, EventRPCPartialWrite, EventRPCCallerEnded, EventRPCLateAnswer, EventRPCResponseRejected,
 	EventTaskServiceManagerRegistered, EventTaskServiceManagerOpened, EventTaskServiceManagerLost,
@@ -266,7 +267,7 @@ var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, Even
 	EventHostStart, EventHostReady, EventHostStop, EventHostConfigRefused, EventHostConnectionClosed, EventHostConnectionLost,
 	EventHostSummary, EventHostCallForget, EventIsolateCreated, EventIsolateDestroyed, EventInvokeEntered, EventInvokeExited,
 	EventInvokeRejected, EventExecutionTimeoutClaimed, EventExecutionKilled, EventWireViolation,
-	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerSocketPathTooLong, EventManagerAdmissionClosed)
+	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerAdmissionClosed)
 
 // Reason codes. A reason is a stable code from this fixed vocabulary.
 var reasons = set(
@@ -275,6 +276,7 @@ var reasons = set(
 	// start and exit stages of the Manager
 	"args", "writer_lock", "policy_file", "start_empty", "boot_id", "supervisor_init", "hostpool_init", "front_init",
 	"recovery", "socket_owner", "ipc_bind", "activation_bind", "serve", "log_open", "bundle_filesystems", "pod_cgroup_init",
+	"runtime_lock",
 	// Supervisor deadlines.
 	"deadline",
 	// Classified Manager operation answers.
@@ -286,7 +288,7 @@ var reasons = set(
 	// a refused Create's closed reasons (api.Reason*) that no earlier list has
 	api.ReasonHostStartAbandoned, api.ReasonMemoryBudget, api.ReasonManagerNotReady, api.ReasonProtocolError, api.ReasonInternalError,
 	api.ReasonPodCgroupInvalid, api.ReasonPodCgroupConfig, api.ReasonPodCgroupOutsideRoot, api.ReasonPodCgroupInactive,
-	api.ReasonPodCgroupIncomplete, api.ReasonPodCgroupUnavailable, api.ReasonHandlerNotServed,
+	api.ReasonPodCgroupIncomplete, api.ReasonPodCgroupUnavailable, api.ReasonHandlerNotServed, api.ReasonTaskIDReclaiming,
 	// authorization
 	"unknown_task", "stale_generation", "invalid_owner", "permission_denied", "owner_lease_expired",
 	"not_ready", "task_finalized", "other",
@@ -297,6 +299,9 @@ var reasons = set(
 	"task_service_lost", "rss_unavailable", "host_identity_changed", "create_failed", "start_failed",
 	"invoke_failed", "exit_unproven", "front_lost",
 	"cleanup_uncertain", "finalize_failed", "host_answer_impossible",
+	// task.exit_file_failed: the container runtime's exits directory is on
+	// another mount than the runtime directory.
+	"other_mount",
 	// causes of a task's end, and what a request that waited for it waits for
 	"create_aborted", "create_refused", "deleted", "exited",
 	"exit_unknown", "end_not_sent", "prepare_unanswered", "forget_unanswered",

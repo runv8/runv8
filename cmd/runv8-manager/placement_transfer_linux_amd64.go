@@ -96,6 +96,9 @@ func transferPlacement(ctx context.Context, runtimeDir, assignmentsDir, gatewayD
 	if now, err := inspect(routeSocket); err != nil || now.Dev != route.Dev || now.Ino != route.Ino {
 		return errors.New("route socket changed")
 	}
+	if err := checkManagerContext(ctx); err != nil {
+		return err
+	}
 	httpFD, err := podfront.BindPodHTTP(netns)
 	if err != nil {
 		return err
@@ -108,6 +111,9 @@ func transferPlacement(ctx context.Context, runtimeDir, assignmentsDir, gatewayD
 		return err
 	}
 	assignment := placement.SandboxAssignment{SandboxID: request.SandboxID, AssignmentID: hex.EncodeToString(nonce[:]), GatewayGeneration: hex.EncodeToString(identity.InvocationID[:]), SocketPath: routeSocket, SocketDev: uint64(route.Dev), SocketIno: route.Ino}
+	if err := checkManagerContext(ctx); err != nil {
+		return err
+	}
 	// Store may publish before returning a sync error; removal is guarded by
 	// the full fresh assignment identity, so it cannot remove another route.
 	sendAttempted := false

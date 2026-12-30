@@ -101,7 +101,7 @@ func (m *Manager) deletedTaskSnapshotLocked(ctxOwner *ownerCapability, row tombs
 	if !m.validDeletedBundleTombstone(row) {
 		return Snapshot{}, ErrCorrupt
 	}
-	return Snapshot{Key: row.Key, State: StateDeleted, TaskKind: row.TaskKind, BundleDir: row.BundleDir, TaskPID: row.SandboxPID, Exit: copyTaskExit(row.Exit)}, nil
+	return Snapshot{Key: row.Key, State: StateDeleted, TaskKind: row.TaskKind, BundleDir: row.BundleDir, AnnotationFamily: row.AnnotationFamily, TaskPID: row.SandboxPID, Exit: copyTaskExit(row.Exit)}, nil
 }
 
 func (m *Manager) retainedTaskSnapshotLocked(owner *ownerCapability, key hostproto.TaskKey) (Snapshot, error) {

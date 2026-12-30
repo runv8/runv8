@@ -26,7 +26,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const Directory = "dedicated"
 const maxRecord = 128 << 10
 const maxEntries = 16384
 

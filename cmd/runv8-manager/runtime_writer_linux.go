@@ -13,8 +13,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const managerRuntimeWriterLockName = "manager-writer.lock"
-
 const managerWriterLockPollInterval = 10 * time.Millisecond
 
 type managerRuntimeWriterLock struct {
@@ -27,6 +25,8 @@ type managerRuntimeWriterLock struct {
 	closed       bool
 }
 
+// acquireManagerRuntimeWriterLock takes the writer lock of runtimeDir. While
+// another process holds it, it waits until ctx ends.
 func acquireManagerRuntimeWriterLock(ctx context.Context, runtimeDir string) (*managerRuntimeWriterLock, error) {
 	if ctx == nil {
 		return nil, errors.New("manager writer-lock context is nil")
@@ -140,6 +140,26 @@ func acquireManagerRuntimeWriterLock(ctx context.Context, runtimeDir string) (*m
 	}, nil
 }
 
+// lockCommonRuntimeDir takes the lock that keeps a single Manager and Gateways apart: a flock of the
+// common runtime directory itself, exclusive (how is unix.LOCK_EX) for a single Manager, which empties
+// that directory, and shared (unix.LOCK_SH) for a Gateway, which runs on what the placement Manager
+// keeps there. It does not wait. fd is the open directory at path; the lock lasts as long as it stays
+// open. It rests on the directory not being replaced by another while a process holds the lock.
+func lockCommonRuntimeDir(path string, fd, how int) error {
+	err := unix.Flock(fd, how|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return fmt.Errorf("the common runtime directory %s is in use: make sure that the Gateways, or the earlier Manager, have stopped: %w", path, err)
+	}
+	if err != nil {
+		return fmt.Errorf("lock the common runtime directory %s: %w", path, err)
+	}
+	device, inode, err := managerDirectoryIdentity(fd)
+	if err != nil {
+		return err
+	}
+	return verifyManagerDirectoryPath(path, fd, device, inode)
+}
+
 func managerDirectoryIdentity(fd int) (uint64, uint64, error) {
 	var metadata unix.Stat_t
 	if err := unix.Fstat(fd, &metadata); err != nil {
@@ -248,17 +268,20 @@ func (lock *managerRuntimeWriterLock) Close() error {
 	lock.mu.Unlock()
 
 	var closeErr error
+	// The directory first, which gives up a single Manager's lock on it
+	// (lockCommonRuntimeDir): the next one waits for the writer lock and then
+	// takes that one without waiting.
+	if runtimeDirFD >= 0 {
+		if err := unix.Close(runtimeDirFD); err != nil {
+			closeErr = fmt.Errorf("close pinned manager runtime directory: %w", err)
+		}
+	}
 	if fd >= 0 {
-		if err := unix.Flock(fd, unix.LOCK_UN); err != nil {
+		if err := unix.Flock(fd, unix.LOCK_UN); err != nil && closeErr == nil {
 			closeErr = fmt.Errorf("release manager runtime writer lock: %w", err)
 		}
 		if err := unix.Close(fd); err != nil && closeErr == nil {
 			closeErr = fmt.Errorf("close manager runtime writer lock: %w", err)
-		}
-	}
-	if runtimeDirFD >= 0 {
-		if err := unix.Close(runtimeDirFD); err != nil && closeErr == nil {
-			closeErr = fmt.Errorf("close pinned manager runtime directory: %w", err)
 		}
 	}
 	return closeErr

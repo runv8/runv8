@@ -56,7 +56,7 @@ cmd/containerd-shim-runv8-v2 -> internal/taskservice
 cmd/containerd-shim-runv8-v2 -> internal/version
 cmd/runv8-manager -> internal/api
 cmd/runv8-manager -> internal/bundle
-cmd/runv8-manager -> internal/crioexits
+cmd/runv8-manager -> internal/criruntime
 cmd/runv8-manager -> internal/dedicatedjournal
 cmd/runv8-manager -> internal/diag
 cmd/runv8-manager -> internal/diaglog
@@ -72,6 +72,7 @@ cmd/runv8-manager -> internal/rolerun
 cmd/runv8-manager -> internal/supervisor
 cmd/runv8-manager -> internal/taskservice
 internal/api -> internal/bundle
+internal/bundle -> internal/criruntime
 internal/bundle -> internal/jsontext
 internal/dedicatedjournal -> internal/fsguard
 internal/dedicatedjournal -> internal/hostproto
@@ -101,7 +102,7 @@ internal/launchsvc -> internal/bundle
 internal/launchsvc -> internal/fsguard
 internal/manager -> internal/api
 internal/manager -> internal/bundle
-internal/manager -> internal/crioexits
+internal/manager -> internal/criruntime
 internal/manager -> internal/diag
 internal/manager -> internal/diaglog
 internal/manager -> internal/fsguard
@@ -116,6 +117,8 @@ internal/manager -> internal/supervisor
 internal/placement -> internal/bundle
 internal/placement -> internal/fsguard
 internal/placement -> internal/privatedir
+internal/placement -> internal/systembus
+internal/podcgroup -> internal/criruntime
 internal/podfront -> internal/api
 internal/podfront -> internal/bundle
 internal/podfront -> internal/hostproto
@@ -135,6 +138,7 @@ internal/supervisor -> internal/podcgroup
 internal/supervisor -> internal/systembus
 internal/taskservice -> internal/api
 internal/taskservice -> internal/bundle
+internal/taskservice -> internal/criruntime
 internal/taskservice -> internal/diag
 internal/taskservice -> internal/diaglog
 internal/taskservice -> internal/logbuf

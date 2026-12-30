@@ -40,13 +40,12 @@ type ownerEndpoint interface {
 // reject a request value, call the Manager and record a refused or internal
 // outcome. ctx carries the request's diagnostic keys.
 
-func (s *IPCServer) ownerCreate(ctx context.Context, owner ownerEndpoint, payload api.CreateRequest) (_ api.Generation, err error) {
+func (s *IPCServer) ownerCreate(ctx context.Context, owner ownerEndpoint, payload api.CreateRequest) (_ api.Created, err error) {
 	defer s.recordOwnerCall(ctx, api.MethodCreate, &err)
 	if ctx, err = owner.capability(ctx); err != nil {
-		return api.Generation{}, err
+		return api.Created{}, err
 	}
-	generation, err := s.manager.Create(ctx, createRequestFromAPI(payload))
-	return apiGeneration(generation), err
+	return s.manager.Create(ctx, createRequestFromAPI(payload))
 }
 
 func (s *IPCServer) ownerStart(ctx context.Context, owner ownerEndpoint, payload api.TaskKeyRequest) (_ api.EmptyResult, err error) {

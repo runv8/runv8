@@ -112,10 +112,11 @@ func New(bootID string, writer *diaglog.Writer) (*Runner, error) {
 
 // FrontAcceptFailed records that the Front of identity could not accept a
 // connection for want of a file descriptor, and goes on trying; failures is how
-// many such accepts failed since its previous record.
-func (r *Runner) FrontAcceptFailed(identity Identity, cause error, failures int64) {
+// many such accepts failed since its previous record. It reports whether the
+// record was queued: the log's limits may drop it.
+func (r *Runner) FrontAcceptFailed(identity Identity, cause error, failures int64) bool {
 	if r.diag == nil {
-		return
+		return false
 	}
 	record := diag.New(diag.LevelWarn, diag.EventFrontAcceptFailed)
 	record.Result, record.Reason = diag.ResultFailed, "resource_exhausted"
@@ -126,7 +127,7 @@ func (r *Runner) FrontAcceptFailed(identity Identity, cause error, failures int6
 		diag.Sentinel{Err: syscall.ENFILE, Class: diag.ClassResourceExhausted},
 	).Apply(&record)
 	subject(&record, identity)
-	r.diag.Emit(record)
+	return r.diag.Emit(record)
 }
 
 // Serve is one role's body. It receives the run's identity before it is

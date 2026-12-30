@@ -17,12 +17,20 @@ RuntimeDirectoryPreserve=yes
 # The directory of the container runtime that the Manager trusts: k3s's containerd here. On a
 # CRI-O node a drop-in replaces it (deploy/runv8-cri-o.conf). The prestart reads it too.
 Environment=RUNV8_BUNDLE_ROOTS=/run/k3s/containerd/io.containerd.runtime.v2.task
+# The Gateways' FIFO roots, with their default (deploy/runv8-gw@.service). The Manager does not use
+# them: its prestart, which runs first, makes a missing one in the same order and with the same mode
+# as theirs, so that it is not made as a mere parent of a bundle root.
+Environment=RUNV8_STDIO_ROOTS=/run/k3s/containerd/io.containerd.grpc.v1.cri
+Environment=RUNV8_CRIO_EXITS_DIR=
+# --runtime-dir, for the commands a drop-in adds (deploy/runv8-cri-o.conf).
+Environment=RUNV8_RUNTIME_DIR=/run/runv8
 ExecStartPre=/usr/local/libexec/runv8/runv8-manager-prestart
 ExecStart=/usr/local/bin/runv8-manager --placement \
   --gateway-scope=group \
   --runtime-dir=/run/runv8 \
   --policy-file=/run/runv8/policy.json \
-  --bundle-roots=${RUNV8_BUNDLE_ROOTS}
+  --bundle-roots=${RUNV8_BUNDLE_ROOTS} \
+  --crio-exits-dir=${RUNV8_CRIO_EXITS_DIR}
 StandardError=journal
 Restart=on-failure
 

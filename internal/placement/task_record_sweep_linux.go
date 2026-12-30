@@ -39,8 +39,8 @@ func ListSandboxIDs(path, root string) ([]string, error) {
 }
 
 // ListTaskRecords reads the key of every claim and result file. A file that
-// cannot be read, or whose content does not belong to its name, is left out:
-// the caller keeps what it cannot read.
+// cannot be read, or whose content does not belong to its name, is left out: it
+// is known only by the other file of its key, if that one can be read.
 func ListTaskRecords(path, root string) ([]TaskRecord, error) {
 	names, dir, err := listAssignmentNames(path, root)
 	if err != nil {
@@ -50,10 +50,13 @@ func ListTaskRecords(path, root string) ([]TaskRecord, error) {
 	var records []TaskRecord
 	for _, name := range names {
 		index := strings.Index(name, taskRecordInfix)
-		if index <= 0 || !sandboxTaskRecordName(name[:index], name) {
+		if index <= 0 {
 			continue
 		}
-		result := strings.HasSuffix(name, ".result")
+		_, result, ok := sandboxTaskRecordName(name[:index], name)
+		if !ok {
+			continue
+		}
 		var key TaskClaimKey
 		if result {
 			var record taskDeleteRecord
@@ -80,9 +83,11 @@ func ListTaskRecords(path, root string) ([]TaskRecord, error) {
 	return records, nil
 }
 
-// RemoveTaskRecords removes the result and then the claim of key. A name that
+// RemoveTaskRecords removes the claim and then the result of key. A name that
 // is already gone is not an error. It takes no lock: a claim and a result are
-// written once, under the name of their key, and never replaced.
+// written once, under the name of their key, and never replaced. The claim goes
+// first, so that no claim is left whose result has been taken away, and a result
+// stored meanwhile is either removed here or by StoreTaskDeleteResult.
 func RemoveTaskRecords(path, root string, key TaskClaimKey) error {
 	dir, err := taskClaimDir(path, root)
 	if err != nil {
@@ -90,7 +95,7 @@ func RemoveTaskRecords(path, root string, key TaskClaimKey) error {
 	}
 	defer unix.Close(dir)
 	removed := false
-	for _, suffix := range []string{".result", ".claim"} {
+	for _, suffix := range []string{".claim", ".result"} {
 		name, err := taskClaimName(key, suffix)
 		if err != nil {
 			return err

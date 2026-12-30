@@ -25,7 +25,6 @@ import (
 	"github.com/coreos/go-systemd/v22/daemon"
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/bundle"
-	"github.com/runv8/runv8/internal/crioexits"
 	"github.com/runv8/runv8/internal/dedicatedjournal"
 	"github.com/runv8/runv8/internal/diaglog"
 	"github.com/runv8/runv8/internal/hostpool"
@@ -55,10 +54,10 @@ func main() {
 		}
 		return
 	}
-	// --leave-crio-exits BUNDLE_ROOT EXITS_DIR starts no Manager either: on CRI-O, systemd runs it
+	// --leave-crio-exits RUNTIME_DIR EXITS_DIR starts no Manager either: on CRI-O, systemd runs it
 	// after a runv8 service ended, however it ended (ExecStopPost= in deploy/runv8-cri-o.conf).
 	if len(os.Args) == 4 && os.Args[1] == "--leave-crio-exits" {
-		if err := crioexits.LeaveUnserved(os.Args[2], os.Args[3]); err != nil {
+		if err := leaveCrioExits(os.Args[2], os.Args[3]); err != nil {
 			fmt.Fprintf(os.Stderr, "runv8-manager: --leave-crio-exits: %v\n", err)
 			os.Exit(1)
 		}
@@ -149,17 +148,22 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		if err := lifetimeCtx.Err(); err != nil {
 			return err
 		}
+		if options.managerReady && readiness == nil {
+			return errors.New("manager readiness descriptor ownership was lost")
+		}
+		// Every unit of runv8 is Type=notify; without NOTIFY_SOCKET this does
+		// nothing. systemd is told first: a reader of the readiness descriptor
+		// is told nothing when that fails. --manager-ready-fd is for one who runs
+		// the Manager by hand; where it is given, a failure to write it fails the
+		// start as well, though systemd was already told. A READY sent while a
+		// stop arrives needs no guard: systemd ignores it, or cannot tell it from
+		// one sent just before the service ended.
+		if _, err := daemon.SdNotify(false, daemon.SdNotifyReady); err != nil {
+			return fmt.Errorf("notify readiness: %w", err)
+		}
 		if options.managerReady {
-			if readiness == nil {
-				return errors.New("manager readiness descriptor ownership was lost")
-			}
 			if err := readiness.WriteAndClose(); err != nil {
 				return err
-			}
-		}
-		if options.gateway || options.placement {
-			if _, err := daemon.SdNotify(false, daemon.SdNotifyReady); err != nil {
-				return fmt.Errorf("notify readiness: %w", err)
 			}
 		}
 		cancelStartup()
@@ -167,64 +171,70 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		recovery.Start()
 		return nil
 	}
-	// Task service sockets are made under --runtime-dir, and a Gateway's under
-	// the placement Manager's: that Manager warns for its Gateways.
-	if !options.gateway {
-		if warning, long := socketPathWarning(options.runtimeDir); long {
-			logs.writer.Emit(warning)
-		}
-	}
 	if options.placement {
 		return runPlacement(lifetimeCtx, startupCtx, options, policy, writerLock, cleanup, logs, ready)
 	}
 	var leases *placement.GatewayLeases
 	var placementRoot, assignmentsDir string
-	// A Gateway only ever runs what the placement Manager handed it, so it must be started with
-	// the directory where that hand-over is recorded; without it nothing could stop it from
-	// taking a Pod on its own.
-	root := os.Getenv("RUNV8_GATEWAY_PLACEMENT_DIR")
-	if err := checkGatewayPlacementRoot(options, root); err != nil {
-		return err
-	}
+	// bootID names this run of the Manager. A Gateway's is its unit's invocation, which its placement
+	// Manager knows it by.
+	var bootID string
+	// A Gateway only ever runs what the placement Manager handed it: parseArgs
+	// refuses one without the directory where that hand-over is recorded.
 	if options.gateway {
-		placementRoot = root
-		assignmentsDir = filepath.Join(root, "assignments")
-		fd, err := privatedir.Open(assignmentsDir, root)
+		placementRoot = options.placementDir
+		assignmentsDir = filepath.Join(placementRoot, "assignments")
+		// Shared with the other Gateways, taken before the assignments directory is opened, and never
+		// closed: it is held until this process ends.
+		logs.stage = "runtime_lock"
+		common, err := privatedir.Open(placementRoot, placementRoot)
+		if err != nil {
+			return commonRuntimeDirRefused(fmt.Errorf("open the common runtime directory: %w", err))
+		}
+		if err := lockCommonRuntimeDir(placementRoot, common, unix.LOCK_SH); err != nil {
+			return commonRuntimeDirRefused(err)
+		}
+		logs.stage = "start_empty"
+		fd, err := privatedir.Open(assignmentsDir, placementRoot)
 		if err != nil {
 			return fmt.Errorf("open gateway assignments directory: %w", err)
 		}
 		if err := unix.Close(fd); err != nil {
 			return fmt.Errorf("close gateway assignments directory: %w", err)
 		}
-		invocation := os.Getenv("INVOCATION_ID")
-		if !validManagerBootID(invocation) || invocation == "00000000000000000000000000000000" {
+		logs.stage = "boot_id"
+		bootID = os.Getenv("INVOCATION_ID")
+		if !validManagerBootID(bootID) || bootID == "00000000000000000000000000000000" {
 			return errors.New("gateway placement requires a valid systemd INVOCATION_ID")
 		}
-		leases = placement.NewGatewayLeases(assignmentsDir, root)
+		leases = placement.NewGatewayLeases(assignmentsDir, placementRoot)
+	}
+	// A single Manager is about to empty the directory that Gateways run on. It takes the lock on the
+	// writer lock's directory descriptor, so it holds it until it is done with that directory, its
+	// cleanup included: writerLock.Close gives it up, before the writer lock.
+	if !options.gateway && !options.dedicated {
+		logs.stage = "runtime_lock"
+		if err := lockCommonRuntimeDir(writerLock.runtimePath, writerLock.runtimeDirFD, unix.LOCK_EX); err != nil {
+			return commonRuntimeDirRefused(err)
+		}
 	}
 	logs.stage = "start_empty"
 	var startupErr error
 	// emptying names the cgroups of an earlier run that are still being emptied.
-	var emptying []string
+	var emptying map[string]supervisor.CgroupID
 	if options.gateway {
 		startupErr = startGateway(options, writerLock)
 	} else {
-		emptying, startupErr = startEmpty(options, writerLock, logs.writer)
+		emptying, cleanup.emptied, startupErr = startEmpty(lifetimeCtx, startupCtx, options, writerLock, logs.writer)
 	}
 	if err := startupErr; err != nil {
 		return err
 	}
 	logs.stage = "boot_id"
-	bootID, err := newManagerBootID()
-	if options.gateway {
-		if invocation := os.Getenv("INVOCATION_ID"); len(invocation) == 32 && validManagerBootID(invocation) {
-			if raw, decodeErr := hex.DecodeString(invocation); decodeErr == nil && hex.EncodeToString(raw) == invocation && invocation != "00000000000000000000000000000000" {
-				bootID, err = invocation, nil
-			}
+	if !options.gateway {
+		if bootID, err = newManagerBootID(); err != nil {
+			return fmt.Errorf("create manager boot ID: %w", err)
 		}
-	}
-	if err != nil {
-		return fmt.Errorf("create manager boot ID: %w", err)
 	}
 	// The Manager that runs Hosts itself keeps a dedicated journal: the single
 	// Manager and the Manager of --dedicated. The placement Manager runs no
@@ -235,6 +245,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	// unaffected. The Manager of --dedicated exists for those Pods alone.
 	var journal *dedicatedjournal.Journal
 	if !options.gateway {
+		logs.stage = "recovery"
 		if journal = openDedicatedJournal(options, writerLock, bootID); journal != nil {
 			cleanup.closeDedicatedJournal = journal.Close
 		} else if options.dedicated {
@@ -380,7 +391,6 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		BootID:                bootID,
 		GroupBy:               policy.groupBy,
 		BundleRoots:           options.bundleRoots,
-		CrioExitsDir:          options.crioExitsDir,
 		DeadDeleteTimeout:     options.deadDeleteTimeout,
 		AbandonedSandboxAfter: options.abandonedSandboxAfter,
 		HostMemoryMaxBytes:    options.hostMemoryMaxBytes,
@@ -421,21 +431,29 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 			return fileHold{lock}, nil
 		}
 		managerDependencies.ReleaseGatewayAssignment = leases.Retire
-		managerDependencies.ConfirmGatewayDelete = func(sandboxID, taskID, bundleDir string, identity api.BundleIdentity, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, error) {
+		managerDependencies.ConfirmGatewayDelete = func(sandboxID, taskID, bundleDir string, identity api.BundleIdentity, ownerSession string, sequence uint64, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, bool, error) {
 			key := placement.TaskClaimKey{SandboxID: sandboxID, TaskID: taskID, BundleDir: bundleDir, Bundle: bundle.Identity{
 				Directory:    bundle.FileIdentity(identity.Directory),
 				Config:       bundle.FileIdentity(identity.Config),
 				ConfigSHA256: identity.ConfigSHA256,
 			}}
-			stored, err := leases.ConfirmTaskDelete(sandboxID, key, placement.TaskDeleteResult{PID: uint32(answer.SandboxPID), ExitCode: uint32(answer.Exit.Code), ExitedAt: answer.Exit.ExitedAt})
+			stored, unrecorded, err := leases.ConfirmTaskDelete(sandboxID, key, ownerSession, sequence, placement.TaskDeleteResult{PID: uint32(answer.SandboxPID), ExitCode: uint32(answer.Exit.Code), ExitedAt: answer.Exit.ExitedAt})
 			if err != nil {
-				return answer, err
+				return answer, false, err
 			}
 			answer.Exit.Code, answer.Exit.ExitedAt, answer.SandboxPID = int32(stored.ExitCode), stored.ExitedAt, int(stored.PID)
-			return answer, nil
+			return answer, unrecorded, nil
 		}
 	}
 	logs.stage = "recovery"
+	// Only CRI-O has to be told of the exits: containerd learns of each by its
+	// own Wait, and the Manager is then given none.
+	if options.crioExitsDir != "" {
+		managerConfig.ExitNotices, err = openExitNotices(options, writerLock, placementRoot, bootID)
+		if err != nil {
+			return fmt.Errorf("recover manager state: open the markers of CRI-O exits: %w", err)
+		}
+	}
 	managed, err := manager.NewManagerWithStartupContext(startupCtx, managerConfig, managerDependencies)
 	if err != nil {
 		return fmt.Errorf("recover manager state: %w", err)

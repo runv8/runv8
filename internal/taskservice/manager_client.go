@@ -27,7 +27,7 @@ const managerWriteTimeout = time.Second
 // ManagerClient is the Manager as the Service calls it: the Manager's
 // in-process handle, wrapped by observedManagerClient.
 type ManagerClient interface {
-	Create(context.Context, api.CreateRequest) (api.Generation, error)
+	Create(context.Context, api.CreateRequest) (api.Created, error)
 	Start(context.Context, api.TaskKey) error
 	Stop(context.Context, api.TaskKey, api.StopRequest) error
 	AbortCreate(context.Context, string, uint64, string) error
@@ -49,8 +49,8 @@ type ManagerClient interface {
 	logDropSource
 }
 
-// managerRPCAttemptKey numbers a Create or AbortCreate sent again on the same
-// flight; the call records carry it.
+// managerRPCAttemptKey numbers an AbortCreate sent again on the same flight;
+// the call records carry it.
 type managerRPCAttemptKey struct{}
 
 // managerRPCSocketCheckKey carries the Service's socket check for diagnostics.

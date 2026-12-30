@@ -51,20 +51,22 @@ type Exit struct {
 
 // Snapshot is the State and LookupTask result. TaskPID is the task PID the
 // container runtime sees: the Manager's own PID for a task with a Front, else
-// zero.
+// zero. AnnotationFamily names the runtime whose bundle the task was created
+// from.
 type Snapshot struct {
-	Key       TaskKey  `json:"key"`
-	State     State    `json:"state"`
-	TaskKind  TaskKind `json:"task_kind"`
-	BundleDir string   `json:"bundle_dir"`
-	Stdout    string   `json:"stdout,omitempty"`
-	Stderr    string   `json:"stderr,omitempty"`
-	Terminal  bool     `json:"terminal"`
-	TaskPID   int      `json:"task_pid"`
-	HostID    string   `json:"host_id,omitempty"`
-	HostPID   int      `json:"host_pid,omitempty"`
-	WorkerID  uint16   `json:"worker_id,omitempty"`
-	Exit      *Exit    `json:"exit,omitempty"`
+	Key              TaskKey  `json:"key"`
+	State            State    `json:"state"`
+	TaskKind         TaskKind `json:"task_kind"`
+	BundleDir        string   `json:"bundle_dir"`
+	AnnotationFamily string   `json:"annotation_family,omitempty"`
+	Stdout           string   `json:"stdout,omitempty"`
+	Stderr           string   `json:"stderr,omitempty"`
+	Terminal         bool     `json:"terminal"`
+	TaskPID          int      `json:"task_pid"`
+	HostID           string   `json:"host_id,omitempty"`
+	HostPID          int      `json:"host_pid,omitempty"`
+	WorkerID         uint16   `json:"worker_id,omitempty"`
+	Exit             *Exit    `json:"exit,omitempty"`
 }
 
 // BundleFileIdentity is the statx identity read from a pinned bundle file.
@@ -84,7 +86,14 @@ type BundleIdentity struct {
 	ConfigSHA256 string             `json:"config_sha256"`
 }
 
-// CreateRequest is the Create payload; its result is a Generation.
+// Created is the result of a Create: the generation of the task and the task
+// PID its runtime is told.
+type Created struct {
+	Generation Generation `json:"generation"`
+	TaskPID    int        `json:"task_pid"`
+}
+
+// CreateRequest is the Create payload; its result is a Created.
 type CreateRequest struct {
 	OwnerSession   string            `json:"owner_session"`
 	CreateSequence uint64            `json:"create_sequence"`
@@ -198,8 +207,10 @@ type DeleteDeadRequest struct {
 	BundleIdentity      BundleIdentity `json:"bundle_identity"`
 	GatewayAssignmentID string         `json:"gateway_assignment_id,omitempty"`
 	GatewayGeneration   string         `json:"gateway_generation,omitempty"`
-	// BundleDir names the bundle of the task for the placement Manager, which
-	// finds the task's claim by it. A Manager that serves tasks itself ignores it.
+	// BundleDir is the launcher's bundle directory, normalized. The placement
+	// Manager finds the task's claim by it; a Manager that serves tasks itself
+	// refuses the Delete of a task made from another directory, and takes a
+	// request without one, which an earlier release's launcher sends to it.
 	BundleDir string `json:"bundle_dir,omitempty"`
 }
 

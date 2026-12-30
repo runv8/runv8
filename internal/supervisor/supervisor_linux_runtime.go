@@ -10,7 +10,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -441,7 +440,9 @@ func (s *Supervisor) verifyCgroupIdentity(process ProcessRecord) (*os.File, erro
 	return cgroupFD, nil
 }
 
-func readCgroupPopulation(cgroupFD int) (bool, error) {
+// CgroupPopulation reads whether the cgroup open as cgroupFD holds a process.
+// Anything but a line "populated 0" or "populated 1" is an error.
+func CgroupPopulation(cgroupFD int) (bool, error) {
 	data, err := readAtFile(cgroupFD, "cgroup.events", 4096)
 	if err != nil {
 		return false, err
@@ -742,11 +743,13 @@ func (s *Supervisor) closeActive(spawnID string) {
 
 // RejectUnknownPopulated fails if any cgroup under the configured subtree is
 // still populated, other than the ones named in Config.EmptyingCgroups. The
-// Manager calls it once at start, before it admits work.
+// Manager calls it once at start, before it admits work; the list is given up
+// after it.
 func (s *Supervisor) RejectUnknownPopulated() error {
 	if s == nil || s.state == nil {
 		return ErrInvalidConfig
 	}
+	defer func() { s.state.cfg.EmptyingCgroups = nil }()
 	return s.rejectUnknownPopulated()
 }
 
@@ -807,6 +810,12 @@ func (s *Supervisor) rejectUnknownPopulated() error {
 	return s.rejectPopulatedChildren()
 }
 
+// removedCgroup reports whether err is what opening or reading a cgroup that has
+// been removed answers: ENOENT for its names, ENODEV for a file opened before.
+func removedCgroup(err error) bool {
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENODEV)
+}
+
 // rejectPopulatedChildren is the scan of rejectUnknownPopulated below the
 // verified subtree root.
 func (s *Supervisor) rejectPopulatedChildren() error {
@@ -824,18 +833,34 @@ func (s *Supervisor) rejectPopulatedChildren() error {
 		return closeErr
 	}
 	for _, entry := range entries {
-		// An emptying cgroup is not opened: it may be removed at any moment.
-		if !entry.IsDir() || slices.Contains(s.state.cfg.EmptyingCgroups, entry.Name()) {
+		if !entry.IsDir() {
 			continue
 		}
-		group, _, err := s.openCgroup(entry.Name())
+		populated := false
+		group, st, err := s.openCgroup(entry.Name())
+		if err == nil {
+			// One still being emptied is not read. One made under its name since
+			// it was listed is another directory, and is read.
+			if emptying, ok := s.state.cfg.EmptyingCgroups[entry.Name()]; !ok || emptying != (CgroupID{Device: uint64(st.Dev), Inode: st.Ino}) {
+				populated, err = CgroupPopulation(int(group.Fd()))
+			}
+			_ = group.Close()
+		}
+		if removedCgroup(err) {
+			// Listed, then removed: a cgroup with a process cannot be. Only a
+			// name that is gone shows it: one that still opens, or that cannot
+			// be opened for another reason, cannot be told empty.
+			again, _, openErr := s.openCgroup(entry.Name())
+			if errors.Is(openErr, syscall.ENOENT) {
+				continue
+			}
+			if openErr == nil {
+				_ = again.Close()
+			}
+			return fmt.Errorf("check cgroup %s: %v (opened again: %v)", entry.Name(), err, openErr)
+		}
 		if err != nil {
 			return err
-		}
-		populated, populationErr := readCgroupPopulation(int(group.Fd()))
-		_ = group.Close()
-		if populationErr != nil {
-			return populationErr
 		}
 		if populated {
 			return fmt.Errorf("unknown populated cgroup remains under configured subtree")

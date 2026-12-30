@@ -47,7 +47,7 @@ import (
 //     reservation is released in the hold that makes it settled;
 //   - finalized: its tombstone is written (finalizeTaskLocked).
 //
-// State (CREATED .. DELETED) stays what containerd sees. Exit, DestroyAck,
+// State (CREATED .. DELETED) stays what the runtime sees. Exit, DestroyAck,
 // PrepareReleased and settle past ending are written by
 // commitTaskEvidenceLocked only.
 type taskSettle uint8
@@ -1102,13 +1102,19 @@ func (m *Manager) noteTaskEndFailureLocked(task *taskRecord, method hostproto.Me
 	m.logTaskEndFailed(task, method, err, again)
 }
 
+// finalizingFailedCreate reports that the finalization wanted of task is a
+// failed, aborted or refused Create's.
+func finalizingFailedCreate(task *taskRecord) bool {
+	return task.finalizeWanted == finalizeByAbort || task.finalizeWanted == finalizeByRefusal
+}
+
 // finalizeSettledTaskLocked finalizes a settled task for whoever asked. A
-// failed, aborted or refused Create is DELETED for containerd, and its Host,
+// failed, aborted or refused Create is DELETED for the runtime, and its Host,
 // which may now have no user, is asked whether it is idle; any other task
 // keeps its State.
 func (m *Manager) finalizeSettledTaskLocked(task *taskRecord) error {
 	state := task.State
-	create := task.finalizeWanted == finalizeByAbort || task.finalizeWanted == finalizeByRefusal
+	create := finalizingFailedCreate(task)
 	if create {
 		state = StateDeleted
 	}

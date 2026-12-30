@@ -125,7 +125,7 @@ func LoadGatewayStopEvidence(path, root, instance string, invocation [16]byte) e
 }
 
 func loadGatewayStopEvidence(dir int, name string, want []byte, syncFile bool) error {
-	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	fd, err := openRecord(dir, name, unix.O_RDONLY)
 	if err != nil {
 		return err
 	}

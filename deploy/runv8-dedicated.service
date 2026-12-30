@@ -5,7 +5,11 @@ Requires=dbus.service
 Before=k3s.service crio.service
 
 [Service]
-Type=exec
+# The Manager says it is ready once it has initialized and listens on its socket, as it goes on to
+# accept. runv8-delegate-memory, which starts it, execs it: the process that says so is the unit's
+# main one.
+Type=notify
+NotifyAccess=main
 Delegate=yes
 DelegateSubgroup=manager
 # The runtime directory (and the journal of the Hosts it started) outlives a restart: the next
@@ -19,6 +23,8 @@ Environment=RUNV8_BUNDLE_ROOTS=/run/k3s/containerd/io.containerd.runtime.v2.task
 Environment=RUNV8_STDIO_ROOTS=/run/k3s/containerd/io.containerd.grpc.v1.cri
 Environment=RUNV8_ROOTFS_ROOTS=/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs
 Environment=RUNV8_CRIO_EXITS_DIR=
+# The runtime directory of --dedicated, for the commands a drop-in adds (deploy/runv8-cri-o.conf).
+Environment=RUNV8_RUNTIME_DIR=/run/runv8-ded
 ExecStartPre=/usr/local/libexec/runv8/runv8-dedicated-prestart
 # The journal would name the log after the first command of ExecStart=, not after the Manager.
 SyslogIdentifier=runv8-manager
@@ -34,7 +40,6 @@ ExecStart=/usr/local/libexec/runv8/runv8-delegate-memory /sys/fs/cgroup/system.s
   --stdio-roots=${RUNV8_STDIO_ROOTS} \
   --rootfs-roots=${RUNV8_ROOTFS_ROOTS} \
   --crio-exits-dir=${RUNV8_CRIO_EXITS_DIR}
-ExecStartPost=/bin/sh -c 'for i in $(seq 100); do [ -S /run/runv8-ded/manager.sock ] && exit 0; sleep 0.1; done; exit 1'
 StandardError=journal
 Restart=on-failure
 

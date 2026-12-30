@@ -2,6 +2,7 @@ package taskservice
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,8 +19,8 @@ import (
 type logDropCause int
 
 const (
-	dropNoEntry    logDropCause = iota // no task entry for the record's key
-	dropNoSink                         // an entry without a sink
+	dropNoEntry    logDropCause = iota // no task output for the record's key
+	dropNoSink                         // a task output without a sink
 	dropSinkClosed                     // Sink.Write returned stdio.ErrClosed
 	dropOutOfOrder                     // Sink.Write returned stdio.ErrSequence: the Host's violation
 	dropNoLog                          // lost records whose report no FIFO took
@@ -46,16 +47,16 @@ type logDropSource interface {
 	DeliveredLogEvents() uint64
 }
 
-// entryDrops is a task entry's own breakdown of its no_sink, sink_closed,
+// taskDrops is a task output's own breakdown of its no_sink, sink_closed,
 // out_of_order and no_log drops. Each drop is also added once to the Service
-// total; removing the entry adds nothing.
-type entryDrops struct {
+// total; forgetting the output adds nothing.
+type taskDrops struct {
 	counts [numLogDropCauses]atomic.Uint64
 }
 
 type dropReportKey struct {
-	entry *taskEntry // nil: the Service scope
-	cause logDropCause
+	output *taskOutput // nil: the Service scope
+	cause  logDropCause
 }
 
 // logDrops is the Service's counters and its report state.
@@ -81,16 +82,16 @@ func (d *logDrops) poke() {
 	}
 }
 
-// countLogDrop adds n drops of cause, once to the Service total and, for an
-// entry, to the entry's breakdown. The first drops of the Service and of an
-// entry wake the reporter.
-func (s *Service) countLogDrop(cause logDropCause, entry *taskEntry, n uint64) {
+// countLogDrop adds n drops of cause, once to the Service total and, for a
+// task's record, to the task's breakdown. The first drops of the Service and of
+// a task wake the reporter.
+func (s *Service) countLogDrop(cause logDropCause, task *taskDrops, n uint64) {
 	d := s.logDrops
 	if d == nil || n == 0 {
 		return
 	}
 	first := d.counts[cause].Add(n) == n
-	if entry != nil && entry.drops != nil && entry.drops.counts[cause].Add(n) == n {
+	if task != nil && task.counts[cause].Add(n) == n {
 		first = true
 	}
 	if first {
@@ -153,7 +154,7 @@ func (s *Service) reportLogDropsWhere(final []string, want func(dropReportKey, u
 	// the exit report.
 	emit := func(key dropReportKey, total uint64, taskKey *api.TaskKey) int {
 		last := d.last[key]
-		if total < last || (total == last && !(exit && key.entry == nil)) {
+		if total < last || (total == last && !(exit && key.output == nil)) {
 			return 0
 		}
 		if !exit && !want(key, last) {
@@ -194,30 +195,23 @@ func (s *Service) reportLogDropsWhere(final []string, want func(dropReportKey, u
 		return emitted
 	}
 	s.mu.Lock()
-	entries := make([]*taskEntry, 0, len(s.byKey))
-	for _, entry := range s.byKey {
-		entries = append(entries, entry)
-	}
+	outputs := maps.Clone(s.outputs)
 	s.mu.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.final {
 		return emitted
 	}
-	live := make(map[*taskEntry]bool, len(entries))
-	for _, entry := range entries {
-		live[entry] = true
-		if entry.drops == nil {
-			continue
-		}
+	live := make(map[*taskOutput]bool, len(outputs))
+	for key, out := range outputs {
+		live[out] = true
 		for _, cause := range []logDropCause{dropNoSink, dropSinkClosed, dropOutOfOrder, dropNoLog} {
-			key := entry.key
-			emitted += emit(dropReportKey{entry: entry, cause: cause}, entry.drops.counts[cause].Load(), &key)
+			emitted += emit(dropReportKey{output: out, cause: cause}, out.drops.counts[cause].Load(), &key)
 		}
 	}
-	// A removed entry's breakdown is not kept (its drops are in the Service totals).
+	// A forgotten output's breakdown is not kept (its drops are in the Service totals).
 	for key := range d.last {
-		if key.entry != nil && !live[key.entry] {
+		if key.output != nil && !live[key.output] {
 			delete(d.last, key)
 		}
 	}

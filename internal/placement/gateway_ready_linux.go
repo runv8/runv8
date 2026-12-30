@@ -41,7 +41,7 @@ func LoadGatewayReady(path, root, instance string) ([16]byte, error) {
 
 func loadGatewayReady(dir int, name string, id []byte, syncFile bool) ([16]byte, error) {
 	var invocation [16]byte
-	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	fd, err := openRecord(dir, name, unix.O_RDONLY)
 	if err != nil {
 		return invocation, err
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,12 @@ type TaskDeleteResult struct {
 	PID      uint32    `json:"pid"`
 	ExitCode uint32    `json:"exit_code"`
 	ExitedAt time.Time `json:"exited_at"`
+}
+
+// answerable reports a result within the range that a Delete can answer with.
+func (r TaskDeleteResult) answerable() bool {
+	year := r.ExitedAt.UTC().Year()
+	return r.ExitCode <= math.MaxInt32 && !r.ExitedAt.IsZero() && year >= 1 && year <= 9999
 }
 
 type taskDeleteRecord struct {
@@ -78,15 +85,23 @@ func (claim TaskClaim) validate() error {
 	return nil
 }
 
-func taskClaimName(key TaskClaimKey, suffix string) (string, error) {
+// taskClaimDigest is the digest of key which names its record files.
+func taskClaimDigest(key TaskClaimKey) ([sha256.Size]byte, error) {
 	if err := key.validate(); err != nil {
-		return "", err
+		return [sha256.Size]byte{}, err
 	}
 	encoded, err := json.Marshal(key)
 	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(encoded), nil
+}
+
+func taskClaimName(key TaskClaimKey, suffix string) (string, error) {
+	digest, err := taskClaimDigest(key)
+	if err != nil {
 		return "", err
 	}
-	digest := sha256.Sum256(encoded)
 	return key.SandboxID + taskRecordInfix + hex.EncodeToString(digest[:]) + suffix, nil
 }
 
@@ -94,18 +109,66 @@ func taskClaimName(key TaskClaimKey, suffix string) (string, error) {
 // file, so one sandbox's records can be told apart by name alone.
 const taskRecordInfix = ".task-"
 
-// sandboxTaskRecordName reports whether name is exactly the name of a claim or
-// result file of sandboxID: the ID, the infix, 64 lower-case hex digits and one
-// of the two suffixes.
-func sandboxTaskRecordName(sandboxID, name string) bool {
-	rest, ok := strings.CutPrefix(name, sandboxID+taskRecordInfix)
-	if !ok || len(rest) < 64 {
-		return false
+// sandboxTaskRecordName takes apart the name of a claim or result file of
+// sandboxID: the ID, the infix, the key's digest in 64 lower-case hex digits and
+// one of the two suffixes. ok is false for every other name.
+func sandboxTaskRecordName(sandboxID, name string) (digest [sha256.Size]byte, result, ok bool) {
+	rest, found := strings.CutPrefix(name, sandboxID+taskRecordInfix)
+	if !found || len(rest) < 2*sha256.Size {
+		return digest, false, false
 	}
-	if strings.Trim(rest[:64], "0123456789abcdef") != "" {
-		return false
+	encoded, suffix := rest[:2*sha256.Size], rest[2*sha256.Size:]
+	if suffix != ".claim" && suffix != ".result" || strings.ContainsAny(encoded, "ABCDEF") {
+		return digest, false, false
 	}
-	return rest[64:] == ".claim" || rest[64:] == ".result"
+	if _, err := hex.Decode(digest[:], []byte(encoded)); err != nil {
+		return [sha256.Size]byte{}, false, false
+	}
+	return digest, suffix == ".result", true
+}
+
+// taskRecordBatch is how many names of the assignments directory, which holds
+// the records of every sandbox, are read at a time.
+const taskRecordBatch = 128
+
+// readSandboxTaskRecords gives record every claim and result file of sandboxID
+// that listing names. On an error the directory was not read to its end, and
+// nothing record was given is to be used.
+func readSandboxTaskRecords(listing *os.File, sandboxID string, record func(name string, digest [sha256.Size]byte, result bool)) error {
+	for {
+		names, err := listing.Readdirnames(taskRecordBatch)
+		for _, name := range names {
+			if digest, result, ok := sandboxTaskRecordName(sandboxID, name); ok {
+				record(name, digest, result)
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// recordedTaskBundles is the digest in the name of every claim and result file
+// of sandboxID, of whichever assignment. No record is read: an unreadable one
+// is known by its name too.
+func recordedTaskBundles(path, root, sandboxID string) (map[[sha256.Size]byte]bool, error) {
+	dir, _, err := sandboxLockDir(path, root, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	listing := os.NewFile(uintptr(dir), "assignments")
+	defer listing.Close()
+	digests := make(map[[sha256.Size]byte]bool)
+	err = readSandboxTaskRecords(listing, sandboxID, func(_ string, digest [sha256.Size]byte, _ bool) {
+		digests[digest] = true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return digests, nil
 }
 
 func taskClaimDir(path, root string) (int, error) {
@@ -153,21 +216,22 @@ func LoadTaskClaim(path, root string, key TaskClaimKey) (TaskClaim, error) {
 		return TaskClaim{}, err
 	}
 	if claim.Key != key || claim.validate() != nil {
-		return TaskClaim{}, unix.ESTALE
+		return TaskClaim{}, errNotTaskRecord
 	}
 	return claim, nil
 }
 
 // StoreTaskDeleteResult saves a confirmed result only for the matching claim.
-// The caller must serialize this operation with claim retirement.
+// The caller must serialize this operation with claim retirement. The placement
+// Manager's sweep (RemoveTaskRecords) is not serialized with it.
 func StoreTaskDeleteResult(path, root string, claim TaskClaim, result TaskDeleteResult) error {
 	if err := claim.validate(); err != nil {
 		return err
 	}
-	if result.ExitedAt.IsZero() || result.ExitedAt.Year() < 1 || result.ExitedAt.Year() > 9999 {
+	result.ExitedAt = result.ExitedAt.UTC()
+	if !result.answerable() {
 		return unix.EINVAL
 	}
-	result.ExitedAt = result.ExitedAt.UTC()
 	name, err := taskClaimName(claim.Key, ".result")
 	if err != nil {
 		return err
@@ -183,13 +247,21 @@ func StoreTaskDeleteResult(path, root string, claim TaskClaim, result TaskDelete
 		return err
 	}
 	if existing != claim {
-		return unix.ESTALE
+		return errNotTaskRecord
 	}
 	data, err := json.Marshal(taskDeleteRecord{Claim: claim, Result: result})
 	if err != nil {
 		return err
 	}
-	return storeTaskClaimRecord(dir, name, data)
+	if err := storeTaskClaimRecord(dir, name, data); err != nil {
+		return err
+	}
+	// The sweep removes the claim before the result: while the claim is there it
+	// has still to look for this result, and without the claim it may have.
+	if err := readTaskClaimRecord(dir, claimName, &existing); NotTaskRecord(err) {
+		return errors.Join(err, unix.Unlinkat(dir, name, 0))
+	}
+	return nil
 }
 
 // LoadTaskDeleteResult returns a result only for the matching claim.
@@ -213,14 +285,14 @@ func LoadTaskDeleteResult(path, root string, claim TaskClaim) (TaskDeleteResult,
 		return result, err
 	}
 	if existing != claim {
-		return result, unix.ESTALE
+		return result, errNotTaskRecord
 	}
 	var record taskDeleteRecord
 	if err := readTaskClaimRecord(dir, name, &record); err != nil {
 		return result, err
 	}
-	if record.Claim != claim || record.Result.ExitedAt.IsZero() {
-		return result, unix.ESTALE
+	if record.Claim != claim || !record.Result.answerable() {
+		return result, errNotTaskRecord
 	}
 	if err := unix.Fsync(dir); err != nil {
 		return result, err
@@ -230,7 +302,7 @@ func LoadTaskDeleteResult(path, root string, claim TaskClaim) (TaskDeleteResult,
 
 // storeTaskClaimRecord writes data to an unnamed file and links it as name, so
 // a process that dies halfway leaves no name behind and nothing needs sweeping.
-// An existing name is kept when its bytes are equal and ESTALE otherwise.
+// An existing name is kept: with other bytes it is errNotTaskRecord.
 func storeTaskClaimRecord(dir int, name string, data []byte) error {
 	fd, err := unix.Openat(dir, ".", unix.O_TMPFILE|unix.O_WRONLY|unix.O_CLOEXEC, 0600)
 	if err != nil {
@@ -260,14 +332,14 @@ func storeTaskClaimRecord(dir int, name string, data []byte) error {
 			return err
 		}
 		if !bytes.Equal(existing, data) {
-			return unix.ESTALE
+			return errNotTaskRecord
 		}
 	}
 	return unix.Fsync(dir)
 }
 
 func readTaskClaimRecord(dir int, name string, value any) error {
-	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	fd, err := openRecord(dir, name, unix.O_RDONLY)
 	if err != nil {
 		return err
 	}
@@ -279,38 +351,39 @@ func readTaskClaimRecord(dir int, name string, value any) error {
 	}
 	const maxRecord = 32768
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&07777 != 0600 || st.Uid != 0 || st.Nlink != 1 || st.Size <= 0 || st.Size > maxRecord {
-		return unix.ESTALE
+		return errNotTaskRecord
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxRecord+1))
 	if err != nil {
 		return err
 	}
 	if len(data) > maxRecord || !utf8.Valid(data) {
-		return unix.ESTALE
+		return errNotTaskRecord
 	}
 	if raw, ok := value.(*json.RawMessage); ok {
 		*raw = data
 		return nil
 	}
+	// Every failure to decode is one of the content, a malformed time included.
 	if err := json.Unmarshal(data, value); err != nil {
-		return fmt.Errorf("invalid task record: %w", err)
+		return fmt.Errorf("invalid task record: %w: %w", errNotTaskRecord, err)
 	}
 	canonical, err := json.Marshal(value)
 	if err != nil || !bytes.Equal(canonical, data) {
-		return unix.ESTALE
+		return errNotTaskRecord
 	}
 	return nil
 }
 
-// notTaskRecord reports a read failure that says the file is not a record of
-// this form: another shape (ESTALE), not valid JSON, gone (ENOENT) or a link
-// (ELOOP). Any other failure, such as EIO or EMFILE, says nothing about whose
-// record it is, so the removal that met it stops and is retried.
-func notTaskRecord(err error) bool {
-	var syntax *json.SyntaxError
-	var typed *json.UnmarshalTypeError
-	return errors.Is(err, unix.ESTALE) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) ||
-		errors.As(err, &syntax) || errors.As(err, &typed)
+// errNotTaskRecord is of a file that was read: it is of another form, or the
+// record of another task or assignment.
+var errNotTaskRecord = errors.New("not the task's record")
+
+// NotTaskRecord reports a failure which says that there is no such record: the
+// file is gone (ENOENT), a link (ELOOP) or not one (errNotTaskRecord). Any other
+// failure, such as EIO or EMFILE, leaves open whether there is one.
+func NotTaskRecord(err error) bool {
+	return errors.Is(err, errNotTaskRecord) || errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP)
 }
 
 // RemoveSandboxTaskRecords removes the claim and result files of assignment's
@@ -340,20 +413,17 @@ func RemoveSandboxTaskRecords(path, root string, lockFD int, assignment SandboxA
 		return err
 	}
 	listing := os.NewFile(uintptr(duplicate), "assignments")
-	names, err := listing.Readdirnames(-1)
+	var results, claims []string
+	err = readSandboxTaskRecords(listing, assignment.SandboxID, func(name string, _ [sha256.Size]byte, result bool) {
+		if result {
+			results = append(results, name)
+		} else {
+			claims = append(claims, name)
+		}
+	})
 	listing.Close()
 	if err != nil {
 		return err
-	}
-	var results, claims []string
-	for _, name := range names {
-		switch {
-		case !sandboxTaskRecordName(assignment.SandboxID, name):
-		case strings.HasSuffix(name, ".result"):
-			results = append(results, name)
-		default:
-			claims = append(claims, name)
-		}
 	}
 	removed := false
 	for _, name := range append(results, claims...) {
@@ -361,7 +431,7 @@ func RemoveSandboxTaskRecords(path, root string, lockFD int, assignment SandboxA
 		if strings.HasSuffix(name, ".result") {
 			var record taskDeleteRecord
 			if err := readTaskClaimRecord(dir, name, &record); err != nil {
-				if notTaskRecord(err) {
+				if NotTaskRecord(err) {
 					continue
 				}
 				return err
@@ -370,7 +440,7 @@ func RemoveSandboxTaskRecords(path, root string, lockFD int, assignment SandboxA
 		} else {
 			var claim TaskClaim
 			if err := readTaskClaimRecord(dir, name, &claim); err != nil {
-				if notTaskRecord(err) {
+				if NotTaskRecord(err) {
 					continue
 				}
 				return err

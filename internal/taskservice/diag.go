@@ -53,19 +53,6 @@ func (s *Service) logStartup(event string) {
 	s.diag.Emit(r)
 }
 
-func (s *Service) observeTaskState(key api.TaskKey, state tasktypes.Status) {
-	if s.diag == nil || state == tasktypes.Status_UNKNOWN {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// statusForManager projects the forward-only Created, Running and
-	// Stopped states in enum order. A delayed reply cannot undo an exit.
-	if entry := s.byKey[key]; entry != nil && state > entry.observedState {
-		entry.observedState = state
-	}
-}
-
 func (s *Service) taskServiceSummaryTasksLocked() (summary diag.TaskServiceSummary, queues []*stdio.Sink) {
 	if s.diag == nil {
 		return
@@ -81,8 +68,8 @@ func (s *Service) taskServiceSummaryTasksLocked() (summary diag.TaskServiceSumma
 		default:
 			summary.Tasks.Unknown++
 		}
-		if entry.sink != nil {
-			queues = append(queues, entry.sink)
+		if out := s.outputs[entry.key]; out != nil && out.sink != nil {
+			queues = append(queues, out.sink)
 		}
 	}
 	return
@@ -175,6 +162,9 @@ func (s *Service) recordCreateRefusal(taskID string, sequence uint64, reason, st
 	}
 	r := diag.New(diag.LevelWarn, diag.EventAdmissionRefused)
 	r.Op, r.Result, r.Reason, r.Scope, r.Next = api.MethodCreate, diag.ResultRefused, reason, diag.ScopeTask, diag.NextNone
+	if reason == "not_ready" || reason == api.ReasonCleanupUncertain {
+		r.Next = diag.NextRetry
+	}
 	r.Set(diag.IDSandbox, s.sandboxID).Set(diag.IDTask, taskID)
 	if sequence != 0 {
 		r.SetNum(diag.NumCreateSeq, int64(sequence))

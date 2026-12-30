@@ -22,7 +22,7 @@ type reportingListener struct {
 	runs     *rolerun.Runner
 	identity rolerun.Identity
 	every    time.Duration
-	last     time.Time // of the last record
+	last     time.Time // of the last record the log queued
 	failed   int64     // since then
 }
 
@@ -40,6 +40,8 @@ func (l *reportingListener) report(err error) {
 	if !l.last.IsZero() && now.Sub(l.last) < l.every {
 		return
 	}
-	l.runs.FrontAcceptFailed(l.identity, err, l.failed)
-	l.last, l.failed = now, 0
+	// A record the log's limits drop leaves the count to the next failure.
+	if l.runs.FrontAcceptFailed(l.identity, err, l.failed) {
+		l.last, l.failed = now, 0
+	}
 }
