@@ -42,7 +42,7 @@ import (
 
 func main() {
 	// --check-policy=FILE only says whether the policy file would be accepted (install.sh asks it
-	// before it changes anything). It comes before every step of a start (arguments, log, writer
+	// before it stops or replaces anything). It comes before every step of a start (arguments, log, writer
 	// lock, runtime directory) and takes no other argument.
 	if path, requested, err := checkPolicyArgument(os.Args[1:]); requested {
 		if err == nil {
