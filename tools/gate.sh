@@ -1,13 +1,13 @@
 #!/bin/sh
 # Fast static gate for the product tree: formatting of every Go file git knows (tracked, or new and
 # not ignored), build and vet of all the Go packages for linux/amd64, their import boundaries
-# (tools/boundaries.sh), cargo check of the Host, the module path, the Host's task limit on both
-# sides, and the checks on recover() and defer below. Exits non-zero when any check fails (all
-# checks run; the summary lists every failure).
+# (tools/boundaries.sh), the syntax of the installer's shell files, cargo check of the Host, the module
+# path, the Host's task limit on both sides, and the checks on recover() and defer below. Exits non-zero
+# when any check fails (all checks run; the summary lists every failure).
 #
 # Environment: RUSTY_V8_ARCHIVE as for `make build`; CARGO (default cargo).
 set -u
-cd "$(dirname "$0")/.."
+here=$(dirname -- "$0") && CDPATH= cd -- "$here/.." || exit 1
 roots="./..."
 dirs="cmd internal host tools"
 failed=""
@@ -22,6 +22,9 @@ fi
 GOOS=linux GOARCH=amd64 go build $roots || fail go-build
 GOOS=linux GOARCH=amd64 go vet $roots || fail go-vet
 sh tools/boundaries.sh || fail boundaries
+for f in deploy/*.sh deploy/runtime/*.sh; do # what an install runs or reads
+	sh -n "$f" || fail shell-syntax
+done
 ${CARGO:-cargo} check --quiet --locked --manifest-path host/Cargo.toml --target-dir host/target || fail cargo-check
 # The supervisor keeps its process records itself: no other part names them.
 if grep -rnF --include='*.go' -e ProcessRecordKind cmd internal | grep -v '^internal/supervisor/' >&2; then

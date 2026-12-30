@@ -249,8 +249,8 @@ type httpInput struct {
 	Body         string              `json:"body"`
 }
 
-// httpOutput is what handle returns: body is a string, or any other JSON
-// value, which is sent as JSON.
+// httpOutput is what handle returns. A string body is sent as it is, a missing
+// or null one is empty, and any other JSON value is sent as JSON.
 type httpOutput struct {
 	Status  int                        `json:"status"`
 	Headers map[string]json.RawMessage `json:"headers"`

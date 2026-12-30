@@ -11,17 +11,22 @@
 # package's type (the alias list). The alias check reads "type A = pkg.B"
 # through the file's named imports only: an alias through a dot import (". path"
 # then "type A = B") or to a pointer is not seen.
-cd "$(dirname "$0")/.." || exit 1
+here=$(dirname -- "$0") && CDPATH= cd -- "$here/.." || exit 1
 module=$(go list -m) || exit 1
 roots="./..."
 graph=$(GOOS=linux GOARCH=amd64 go list -f '{{.ImportPath}}{{range .Imports}} {{.}}{{end}}' \
 	$roots) || { echo "boundaries: go list failed" >&2; exit 1; }
-edges=$(echo "$graph" | awk -v m="$module" '
+# Each list is made on its own and then sorted, so that a failure to make it is seen.
+edges=$(awk -v m="$module" '
 	function rel(p) { return p == m ? "." : substr(p, length(m) + 2) }
 	{
 		from = rel($1)
 		for (i = 2; i <= NF; i++) if ($i == m || index($i, m "/") == 1) print from " -> " rel($i)
-	}' | sort -u)
+	}' <<GRAPH
+$graph
+GRAPH
+) || { echo "boundaries: the imports could not be listed" >&2; exit 1; }
+edges=$(echo "$edges" | sort -u) || exit 1
 
 if [ "${1:-}" = report ]; then
 	echo "$edges" | sed 's/^/edge /'
@@ -160,7 +165,9 @@ internal/manager.JSONMessage = internal/api.Message
 internal/podfront.FrontIdentity = internal/rolerun.Identity
 ALIASES
 )
-aliases=$(find cmd internal -name '*.go' ! -name '*_test.go' | sort | xargs awk -v m="$module" '
+# find hands the names to awk itself, so that none is read again as a shell word, and ends with a failure
+# when it cannot list the files or an awk ends with one.
+aliases=$(find cmd internal -name '*.go' ! -name '*_test.go' -exec awk -v m="$module" '
 	FNR == 1 { split("", imp); inimp = 0; intype = 0; dir = FILENAME; sub(/\/[^\/]*$/, "", dir) }
 	/^import \(/ { inimp = 1; next }
 	inimp && /^\)/ { inimp = 0; next }
@@ -181,7 +188,8 @@ aliases=$(find cmd internal -name '*.go' ! -name '*_test.go' | sort | xargs awk 
 		split(line, f, " "); split(f[3], q, ".")
 		target = imp[q[1]]
 		if (index(target, m "/") == 1) print dir "." f[1] " = " substr(target, length(m) + 2) "." q[2]
-	}' | sort -u)
+	}' {} +) || { echo "boundaries: the type aliases could not be listed" >&2; exit 1; }
+aliases=$(echo "$aliases" | sort -u) || exit 1
 
 failed=0
 while IFS='|' read -r name from targets reason; do
