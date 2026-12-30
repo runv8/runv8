@@ -68,7 +68,7 @@ func OpenExitMarkers(rootFD int) (*ExitMarkers, error) {
 func (s *ExitMarkers) Close() error { return unix.Close(s.fd) }
 
 // openOwnDirectory opens the directory name in the one open as parentFD, which
-// only this user may write: no symlink is followed and no mount crossed.
+// only this user may use: no symlink is followed and no mount crossed.
 func openOwnDirectory(parentFD int, name string, create bool) (int, error) {
 	failed := func(op string, err error) (int, error) {
 		return -1, &os.PathError{Op: op, Path: name, Err: err}
@@ -89,11 +89,12 @@ func openOwnDirectory(parentFD int, name string, create bool) (int, error) {
 	err = unix.Fstat(fd, &st)
 	switch {
 	case err != nil:
-	case st.Mode&^0o700 != unix.S_IFDIR || st.Uid != uint32(os.Geteuid()):
+	case st.Mode&^(unix.S_ISGID|0o700) != unix.S_IFDIR || st.Uid != uint32(os.Geteuid()):
 		err = errors.New("not a private directory of this user")
-	case st.Mode&0o700 != 0o700:
-		// The umask took something away when it was made, by this process or by
-		// one that ended before it got here.
+	case st.Mode != unix.S_IFDIR|0o700:
+		// The umask took something away when it was made, or the parent directory
+		// gave it its setgid bit, by this process or by one that ended before it
+		// got here.
 		err = unix.Fchmod(fd, 0o700)
 	}
 	if err != nil {
@@ -270,8 +271,8 @@ func checkMarker(runFD int, name string) error {
 	return nil
 }
 
-// createMarker makes the empty file name, which must not be there. Nobody opens
-// it, so its mode is left as the umask makes it.
+// createMarker makes the empty file name, which must not be there. runv8 does
+// not open it again, so its mode is left as the umask makes it.
 func createMarker(runFD int, name string) error {
 	fd, err := unix.Openat(runFD, name, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
@@ -331,7 +332,8 @@ func tellMarker(runFD int, name string, exits exitsDirectory) (told bool, err er
 // tellMarkers tells the exit of every marker among names, the entries of the run
 // open as runFD, whose containers have all ended, and calls told with each it
 // told. left counts what is to be tried again, and err is then the first
-// failure; with nothing left, err can still name an entry that is not a marker.
+// failure. An entry that is not a marker is not counted; with nothing left, err
+// names one.
 func tellMarkers(runFD int, names []string, exits exitsDirectory, told func(name string)) (left int, err error) {
 	var first, invalid error
 	for _, name := range names {

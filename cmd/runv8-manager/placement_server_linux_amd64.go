@@ -276,32 +276,9 @@ func (h *placementHandler) confirmGatewayStopped(ctx context.Context, instance s
 	return placement.StoreGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old, observation)
 }
 
-// gatewayOf names the gateway instance and invocation behind an assignment.
-func (h *placementHandler) gatewayOf(route placement.SandboxAssignment) (string, [16]byte, error) {
-	const prefix = "runv8-gw-"
-	var old [16]byte
-	gatewayDir := filepath.Dir(route.SocketPath)
-	name := filepath.Base(gatewayDir)
-	instance := strings.TrimPrefix(name, prefix)
-	if filepath.Dir(gatewayDir) != filepath.Dir(h.runtimeDir) || !strings.HasPrefix(name, prefix) ||
-		len(instance) != 32 || strings.Trim(instance, "0123456789abcdef") != "" ||
-		route.SocketPath != filepath.Join(gatewayDir, "manager.sock") {
-		return "", old, errors.New("invalid old gateway assignment")
-	}
-	decoded, err := hex.DecodeString(route.GatewayGeneration)
-	if err != nil || len(decoded) != 16 {
-		return "", old, errors.New("invalid gateway generation")
-	}
-	copy(old[:], decoded)
-	if old == [16]byte{} {
-		return "", old, errors.New("invalid gateway generation")
-	}
-	return instance, old, nil
-}
-
 // gatewayStopped shows that the gateway invocation behind route has ended.
 func (h *placementHandler) gatewayStopped(ctx context.Context, route placement.SandboxAssignment) error {
-	instance, old, err := h.gatewayOf(route)
+	instance, old, err := route.Gateway(h.runtimeDir)
 	if err != nil {
 		return err
 	}
@@ -393,7 +370,7 @@ func (h *placementHandler) sandboxDirectoryAbsent(names ...string) bool {
 // the sandbox lock is returned, held, for the caller to give up or to place the
 // sandbox anew.
 func (h *placementHandler) reclaimAssignment(ctx context.Context, route placement.SandboxAssignment) (int, error) {
-	instance, _, err := h.gatewayOf(route)
+	instance, _, err := route.Gateway(h.runtimeDir)
 	if err != nil {
 		return -1, err
 	}
@@ -551,10 +528,10 @@ func (c *placementCall) Close() {
 func runPlacement(ctx, startup context.Context, options managerOptions, policy managerPolicy, lock *managerRuntimeWriterLock, cleanup *managerRunCleanup, logs *managerLog, ready func() error) error {
 	// The runtime directory is the one the writer lock holds, not one opened by
 	// its pathname again.
+	logs.stage = "start_empty"
 	if err := checkManagerContext(startup); err != nil {
 		return err
 	}
-	logs.stage = "start_empty"
 	if err := unix.Mkdirat(lock.runtimeDirFD, "assignments", 0700); err != nil && !errors.Is(err, unix.EEXIST) {
 		return err
 	}
@@ -577,7 +554,7 @@ func runPlacement(ctx, startup context.Context, options managerOptions, policy m
 		return err
 	}
 	logs.stage = "socket_owner"
-	owner, err := newPlacementControlSocketOwner(lock, options.runtimeDir, options.managerSocket, id)
+	owner, err := newPlacementControlSocketOwner(startup, lock, options.runtimeDir, options.managerSocket, id)
 	if err != nil {
 		return err
 	}

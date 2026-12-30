@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -25,20 +26,28 @@ type managerLog struct {
 	readyPublished bool
 }
 
-// open creates the writer. A refused --log option fails the start; an I/O
-// failure of its first open falls back to stderr with an ERROR record.
-func (l *managerLog) open(options managerOptions) error {
+// open creates the writer. A refused --log option fails the start, and so does
+// the end of ctx; an I/O failure of its first open falls back to stderr with an
+// ERROR record.
+func (l *managerLog) open(ctx context.Context, options managerOptions) error {
 	l.file = os.Stderr
 	dest := "stderr"
 	var fallback error
 	if options.logPath != "" {
-		file, err := openLogFile(options)
+		file, err := openLogFile(ctx, options)
+		ended := checkManagerContext(ctx)
 		switch {
-		case err == nil:
-			l.file, dest = file, "file"
 		case errors.Is(err, errLogOptionRefused):
 			l.stage = "log_open"
 			return err
+		case ended != nil:
+			if file != nil {
+				_ = file.Close()
+			}
+			l.stage = "log_open"
+			return ended
+		case err == nil:
+			l.file, dest = file, "file"
 		default:
 			fallback = err
 		}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	systemd "github.com/coreos/go-systemd/v22/dbus"
@@ -59,7 +58,7 @@ func unitProperties(ctx context.Context, name string) (map[string]dbus.Variant, 
 // it is for the check of its cgroup, as for any stopped unit.
 func ReadGatewayUnit(ctx context.Context, id string) (GatewayUnitObservation, error) {
 	var observation GatewayUnitObservation
-	if ctx == nil || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+	if ctx == nil || !id128(id) {
 		return observation, fmt.Errorf("invalid gateway instance ID")
 	}
 	name := "runv8-gw@" + id + ".service"
@@ -97,7 +96,7 @@ func ReadGatewayUnit(ctx context.Context, id string) (GatewayUnitObservation, er
 // VerifyGatewayInvocation checks that an assignment still names the observed
 // running invocation of its gateway unit. It does not start the unit.
 func VerifyGatewayInvocation(ctx context.Context, instance, generation string) error {
-	if ctx == nil || len(instance) != 32 || strings.Trim(instance, "0123456789abcdef") != "" || len(generation) != 32 || strings.Trim(generation, "0123456789abcdef") != "" {
+	if ctx == nil || !id128(instance) || !id128(generation) {
 		return fmt.Errorf("invalid gateway invocation identity")
 	}
 	observation, err := ReadGatewayUnit(ctx, instance)
@@ -132,7 +131,7 @@ func StartGatewayUnit(ctx context.Context, id string) error {
 // own to PID 1, closed before it returns; ctx ending aborts it wherever it
 // waits.
 func gatewayUnitJob(ctx context.Context, verb, member, id string) error {
-	if ctx == nil || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+	if ctx == nil || !id128(id) {
 		return fmt.Errorf("invalid gateway instance ID")
 	}
 	name := "runv8-gw@" + id + ".service"

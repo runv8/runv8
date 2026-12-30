@@ -39,9 +39,11 @@ func (m *Manager) forgetExit(c criruntime.Container) error {
 	return err
 }
 
-// ExitNoticeFailed is the record that count containers could not be told or
-// forgotten, by a step that is tried again. For a criruntime.RepeatedExit it is
-// the record that one container's exit file was exchanged count times.
+// ExitNoticeFailed is the record that making, telling or forgetting markers
+// failed: count is the number of failures, at least 1, and Next is NextRetry,
+// that another attempt can succeed, which a caller may replace. For a
+// criruntime.RepeatedExit it is the record that one container's exit file was
+// exchanged count times, and Next is NextNone.
 func ExitNoticeFailed(err error, count int) diag.Record {
 	var repeated criruntime.RepeatedExit
 	if errors.As(err, &repeated) {
@@ -61,7 +63,7 @@ func ExitNoticeFailed(err error, count int) diag.Record {
 	return r
 }
 
-// warnExitNotice records that count containers could not be told or forgotten.
+// warnExitNotice leaves the record of ExitNoticeFailed.
 func (m *Manager) warnExitNotice(err error, count int) {
 	m.emit(context.Background(), ExitNoticeFailed(err, count))
 }

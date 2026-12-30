@@ -21,7 +21,7 @@ func ConfirmGatewayUnitStopped(observation GatewayUnitObservation) error {
 		return fmt.Errorf("invalid gateway unit name")
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
-	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" ||
+	if !id128(id) ||
 		(observation.ActiveState != "inactive" && observation.ActiveState != "failed") ||
 		observation.Running || observation.MainPID != 0 ||
 		(observation.ControlGroup != "" && observation.ControlGroup != "/system.slice/"+name) ||

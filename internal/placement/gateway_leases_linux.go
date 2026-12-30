@@ -337,10 +337,11 @@ func (l *GatewayLease) Abort() error {
 	return l.remove(ctx, false)
 }
 
-// Retire removes a committed lease after the sandbox has been pruned. It is
-// the one place that takes a retired sandbox's records away; ctx bounds the
-// wait for the publication lock. A failure before the assignment is removed is
-// returned and retried; the steps after it cannot fail the retirement.
+// Retire removes a committed lease after the sandbox has been pruned, with the
+// records of its assignment. ctx bounds the wait for the publication lock. A
+// failure before the assignment is removed is returned and retried, except that
+// of a file which is no record: it is left to the sweep with the record beside it
+// (RemoveSandboxTaskRecords). The steps after it cannot fail the retirement.
 func (g *GatewayLeases) Retire(ctx context.Context, sandboxID string) error {
 	g.mu.Lock()
 	l := g.leases[sandboxID]
@@ -351,29 +352,32 @@ func (g *GatewayLeases) Retire(ctx context.Context, sandboxID string) error {
 	return l.remove(ctx, true)
 }
 
+// taskClaimWait bounds how long the store of a Delete's result waits for the
+// claim's lock, which the placement Manager holds while it removes the records.
+const taskClaimWait = time.Second
+
 // ConfirmTaskDelete is where a task's confirmed Delete is fixed, whichever
 // entry the Delete came through; ownerSession and sequence are those of the
-// task's Create. When the task's claim is this lease's, the result stored for
-// it, the first one written, is the answer; else result is stored and answers.
-// Without a committed lease or a claim of this lease's assignment, or unless
-// the task is the latest one the assignment made from the bundle, nothing is
-// written and result answers as it is. unrecorded reports that the claim is
-// there and the answer is not beside it: what is there is not a record, or this
-// one cannot be made one. Without a claim that can be read nothing can be
-// recorded, and the answer is kept only as long as the bundle is there. Only an
-// I/O error stops the answer.
-func (g *GatewayLeases) ConfirmTaskDelete(sandboxID string, key TaskClaimKey, ownerSession string, sequence uint64, result TaskDeleteResult) (_ TaskDeleteResult, unrecorded bool, _ error) {
+// task's Create. The answer is the one StoreTaskDeleteResult gives for the
+// lease's assignment. Without a committed lease, or unless the task is the latest
+// one the assignment made from the bundle, nothing is recorded and result answers
+// as it is. With ErrResultUnrecordable result answers too: its claim is there,
+// and the answer cannot be recorded beside it. Any other error stops the answer.
+func (g *GatewayLeases) ConfirmTaskDelete(sandboxID string, key TaskClaimKey, ownerSession string, sequence uint64, result TaskDeleteResult) (TaskDeleteResult, error) {
 	digest, err := taskClaimDigest(key)
 	if err != nil {
 		// A key which names no record file names no claim.
-		return result, false, nil
+		return result, nil
 	}
 	g.mu.Lock()
 	l := g.leases[sandboxID]
 	g.mu.Unlock()
 	if l == nil {
-		return result, false, nil
+		return result, nil
 	}
+	// The Deletes that wait for ioMu behind one another each have this long to
+	// wait for a claim's lock, not this long after the one before.
+	deadline := time.Now().Add(taskClaimWait)
 	l.ioMu.Lock()
 	defer l.ioMu.Unlock()
 	g.mu.Lock()
@@ -384,56 +388,24 @@ func (g *GatewayLeases) ConfirmTaskDelete(sandboxID string, key TaskClaimKey, ow
 	latest := l.bundles[digest].created == taskGeneration{ownerSession, sequence}
 	g.mu.Unlock()
 	if !valid || !latest {
-		return result, false, nil
+		return result, nil
 	}
-	claim, err := LoadTaskClaim(g.assignmentDir, g.runtimeDir, key)
-	if err != nil {
-		if NotTaskRecord(err) {
-			return result, false, nil
-		}
-		return result, false, err
-	}
-	if claim.Assignment != l.assignment {
-		return result, false, nil
-	}
-	stored, err := LoadTaskDeleteResult(g.assignmentDir, g.runtimeDir, claim)
-	if err == nil {
-		return stored, false, nil
-	}
-	if !NotTaskRecord(err) {
-		return result, false, err
-	}
-	if err := StoreTaskDeleteResult(g.assignmentDir, g.runtimeDir, claim, result); err != nil {
-		if errors.Is(err, unix.EINVAL) {
-			// A result that cannot be recorded (one out of range) is answered
-			// as it is.
-			return result, true, nil
-		}
-		if !NotTaskRecord(err) {
-			return result, false, err
-		}
-		// Another writer's result stands, or the claim has gone meanwhile.
-		if stored, err = LoadTaskDeleteResult(g.assignmentDir, g.runtimeDir, claim); err != nil {
-			if NotTaskRecord(err) {
-				return result, true, nil
-			}
-			return result, false, err
-		}
-		return stored, false, nil
-	}
-	return result, false, nil
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	stands, err := StoreTaskDeleteResult(ctx, g.assignmentDir, g.runtimeDir, key, l.assignment, result)
+	cancel()
+	return stands, err
 }
 
 // The publication lock precedes ioMu, which precedes mu; no operation waits
 // for ioMu while holding mu. Order of the removal: publication lock, ioMu,
-// removing, pins and directory, results, claims, assignment (which is the
+// removing, pins and directory, the task records, assignment (which is the
 // publication lock's file), then the sandbox lock file and the descriptors.
 func (l *GatewayLease) remove(ctx context.Context, committed bool) error {
 	g := l.owner
 	publication, err := AcquireSandboxPublicationLock(ctx, g.assignmentDir, g.runtimeDir, l.assignment.SandboxID)
 	// The assignment is the last record the removal takes away, so a missing one
-	// means everything before it is done: only the lock file and the descriptors
-	// are left.
+	// means that every step before it was done: only the lock file and the
+	// descriptors are left to it.
 	assignmentGone := errors.Is(err, unix.ENOENT)
 	if assignmentGone || err != nil && !committed {
 		// An abort does not wait any longer; nothing publishes for an

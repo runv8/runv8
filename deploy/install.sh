@@ -104,8 +104,10 @@ remove_mine() {
 		! has_line "$made" "$now $f" || rm -f "$f"
 	done
 }
+# finish [<status>]: a signal calls it with the status, and does not exit first: the shell would leave out what is
+# left of the end if another signal came before finish ignores them.
 finish() {
-	status=$?
+	status=${1:-$?}
 	trap '' HUP INT TERM PIPE
 	trap - EXIT
 	set +e
@@ -124,7 +126,7 @@ finish() {
 	exit "$status"
 }
 trap finish EXIT
-end_on_signals() { trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 141' PIPE; }
+end_on_signals() { trap 'finish 129' HUP; trap 'finish 130' INT; trap 'finish 143' TERM; trap 'finish 141' PIPE; }
 end_on_signals
 
 # One at a time on a node: the lock is on the directory of the units, and leaves no file.
@@ -473,22 +475,29 @@ fi
 
 # The account the Hosts of dedicated Pods run as: a systemd unit that runs as a user needs the user to
 # exist. Its uid and gid are the ones of --dedicated-host-user (deploy/runv8-dedicated.service and
-# deploy/single/runv8-manager.service). What is missing of the user and the group is created, and the
-# install is refused when the name or the number belongs to something else.
+# deploy/single/runv8-manager.service). The name and the uid must lead to one entry, or neither be taken.
+# A user that has the name and both numbers is kept, whatever its group is called: what the group's name or
+# number belongs to stops the install only when the user is still to be created. The group is created only
+# when both are free.
 host_id=61001 host_name=runv8-host
-# account <database>: sets entry to what the name and the number both stand for, empty when neither is
-# taken; getent ends with 2 when it finds nothing.
-account() {
+# look_up <database>: sets named and entry to what the name and the number stand for, empty for one that is
+# not taken; getent ends with 2 when it finds nothing.
+look_up() {
 	named=$(getent "$1" "$host_name") || [ "$?" = 2 ] || refuse "$host_name could not be looked up in the $1 database"
 	entry=$(getent "$1" "$host_id") || [ "$?" = 2 ] || refuse "$host_id could not be looked up in the $1 database"
+}
+# one_account <database>: refuses unless look_up found one entry, or none.
+one_account() {
 	[ "$named" = "$entry" ] || refuse "the name $host_name or the uid/gid $host_id belongs to another account (name and number in the $1 database: $(printf '%s\n' "${named:-none}" "${entry:-none}" | cut -d: -f1,3 | paste -s -d ' '))"
 }
-account group
-group=$entry
-account passwd
-[ -z "$entry" ] || [ "$(printf '%s\n' "$entry" | cut -d: -f4)" = "$host_id" ] || refuse "the group of the user $host_name is not $host_id"
-[ -n "$group" ] || groupadd --system -g "$host_id" "$host_name"
-[ -n "$entry" ] || useradd --system --no-create-home --shell /sbin/nologin -u "$host_id" -g "$host_id" "$host_name"
+look_up passwd
+one_account passwd
+user=$entry
+[ -z "$user" ] || [ "$(printf '%s\n' "$user" | cut -d: -f4)" = "$host_id" ] || refuse "the group of the user $host_name is not $host_id"
+look_up group
+[ -n "$user" ] || one_account group
+[ -n "$named$entry" ] || groupadd --system -g "$host_id" "$host_name"
+[ -n "$user" ] || useradd --system --no-create-home --shell /sbin/nologin -u "$host_id" -g "$host_id" "$host_name"
 
 # moves has <copy>:<place> of each file, remove what this layout and this runtime have no use for.
 moves= remove= enabled=

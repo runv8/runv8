@@ -29,17 +29,27 @@ install -d -m 0700 -o root -g root /run/runv8
 # reader sees one whole policy, the one put there last. A leftover of the staging name is
 # overwritten.
 lock=/run/runv8/manager-writer.lock
-# A name that is there is checked to be a regular file before it is opened: opening a FIFO would
-# wait before flock could refuse. Its owner, mode and links are the Manager's to check.
+# A name that is there is checked to be a regular file before it is opened. It is opened to read
+# and write, which does not wait at a FIFO that took the name since. Its owner, mode and links are
+# the Manager's to check.
 if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
 	echo "runv8: $lock is not a regular file" >&2
 	exit 1
 fi
 mask=$(umask)
 umask 077
-exec 9>>"$lock"
+exec 9<>"$lock"
 umask "$mask"
 flock -n 9 || { echo 'runv8: /run/runv8 is in use: the policy is left as it is' >&2; exit 1; }
+# The file locked has to be the one that Managers lock: a regular file, still the one there, and
+# not one mounted on it, which would be on another mount than the directory.
+mount_id='s/^mnt_id:[[:space:]]*//p'
+locked=$(sed -n "$mount_id" /proc/self/fdinfo/9)
+if [ -L "$lock" ] || ! [ -f /proc/self/fd/9 ] || ! [ "$lock" -ef /proc/self/fd/9 ] || [ -z "$locked" ] ||
+	[ "$locked" != "$(sed -n "$mount_id" /proc/self/fdinfo/0 </run/runv8)" ]; then
+	echo "runv8: $lock was replaced, or something is mounted on it" >&2
+	exit 1
+fi
 install -T -m 0600 /etc/runv8/policy.json /run/runv8/.policy.tmp
 mv -fT /run/runv8/.policy.tmp /run/runv8/policy.json
 exec 9>&-

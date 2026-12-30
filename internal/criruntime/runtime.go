@@ -11,7 +11,7 @@ import (
 
 // ErrInvalidAnnotations is a bundle whose annotations do not tell its runtime,
 // container type and sandbox ID.
-var ErrInvalidAnnotations = errors.New("invalid CRI-O annotations")
+var ErrInvalidAnnotations = errors.New("invalid container runtime annotations")
 
 // Runtime is the container runtime that wrote a bundle.
 type Runtime interface {
@@ -109,7 +109,8 @@ type ExitNotices interface {
 	// answered success.
 	Forget(Container) error
 	// Run does the telling until ctx ends. It calls warn when telling begins to
-	// fail, with the number of containers that are still to be told, and with a
+	// fail, with the number of files it fails for, the second file of a container
+	// already told included, or 1 when none could be counted; and with a
 	// RepeatedExit.
-	Run(ctx context.Context, warn func(err error, left int))
+	Run(ctx context.Context, warn func(err error, count int))
 }

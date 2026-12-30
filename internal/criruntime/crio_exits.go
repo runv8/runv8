@@ -111,7 +111,7 @@ func (n *crioExits) Prepare(c Container) (err error) {
 			n.mu.Unlock()
 		}
 	}()
-	// The second file first: a marker is never without it.
+	// The second file first: the marker of a Create that goes on has both.
 	if err := createMarker(n.run, name+againSuffix); err != nil {
 		return err
 	}
@@ -121,19 +121,19 @@ func (n *crioExits) Prepare(c Container) (err error) {
 	return nil
 }
 
-// ownLocked is this run's marker of this name, nil when it has none to tell.
-func (n *crioExits) ownLocked(name string) *ownMarker {
-	id, _ := markerID(name)
+// ownLocked is this run's marker of this name, with its container's ID, nil when
+// it has none to tell.
+func (n *crioExits) ownLocked(name string) (id string, _ *ownMarker) {
+	id, _ = markerID(name)
 	if own := n.own[id]; own != nil && own.name == name {
-		return own
+		return id, own
 	}
-	return nil
+	return id, nil
 }
 
 // dropLocked forgets that this run has a marker of this name to tell.
 func (n *crioExits) dropLocked(name string) {
-	if n.ownLocked(name) != nil {
-		id, _ := markerID(name)
+	if id, own := n.ownLocked(name); own != nil {
 		delete(n.own, id)
 	}
 }
@@ -147,7 +147,7 @@ func (n *crioExits) signal() {
 
 func (n *crioExits) Ended(c Container) {
 	n.mu.Lock()
-	if own := n.ownLocked(markerName(c)); own != nil {
+	if _, own := n.ownLocked(markerName(c)); own != nil {
 		own.ended = true
 	}
 	n.mu.Unlock()
@@ -159,7 +159,7 @@ func (n *crioExits) Ended(c Container) {
 func (n *crioExits) TellNow(c Container) error {
 	name := markerName(c)
 	n.mu.Lock()
-	own := n.ownLocked(name)
+	_, own := n.ownLocked(name)
 	pending := own != nil && own.ended
 	n.mu.Unlock()
 	if !pending {
@@ -183,21 +183,22 @@ func (n *crioExits) TellNow(c Container) error {
 }
 
 // Forget removes the marker, then its second file, which stays where the marker
-// could not be removed.
+// could not be removed. With the marker gone there is nothing more to tell, also
+// when the second file could not be removed, which is a failure.
 func (n *crioExits) Forget(c Container) error {
 	name := markerName(c)
 	if err := removeMarker(n.run, name); err != nil {
 		return err
 	}
-	if err := removeMarker(n.run, name+againSuffix); err != nil {
-		return err
-	}
+	err := removeMarker(n.run, name+againSuffix)
 	n.mu.Lock()
 	n.dropLocked(name)
-	n.dropped = append(n.dropped, name)
+	if err == nil {
+		n.dropped = append(n.dropped, name)
+	}
 	n.mu.Unlock()
 	n.signal()
-	return nil
+	return err
 }
 
 // settleLocked hands again the second files of what TellNow told, and what Forget
@@ -226,28 +227,28 @@ func (n *crioExits) take(again *exitRounds, retry bool) (names []string) {
 	return names
 }
 
-// tried notes the outcome of an attempt of Run, in the pass of now. A marker
-// that TellNow or Forget ended meanwhile is no longer there to fail.
-func (n *crioExits) tried(name string, err error, now time.Time) {
+// tried notes the outcome of an attempt of Run. A marker that TellNow or Forget
+// ended meanwhile is no longer there to fail.
+func (n *crioExits) tried(name string, err error) {
 	n.mu.Lock()
 	if err == nil {
 		n.dropLocked(name)
-	} else if own := n.ownLocked(name); own != nil {
-		own.failure.note(err, now)
+	} else if _, own := n.ownLocked(name); own != nil {
+		own.failure.note(err)
 	}
 	n.mu.Unlock()
 }
 
-// failing sums up what fails at the end of the pass of now: the markers still to
-// be told, and the second files.
-func (n *crioExits) failing(again *exitRounds, now time.Time) (markers, second failures) {
+// failing sums up what fails at the end of a pass: the markers still to be told,
+// and the second files.
+func (n *crioExits) failing(again *exitRounds) (markers, second failures) {
 	n.mu.Lock()
 	n.settleLocked(again)
 	for _, own := range n.own {
-		markers.add(own.failure, now)
+		markers.add(&own.failure)
 	}
 	n.mu.Unlock()
-	return markers, again.failing(n.name, now)
+	return markers, again.failing(n.name)
 }
 
 // Run renames the markers of the Creates that ended into the exits directory,
@@ -288,14 +289,15 @@ func (n *crioExits) Run(ctx context.Context, warn func(error, int)) {
 				if told {
 					again.keep(n.name, name+againSuffix, time.Now())
 				}
-				n.tried(name, err, now)
+				n.tried(name, err)
 			}
 			again.exchange(n.name, n.run, exits, now)
 			exits.close()
 		}
-		// Where all that fails began to in this pass, whatever failed before has
-		// ended: it is recorded, and its waits begin anew.
-		markers, second := n.failing(&again, now)
+		// Where all the markers that fail began to in this pass, whatever failed
+		// before has ended, and their waits begin anew. Where the second files
+		// that fail did so too, the failure is recorded.
+		markers, second := n.failing(&again)
 		switch {
 		case markers.count == 0:
 			retryAt = time.Time{}

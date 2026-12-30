@@ -363,8 +363,8 @@ func parseArgs(args []string) (managerOptions, error) {
 	if options.gateway && (options.runtimeDir == defaultRuntimeDir || pathWithin(options.runtimeDir, defaultRuntimeDir) || pathWithin(defaultRuntimeDir, options.runtimeDir)) {
 		return refusedManagerOption("--runtime-dir", errors.New("gateway runtime must not overlap the shared runtime"))
 	}
-	// In the runtime directory it would be one of the files the start clears
-	// away; a placement Manager clears none. The open judges the directory
+	// Directly in the runtime directory it would be one of the files the start
+	// clears away; a placement Manager clears none. The open judges the directory
 	// under its other names too (checkLogPlace).
 	if options.logPath != "" && !options.placement && pathWithin(options.runtimeDir, options.logPath) {
 		return refusedManagerOption("--log", fmt.Errorf("%w: --log must be outside --runtime-dir", errLogOptionRefused))
@@ -401,8 +401,13 @@ func parseArgs(args []string) (managerOptions, error) {
 		}
 		relative, err := filepath.Rel(options.runtimeDir, path)
 		top, _, _ := strings.Cut(relative, "/")
-		if err != nil || options.reserves(top) {
+		if err != nil || reservedRuntimeName(top) {
 			return refusedManagerOption("--"+name, fmt.Errorf("--%s must not use %s in --runtime-dir, %w", name, top, errReservedName))
+		}
+		// The directory it is in can be the runtime directory of another Manager,
+		// and this one takes the writer lock of the socket's directory.
+		if base := filepath.Base(path); reservedRuntimeName(base) {
+			return refusedManagerOption("--"+name, fmt.Errorf("--%s must not be named %s, %w", name, base, errReservedName))
 		}
 		if prestartReplaces(path, name == "policy-file") {
 			return refusedManagerOption("--"+name, fmt.Errorf("--%s must not be %s, %w: a unit's prestart replaces it", name, path, errReservedName))

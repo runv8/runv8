@@ -1,7 +1,6 @@
 package placement
 
 import (
-	"encoding/hex"
 	"os"
 	"path/filepath"
 
@@ -16,15 +15,13 @@ import (
 // invocation ended is read here, and no gateway exclusion is needed to use it.
 // It never removes the assignment.
 func ReclaimStoppedGatewayTaskResources(path, root, instance string, publication *os.File, lockFD int, assignment SandboxAssignment) error {
-	if assignment.SocketPath != filepath.Join(filepath.Dir(root), "runv8-gw-"+instance, "manager.sock") {
+	behind, invocation, err := assignment.Gateway(root)
+	if err != nil {
+		return err
+	}
+	if behind != instance {
 		return unix.EINVAL
 	}
-	raw, err := hex.DecodeString(assignment.GatewayGeneration)
-	if err != nil || len(raw) != 16 {
-		return unix.EINVAL
-	}
-	var invocation [16]byte
-	copy(invocation[:], raw)
 	if err := LoadGatewayStopEvidence(path, root, instance, invocation); err != nil {
 		return err
 	}

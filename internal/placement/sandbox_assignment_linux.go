@@ -2,6 +2,7 @@ package placement
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/runv8/runv8/internal/fsguard"
+	"github.com/runv8/runv8/internal/keylock"
 	"golang.org/x/sys/unix"
 )
 
@@ -34,10 +36,39 @@ func (r SandboxAssignment) validate(id string) error {
 	return nil
 }
 
+// Gateway names the Gateway instance and invocation behind the assignment. The
+// instance's runtime directory is a sibling of the placement root.
+func (r SandboxAssignment) Gateway(root string) (instance string, invocation [16]byte, err error) {
+	directory := filepath.Dir(r.SocketPath)
+	instance, named := strings.CutPrefix(filepath.Base(directory), "runv8-gw-")
+	if !named || filepath.Dir(directory) != filepath.Dir(filepath.Clean(root)) || r.SocketPath != filepath.Join(directory, "manager.sock") || !id128(instance) {
+		return "", invocation, fmt.Errorf("assignment socket is not in a sibling gateway runtime: %w", unix.EINVAL)
+	}
+	if !id128(r.GatewayGeneration) {
+		return "", invocation, fmt.Errorf("invalid gateway generation: %w", unix.EINVAL)
+	}
+	if _, err := hex.Decode(invocation[:], []byte(r.GatewayGeneration)); err != nil {
+		return "", invocation, err
+	}
+	return instance, invocation, nil
+}
+
+// id128 reports the one written form of a Gateway's instance and of systemd's
+// invocation: 32 lower-case hexadecimal digits, not all zero.
+func id128(id string) bool {
+	return len(id) == 32 && strings.Trim(id, "0123456789abcdef") == "" && strings.Trim(id, "0") != ""
+}
+
+// assignmentsMade is held, for the sandbox, where an assignment is made
+// (StoreSandboxAssignment) and where a gone bundle's records are removed
+// (RemoveTaskRecords). Both are the placement Manager's, which is one process.
+var assignmentsMade keylock.Set
+
 // StoreSandboxAssignment publishes a new record without replacing an existing
-// one. lockFD must be the caller's held sandbox lock open file description.
-// A directory sync error after publication leaves the record in place.
-func StoreSandboxAssignment(path, root string, lockFD int, r SandboxAssignment) error {
+// one, unless ctx has ended. lockFD must be the caller's held sandbox lock open
+// file description. A directory sync error after publication leaves the record
+// in place.
+func StoreSandboxAssignment(ctx context.Context, path, root string, lockFD int, r SandboxAssignment) error {
 	if err := r.validate(r.SandboxID); err != nil {
 		return err
 	}
@@ -78,7 +109,15 @@ func StoreSandboxAssignment(path, root string, lockFD int, r SandboxAssignment) 
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := unix.Renameat2(dir, name, dir, r.SandboxID+".assignment", unix.RENAME_NOREPLACE); err != nil {
+	unlock, locked := assignmentsMade.LockUnless(r.SandboxID, ctx.Done(), nil)
+	if !locked {
+		return ctx.Err()
+	}
+	if err = contextEnded(ctx); err == nil {
+		err = unix.Renameat2(dir, name, dir, r.SandboxID+".assignment", unix.RENAME_NOREPLACE)
+	}
+	unlock()
+	if err != nil {
 		return err
 	}
 	return unix.Fsync(dir)

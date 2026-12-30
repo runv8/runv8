@@ -111,7 +111,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		}
 		return argErr
 	}
-	if err := logs.open(options); err != nil {
+	if err := logs.open(startupCtx, options); err != nil {
 		return err
 	}
 	if options.managerReady {
@@ -124,15 +124,15 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		cleanup.readiness = readiness
 	}
 	logs.stage = "writer_lock"
-	writerLock, err := acquireManagerRuntimeWriterLock(startupCtx, options.runtimeDir)
+	writerLock, err := acquireManagerRuntimeWriterLock(startupCtx, options.runtimeDir, -1)
 	if err != nil {
 		return fmt.Errorf("acquire manager runtime writer lock: %w", err)
 	}
 	cleanup.closeWriterLock = writerLock.Close
-	logs.stage = "policy_file"
 	// A Gateway reads no policy: the placement Manager decides and hands it the result.
 	var policy managerPolicy
 	if !options.gateway {
+		logs.stage = "policy_file"
 		if policy, err = readPolicyFile(options.runtimeDir, options.policyFile); err != nil {
 			return err
 		}
@@ -230,8 +230,8 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	if err := startupErr; err != nil {
 		return err
 	}
-	logs.stage = "boot_id"
 	if !options.gateway {
+		logs.stage = "boot_id"
 		if bootID, err = newManagerBootID(); err != nil {
 			return fmt.Errorf("create manager boot ID: %w", err)
 		}
@@ -431,18 +431,21 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 			return fileHold{lock}, nil
 		}
 		managerDependencies.ReleaseGatewayAssignment = leases.Retire
-		managerDependencies.ConfirmGatewayDelete = func(sandboxID, taskID, bundleDir string, identity api.BundleIdentity, ownerSession string, sequence uint64, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, bool, error) {
+		managerDependencies.ConfirmGatewayDelete = func(sandboxID, taskID, bundleDir string, identity api.BundleIdentity, ownerSession string, sequence uint64, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, error) {
 			key := placement.TaskClaimKey{SandboxID: sandboxID, TaskID: taskID, BundleDir: bundleDir, Bundle: bundle.Identity{
 				Directory:    bundle.FileIdentity(identity.Directory),
 				Config:       bundle.FileIdentity(identity.Config),
 				ConfigSHA256: identity.ConfigSHA256,
 			}}
-			stored, unrecorded, err := leases.ConfirmTaskDelete(sandboxID, key, ownerSession, sequence, placement.TaskDeleteResult{PID: uint32(answer.SandboxPID), ExitCode: uint32(answer.Exit.Code), ExitedAt: answer.Exit.ExitedAt})
+			stored, err := leases.ConfirmTaskDelete(sandboxID, key, ownerSession, sequence, placement.TaskDeleteResult{PID: uint32(answer.SandboxPID), ExitCode: uint32(answer.Exit.Code), ExitedAt: answer.Exit.ExitedAt})
+			if errors.Is(err, placement.ErrResultUnrecordable) {
+				return answer, fmt.Errorf("%w: %w", manager.ErrAnswerUnrecordable, err)
+			}
 			if err != nil {
-				return answer, false, err
+				return answer, err
 			}
 			answer.Exit.Code, answer.Exit.ExitedAt, answer.SandboxPID = int32(stored.ExitCode), stored.ExitedAt, int(stored.PID)
-			return answer, unrecorded, nil
+			return answer, nil
 		}
 	}
 	logs.stage = "recovery"
@@ -462,7 +465,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	cleanup.beginManagerClose = managed.BeginClose
 	cleanup.waitManagerClose = waitForManagerClose(managed.Close)
 	logs.stage = "socket_owner"
-	socketOwner, err := newManagerControlSocketOwner(writerLock, options.runtimeDir, options.managerSocket, bootID)
+	socketOwner, err := newManagerControlSocketOwner(startupCtx, writerLock, options.runtimeDir, options.managerSocket, bootID)
 	if err != nil {
 		return fmt.Errorf("initialize manager socket owner: %w", err)
 	}

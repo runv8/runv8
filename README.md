@@ -21,22 +21,23 @@ The changes of each version, and the limits that are known, are in [`CHANGELOG.m
 ## Quick start
 
 On a fresh x86-64 machine with AlmaLinux or RHEL 10, Debian 13, Ubuntu 24.04 or Fedora 45, as a
-user with `sudo` and network access, first install git, a C/C++ toolchain, GNU Make and, on
-AlmaLinux and RHEL, the kernel modules that k3s needs for Services:
+user with `sudo` and network access, first install git, a C/C++ toolchain, GNU Make, the packages
+with `lsattr` and `flock`, which the installer uses, and, on AlmaLinux and RHEL, the kernel modules
+that k3s needs for Services:
 
 ```sh
 # AlmaLinux and RHEL
-sudo dnf install -y git gcc gcc-c++ make tar gzip "kernel-modules-extra-$(uname -r)"
+sudo dnf install -y git gcc gcc-c++ make tar gzip e2fsprogs util-linux "kernel-modules-extra-$(uname -r)"
 ```
 
 ```sh
 # Debian and Ubuntu
-sudo apt-get update && sudo apt-get install -y git gcc g++ make tar gzip curl ca-certificates
+sudo apt-get update && sudo apt-get install -y git gcc g++ make tar gzip e2fsprogs util-linux curl ca-certificates
 ```
 
 ```sh
 # Fedora
-sudo dnf install -y git gcc gcc-c++ make tar gzip
+sudo dnf install -y git gcc gcc-c++ make tar gzip e2fsprogs util-linux
 ```
 
 If `dnf` does not find the modules of the running kernel, run `sudo dnf upgrade -y`, restart the
@@ -98,7 +99,7 @@ CRI-O are in [`deploy/README.md`](deploy/README.md)):
 
 | Layout | Command | Processes |
 |---|---|---|
-| Gateway (the default) | `sudo sh deploy/install.sh` | A placement Manager starts one Gateway (`runv8-gw@<range>.service`) per range of Pods (the node, a namespace or a Pod, as `group_by` says). The Gateway is that range's Manager; its Hosts run as a non-root user. |
+| Gateway (the default) | `sudo sh deploy/install.sh` | A placement Manager starts one Gateway (`runv8-gw@<range>.service`) per range of Pods (the node, a namespace or a Pod sandbox, as `group_by` says). The Gateway is that range's Manager; its Hosts run as a non-root user. |
 | Single Manager | `sudo sh deploy/install.sh --single-manager` | One Manager does all of it and runs every Host itself. |
 
 To switch layouts, install again with the arguments of the layout you want.
@@ -129,9 +130,11 @@ if `/usr/local/bin/k3s` is an executable file. No policy setting is needed.
   three), or the runtime's service (k3s; with `--cri-o`, `crio`) still runs without the
   drop-in the Gateway layout installs, so the Pod went to the placement Manager. Restart it
   after installing or switching layouts.
-- `manager_unreachable` means the Manager of dedicated Pods is not running: in the
-  Gateway layout that is `runv8-dedicated.service`; after switching away from it, the same
-  reason appears until the runtime's service is restarted.
+- `manager_unreachable` means the launcher could not reach the Manager of dedicated Pods, or did
+  not accept its socket. Check that the Manager is running (in the Gateway layout that is
+  `runv8-dedicated.service`) and that its runtime directory and socket still have the owner and
+  mode it gave them. After switching away from the Gateway layout, the same reason appears until
+  the runtime's service is restarted.
 
 ## Sharing a Host: what to expect
 
@@ -203,11 +206,16 @@ allowed by the policy, only Pods with the same annotation value may share a Host
 `group_by: image`, app containers in `runv8-shared` Pods may share a Host only if their modules
 have the same digest. An empty annotation value is equivalent to omitting the annotation.
 
-The policy is read when the Manager starts, and each Pod is placed once, by the Manager
-alone, as it is created; a Gateway gets the result and reads no policy. There is one
-Gateway per range (the node, a namespace, a Pod), whatever the annotations say. A Pod
-keeps its place as long as it lives, and a changed policy applies to the Pods created
-after `sudo systemctl restart runv8-manager`. Have the Manager check an edited
+The policy is read when the Manager starts. In the default (Gateway) layout, the placement
+Manager chooses the Gateway and the grouping for each new assignment of a `runv8-shared` Pod
+sandbox, and the Gateway reads no policy. With `group_by: image`, the Gateway combines the
+sandbox's group with the digest of the app container's module when the container is created.
+There is one Gateway per range (the node, a namespace or a Pod sandbox), whatever the
+annotations say. In the `--single-manager` layout, the Manager does both steps itself. A changed
+policy applies to the sandboxes placed after `sudo systemctl restart runv8-manager`. In the default
+layout, existing sandboxes keep their place. In the `--single-manager` layout, the restart
+stops every runv8 container of the node, and the new policy applies when kubelet creates their
+sandboxes again. Have the Manager check an edited
 `/etc/runv8/policy.json` first (it starts nothing and prints nothing when the policy is
 accepted), so a policy it would refuse never reaches a restart:
 `sudo /usr/local/bin/runv8-manager --check-policy=/etc/runv8/policy.json && sudo systemctl restart runv8-manager`.
@@ -271,11 +279,12 @@ installs what `make` built (see `deploy/README.md`).
 make check
 ```
 
-runs what CI runs: `tools/gate.sh` (`gofmt` of every Go file git knows, build and vet of all
+runs `tools/gate.sh` (`gofmt` of every Go file git knows, build and vet of all
 the Go packages, import boundaries, the shell syntax of the installer, `cargo check`, the module
 path and the checks on `defer` and `recover()` in the product Go code of `cmd` and `internal`), a
 check that `THIRD_PARTY_NOTICES` still lists the Go modules, Rust crates and V8 components the
-binaries are built from, and the Host's `cargo clippy`.
+binaries are built from, and the Host's `cargo clippy`. CI runs it too, and also checks the table of
+V8 components against the symbols of the rusty_v8 archive.
 It needs the same toolchains and `RUSTY_V8_ARCHIVE` as the build.
 
 ## License

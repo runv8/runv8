@@ -641,8 +641,8 @@ func (c *createCall) placeInfra() (hostproto.Generation, error) {
 	m.taskChangedLocked(task)
 	m.finishCreateLocked(task, nil)
 	// The Front may have ended after Ensure returned it and before this commit:
-	// its loss was recorded with no task bound to it.
-	m.settleLostFrontInfraLocked(task.SandboxID)
+	// its end was recorded with no task bound to it.
+	m.settleEndedFrontInfraLocked(task.SandboxID)
 	m.unlockRPC()
 	return generation, nil
 }
@@ -871,10 +871,10 @@ func (c *createCall) placeApp() (bool, error) {
 		m.unlockRPC()
 		return true, c.settleCreateFailure(closed, false)
 	}
-	// A Front that ended unexpectedly after it was resolved is not bound:
-	// its loss asked the sandbox's bound tasks to end in the hold that
-	// recorded it, and this task is refused in its own binding hold.
-	if m.lostFronts[owner.sandbox][front] {
+	// A Front that ended after it was resolved is not bound: the report of its
+	// end asked the sandbox's bound tasks to end in the hold that recorded it,
+	// and this task is refused in its own binding hold.
+	if m.endedFronts[owner.sandbox][front] {
 		m.unlockRPC()
 		return true, c.settleCreateFailure(errFrontLost, false)
 	}

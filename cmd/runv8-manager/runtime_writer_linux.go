@@ -26,8 +26,9 @@ type managerRuntimeWriterLock struct {
 }
 
 // acquireManagerRuntimeWriterLock takes the writer lock of runtimeDir. While
-// another process holds it, it waits until ctx ends.
-func acquireManagerRuntimeWriterLock(ctx context.Context, runtimeDir string) (*managerRuntimeWriterLock, error) {
+// another process holds it, it waits until ctx ends. held is that directory
+// where the caller has it open, and -1 otherwise: the lock is made in no other.
+func acquireManagerRuntimeWriterLock(ctx context.Context, runtimeDir string, held int) (*managerRuntimeWriterLock, error) {
 	if ctx == nil {
 		return nil, errors.New("manager writer-lock context is nil")
 	}
@@ -37,7 +38,13 @@ func acquireManagerRuntimeWriterLock(ctx context.Context, runtimeDir string) (*m
 	if !cleanAbsolutePath(runtimeDir) || runtimeDir == string(os.PathSeparator) {
 		return nil, errors.New("manager runtime directory path is not a clean absolute directory")
 	}
-	runtimeDirFD, err := openAbsoluteDirectoryNoFollow(runtimeDir)
+	var runtimeDirFD int
+	var err error
+	if held >= 0 {
+		runtimeDirFD, err = unix.FcntlInt(uintptr(held), unix.F_DUPFD_CLOEXEC, 3)
+	} else {
+		runtimeDirFD, err = openAbsoluteDirectoryNoFollow(runtimeDir)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open manager runtime directory without following symlinks: %w", err)
 	}
@@ -200,11 +207,25 @@ func verifyManagerDirectoryPath(path string, pinnedFD int, device, inode uint64)
 	return nil
 }
 
+// openWriterLockName opens the name of the writer lock in the directory open as
+// dirFD. It refuses a name something is mounted on (EXDEV): a Manager that
+// reaches the directory without that mount would lock another file.
+func openWriterLockName(dirFD, flags int, mode uint64) (int, error) {
+	return unix.Openat2(dirFD, managerRuntimeWriterLockName, &unix.OpenHow{
+		Flags:   uint64(flags | unix.O_CLOEXEC | unix.O_NOFOLLOW),
+		Mode:    mode,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+	})
+}
+
 func openManagerWriterLockFile(runtimeDirFD int) (int, error) {
-	flags := unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
-	fd, err := unix.Openat(runtimeDirFD, managerRuntimeWriterLockName, flags|unix.O_CREAT|unix.O_EXCL, 0o600)
+	const flags = unix.O_RDWR | unix.O_NONBLOCK
+	fd, err := openWriterLockName(runtimeDirFD, flags|unix.O_CREAT|unix.O_EXCL, 0o600)
 	if errors.Is(err, unix.EEXIST) {
-		fd, err = unix.Openat(runtimeDirFD, managerRuntimeWriterLockName, flags, 0)
+		fd, err = openWriterLockName(runtimeDirFD, flags, 0)
+	}
+	if errors.Is(err, unix.EXDEV) {
+		return -1, fmt.Errorf("something is mounted on %s: %w", managerRuntimeWriterLockName, err)
 	}
 	if err != nil {
 		return -1, fmt.Errorf("open stable manager writer lock file: %w", err)
@@ -229,8 +250,14 @@ func validateManagerWriterLockIdentity(runtimeDirFD, fd int) error {
 	if err := validateManagerWriterLockStat(&opened); err != nil {
 		return err
 	}
+	named, err := openWriterLockName(runtimeDirFD, unix.O_PATH, 0)
+	if err != nil {
+		return fmt.Errorf("open stable manager writer lock pathname: %w", err)
+	}
 	var pathInfo unix.Stat_t
-	if err := unix.Fstatat(runtimeDirFD, managerRuntimeWriterLockName, &pathInfo, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	err = unix.Fstat(named, &pathInfo)
+	_ = unix.Close(named)
+	if err != nil {
 		return fmt.Errorf("stat stable manager writer lock pathname: %w", err)
 	}
 	if err := validateManagerWriterLockStat(&pathInfo); err != nil {

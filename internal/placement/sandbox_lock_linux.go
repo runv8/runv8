@@ -23,6 +23,18 @@ func lockNameChanged(err error) bool {
 	return errors.Is(err, unix.ESTALE) || errors.Is(err, unix.ENOENT)
 }
 
+// contextEnded is ctx.Err with the deadline looked at too: it can have passed
+// before its timer closed Done.
+func contextEnded(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // AcquireSandboxPublicationLock serializes address publication and retirement
 // for a sandbox. Close the returned file to release the lock. The lock is a
 // flock on the sandbox's assignment record itself, so it has no file of its own
@@ -59,17 +71,18 @@ func AcquireSandboxPublicationLock(ctx context.Context, path, root, sandboxID st
 	}
 }
 
-// waitSandboxLock polls for the lock until ctx ends.
+// waitSandboxLock polls for the lock while ctx has not ended, and does not give
+// it once ctx has.
 func waitSandboxLock(ctx context.Context, dir int, name string, f *os.File) error {
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := contextEnded(ctx); err != nil {
 			return err
 		}
 		err := checkSandboxLock(dir, name, int(f.Fd()))
 		if err == nil {
-			return ctx.Err()
+			return contextEnded(ctx)
 		}
-		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
+		if !errors.Is(err, unix.EAGAIN) {
 			return err
 		}
 		timer := time.NewTimer(10 * time.Millisecond)
@@ -80,6 +93,15 @@ func waitSandboxLock(ctx context.Context, dir int, name string, f *os.File) erro
 		case <-timer.C:
 		}
 	}
+}
+
+// takeSandboxLock is waitSandboxLock, but takes a lock that is free even when ctx
+// has ended.
+func takeSandboxLock(ctx context.Context, dir int, name string, f *os.File) error {
+	if err := checkSandboxLock(dir, name, int(f.Fd())); !errors.Is(err, unix.EAGAIN) {
+		return err
+	}
+	return waitSandboxLock(ctx, dir, name, f)
 }
 
 // AcquireSandboxLock opens, creating it if absent, and exclusively locks the
@@ -97,12 +119,8 @@ func AcquireSandboxLock(ctx context.Context, path, root, sandboxID string) (int,
 	}
 	defer unix.Close(dir)
 	for attempt := 1; ; attempt++ {
-		if err := ctx.Err(); err != nil {
+		if err := contextEnded(ctx); err != nil {
 			return -1, err
-		}
-		// The deadline can have passed before its timer closed Done.
-		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
-			return -1, context.DeadlineExceeded
 		}
 		fd, err := openRecord(dir, name, unix.O_RDWR|unix.O_CREAT)
 		if err != nil {

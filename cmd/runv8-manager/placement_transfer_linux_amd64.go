@@ -124,7 +124,7 @@ func transferPlacement(ctx context.Context, runtimeDir, assignmentsDir, gatewayD
 			}
 		}
 	}()
-	if err := placement.StoreSandboxAssignment(assignmentsDir, runtimeDir, lockFD, assignment); err != nil {
+	if err := placement.StoreSandboxAssignment(ctx, assignmentsDir, runtimeDir, lockFD, assignment); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {

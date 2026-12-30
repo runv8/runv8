@@ -368,8 +368,8 @@ func cgroupProcPath(configuredPath string) (string, error) {
 		if separator < 0 || len(fields) <= separator+1 || fields[separator+1] != "cgroup2" || len(fields) < 6 {
 			continue
 		}
-		root := unescapeMountField(fields[3])
-		mount := unescapeMountField(fields[4])
+		root := UnescapeMountField(fields[3])
+		mount := UnescapeMountField(fields[4])
 		rel, relErr := filepath.Rel(mount, configuredPath)
 		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 			continue
@@ -386,7 +386,9 @@ func cgroupProcPath(configuredPath string) (string, error) {
 	return "", errors.New("no cgroup v2 mount contains configured subtree")
 }
 
-func unescapeMountField(value string) string {
+// UnescapeMountField gives a field of /proc/self/mountinfo as it was before the
+// kernel wrote its spaces, tabs, newlines and backslashes in octal.
+func UnescapeMountField(value string) string {
 	var b strings.Builder
 	for i := 0; i < len(value); i++ {
 		if value[i] == '\\' && i+3 < len(value) {

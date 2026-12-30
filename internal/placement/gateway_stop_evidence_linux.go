@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/runv8/runv8/internal/privatedir"
 	"golang.org/x/sys/unix"
@@ -15,7 +14,7 @@ import (
 
 // gatewayStopEvidenceName binds each record to a unit and an invocation.
 func gatewayStopEvidenceName(instance string, invocation [16]byte) (string, []byte, error) {
-	if len(instance) != 32 || strings.Trim(instance, "0123456789abcdef") != "" || instance == strings.Repeat("0", 32) || invocation == [16]byte{} {
+	if !id128(instance) || invocation == [16]byte{} {
 		return "", nil, unix.EINVAL
 	}
 	id, err := hex.DecodeString(instance)

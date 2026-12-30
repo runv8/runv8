@@ -86,7 +86,8 @@ func (e *PendingEnsureError) OnFrontCompletion(callback func(FrontIdentity, erro
 	}
 }
 
-// OnFrontFailure is called once a sandbox's Front ended without a Stop.
+// OnFrontFailure is called once a sandbox's Front has ended, after a Stop too: the
+// caller of the Stop may have left before the end.
 type OnFrontFailure func(context.Context, FrontIdentity) error
 
 type Registry struct {
@@ -625,6 +626,10 @@ func (r *Registry) observe(ctx context.Context, identity FrontIdentity) {
 	}
 }
 
+// classifyUnexpectedExit marks an ended Front that no Stop had come for yet. It
+// says nothing of why the Front ended: the run's Ended.Failed does. It reports
+// whether the Front is still its sandbox's: one released has nobody left who
+// waits for its end.
 func (r *Registry) classifyUnexpectedExit(identity FrontIdentity) bool {
 	unlock := r.sandboxLocks.Lock(identity.SubjectID)
 	defer unlock()
@@ -632,10 +637,7 @@ func (r *Registry) classifyUnexpectedExit(identity FrontIdentity) bool {
 	if !found || current.Identity != identity {
 		return false
 	}
-	switch current.State {
-	case frontStateExpectedStopping:
-		return false
-	case frontStateActive:
+	if current.State == frontStateActive {
 		current.State = frontStateFencedUnexpected
 		r.saveFront(current)
 	}

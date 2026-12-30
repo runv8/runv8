@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,7 +12,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/runv8/runv8/internal/criruntime"
 	"golang.org/x/sys/unix"
 )
 
@@ -20,25 +20,24 @@ import (
 // observation failure.
 var errLogOptionRefused = errors.New("invalid --log file")
 
-// maxLogLinks bounds the symbolic links walkLogDirectory follows on the way to
-// the --log file, as the kernel bounds those it follows itself.
-const maxLogLinks = 40
+// errLogMoved: the file is no longer at its name.
+var errLogMoved = errors.New("the --log file has another name now")
 
-// openLogFile opens the --log file of options once: O_WRONLY|O_APPEND|O_CLOEXEC|
-// O_NOFOLLOW, made with mode 0640 when there is none. It returns
-// errLogOptionRefused for an existing file that is not a regular file, is owned
+// openLogFile opens the --log file of options once, to append to it, and makes it
+// with mode 0640 when there is none. It returns errLogOptionRefused for an existing file that is not a regular file, is owned
 // by another UID or is writable by group or others, or a symbolic link, for one
-// whose place is refused, and for a policy file under another name, which
+// whose place is refused, and for a file of runv8 under another name, which
 // nothing is written to. A place is refused by the path as it is written before
 // anything is opened (checkLogName), and by what is there of the way to it
 // (checkLogPlace), so that a start before a directory is there answers as one
 // after what is missing has been made as ordinary directories. Any other
 // failure (ENOSPC, EROFS, EIO, a missing parent, a place or a policy that
-// cannot be looked at) is an I/O failure: the caller logs to stderr instead and
-// starts as usual, and nothing is written to the path. A Gateway follows no
-// symbolic link on the way to the file, and refuses a parent directory it
-// cannot open.
-func openLogFile(options managerOptions) (*os.File, error) {
+// cannot be looked at, a mounted file without a name) is an I/O failure: the
+// caller logs to stderr instead and starts as usual, and nothing is written to
+// the path. A Gateway follows no symbolic link on the way to the file, and
+// refuses a parent directory it cannot open. If the startup context ends,
+// startup fails.
+func openLogFile(ctx context.Context, options managerOptions) (*os.File, error) {
 	path := options.logPath
 	if err := checkLogName(options); err != nil {
 		return nil, err
@@ -55,18 +54,76 @@ func openLogFile(options managerOptions) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: filepath.Dir(path), Err: err}
 	}
 	defer unix.Close(dirfd)
-	if err := checkLogPlace(options, dirfd, filepath.Base(path)); err != nil {
+	for {
+		file, err := openLogFileAt(ctx, options, dirfd)
+		// EEXIST: another Manager made the file meanwhile. It is judged as one
+		// that is there, and so is what a rotation left at the name.
+		if !errors.Is(err, unix.EEXIST) && !errors.Is(err, errLogMoved) {
+			return file, err
+		}
+		if err := checkManagerContext(ctx); err != nil {
+			return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		}
+	}
+}
+
+// openLogFileAt judges and opens the --log file in its directory, open as dirfd.
+func openLogFileAt(ctx context.Context, options managerOptions, dirfd int) (*os.File, error) {
+	path, name := options.logPath, filepath.Base(options.logPath)
+	// This holds the file that is there and does not open it.
+	there, err := unix.Openat(dirfd, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		there = -1
+	} else if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	fd := -1
+	if err = checkLogPlace(options, dirfd, name, there); err == nil {
+		fd, err = openJudgedLog(ctx, dirfd, name, there)
+	}
+	if there >= 0 {
+		_ = unix.Close(there)
+	}
+	if errors.Is(err, errLogOptionRefused) {
 		return nil, err
 	}
-	file, err := openLogFileAt(dirfd, filepath.Base(path), path)
 	if err != nil {
-		return nil, err
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	if err := checkLogNotPolicy(options, file); err != nil {
-		_ = file.Close()
-		return nil, err
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+// openJudgedLog opens the file held as there, or makes name in the directory
+// open as dirfd where there is none.
+func openJudgedLog(ctx context.Context, dirfd int, name string, there int) (int, error) {
+	if err := checkManagerContext(ctx); err != nil {
+		return -1, err
 	}
-	return file, nil
+	const flags = unix.O_WRONLY | unix.O_APPEND | unix.O_CLOEXEC
+	var fd int
+	var err error
+	if there >= 0 {
+		// O_NONBLOCK: it does not wait for a lease that another program holds.
+		fd, err = unix.Open(fmt.Sprintf("/proc/self/fd/%d", there), flags|unix.O_NONBLOCK, 0)
+	} else if fd, err = unix.Openat(dirfd, name, flags|unix.O_NOFOLLOW|unix.O_CREAT|unix.O_EXCL, 0o640); err == nil {
+		// The umask does not decide its mode.
+		if err = unix.Fchmod(fd, 0o640); err != nil {
+			_ = unix.Close(fd)
+		}
+	}
+	if err != nil {
+		return -1, err
+	}
+	// Its owner and mode as they are now that it is open.
+	var st unix.Stat_t
+	if err = unix.Fstat(fd, &st); err == nil {
+		err = checkLogFile(&st)
+	}
+	if err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
 }
 
 // checkAbsentLogPlace judges a --log whose directory cannot be opened for want
@@ -76,129 +133,42 @@ func openLogFile(options managerOptions) (*os.File, error) {
 // what it finds.
 func checkAbsentLogPlace(options managerOptions) error {
 	path := options.logPath
-	dirfd, absent, err := walkLogDirectory(filepath.Dir(path))
+	dirfd, absent, err := walkPath(filepath.Dir(path))
 	if err != nil {
 		return &os.PathError{Op: "open", Path: filepath.Dir(path), Err: err}
 	}
 	defer unix.Close(dirfd)
-	if err := checkLogPlace(options, dirfd, filepath.Join(absent, filepath.Base(path))); err != nil {
+	if err := checkLogPlace(options, dirfd, filepath.Join(absent, filepath.Base(path)), -1); err != nil {
 		return err
 	}
 	return &os.PathError{Op: "open", Path: filepath.Dir(path), Err: unix.ENOENT}
 }
 
-// walkLogDirectory walks the absolute path of a directory by hand, name by name,
-// to where the names not yet there would be if they were made as ordinary
-// directories. It returns, open, the deepest directory reached and the names
-// below it that are not there. ".." takes back the last of those names, or else
-// leads to the parent of the directory reached. A symbolic link is followed where it is met, at most
-// maxLogLinks of them (ELOOP, as the kernel).
-func walkLogDirectory(path string) (_ int, _ string, err error) {
-	const flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC
-	at, err := unix.Open("/", flags, 0)
-	if err != nil {
-		return -1, "", err
-	}
-	// enter replaces the directory held by name below it.
-	enter := func(name string) error {
-		next, err := unix.Openat(at, name, flags|unix.O_NOFOLLOW, 0)
-		if err == nil {
-			_ = unix.Close(at)
-			at = next
-		}
-		return err
-	}
-	defer func() {
-		if err != nil {
-			_ = unix.Close(at)
-		}
-	}()
-	var absent []string
-	target := make([]byte, unix.PathMax)
-	names, links := strings.Split(path, "/"), 0
-	for len(names) > 0 {
-		name := names[0]
-		names = names[1:]
-		switch {
-		case name == "" || name == ".":
-			continue
-		case name == ".." && len(absent) > 0:
-			absent = absent[:len(absent)-1]
-			continue
-		case len(absent) > 0:
-			absent = append(absent, name)
-			continue
-		case name != "..":
-			n, linkErr := unix.Readlinkat(at, name, target)
-			switch {
-			case linkErr == nil:
-				if links++; links > maxLogLinks {
-					return -1, "", unix.ELOOP
-				}
-				followed := string(target[:n])
-				names = append(strings.Split(followed, "/"), names...)
-				if filepath.IsAbs(followed) {
-					if err := enter("/"); err != nil {
-						return -1, "", err
-					}
-				}
-				continue
-			case errors.Is(linkErr, unix.ENOENT):
-				absent = append(absent, name)
-				continue
-			case !errors.Is(linkErr, unix.EINVAL): // EINVAL: not a link
-				return -1, "", linkErr
-			}
-		}
-		if err := enter(name); err != nil {
-			return -1, "", err
-		}
-	}
-	return at, filepath.Join(absent...), nil
+func logIsConfigured(options managerOptions, path string) error {
+	return fmt.Errorf("%w: --log %s is or overlaps %s, %w", errLogOptionRefused, options.logPath, path, errReservedName)
 }
 
-// checkLogNotPolicy refuses the opened --log file when it is one of policyFiles
-// under whatever name.
-func checkLogNotPolicy(options managerOptions, file *os.File) error {
-	var opened, policy unix.Stat_t
-	if err := unix.Fstat(int(file.Fd()), &opened); err != nil {
-		return &os.PathError{Op: "fstat", Path: file.Name(), Err: err}
-	}
-	for _, name := range policyFiles(options) {
-		switch err := unix.Stat(name, &policy); {
-		case errors.Is(err, unix.ENOENT):
-			// There is none: one made later under the name was refused by name.
-		case err != nil:
-			return &os.PathError{Op: "stat", Path: name, Err: err}
-		case policy.Dev == opened.Dev && policy.Ino == opened.Ino:
-			return logIsPolicy(options)
-		}
-	}
-	return nil
-}
-
-func logIsPolicy(options managerOptions) error {
-	return fmt.Errorf("%w: --log %s is a policy file, %w", errLogOptionRefused, options.logPath, errReservedName)
+// logIsLinked refuses a log that can be a file of runv8 in directory.
+func logIsLinked(directory string) error {
+	return fmt.Errorf("%w: --log has more than one hard link, in the filesystem of %s", errLogOptionRefused, directory)
 }
 
 // logDirectories are the directories whose files the program keeps under names
-// of its own: the runtime directory, for a Gateway that of its placement
-// Manager, and those the units give the other Managers.
+// of its own: the runtime directory, that of the socket, for a Gateway that of
+// its placement Manager, and those the units give the other Managers.
 func logDirectories(options managerOptions) []string {
-	directories := []string{options.runtimeDir}
-	for _, other := range append([]string{options.placementDir}, prestartDirectories...) {
-		if other != "" && !slices.Contains(directories, other) {
-			directories = append(directories, other)
-		}
-	}
-	return directories
+	return runtimeDirectories(options.runtimeDir, filepath.Dir(options.managerSocket), options.placementDir)
 }
 
 // checkLogName judges the --log path as it is written.
 func checkLogName(options managerOptions) error {
-	for _, policy := range policyFiles(options) {
-		if options.logPath == policy || pathWithin(policy, options.logPath) {
-			return logIsPolicy(options)
+	// Its directory can be the runtime directory of a Manager under another name.
+	if base := filepath.Base(options.logPath); reservedRuntimeName(base) {
+		return fmt.Errorf("%w: --log must not be named %s, %w", errLogOptionRefused, base, errReservedName)
+	}
+	for _, configured := range configuredPaths(options) {
+		if options.logPath == configured || pathWithin(configured, options.logPath) || pathWithin(options.logPath, configured) {
+			return logIsConfigured(options, configured)
 		}
 	}
 	for _, directory := range logDirectories(options) {
@@ -216,97 +186,108 @@ func checkLogName(options managerOptions) error {
 	return nil
 }
 
-// checkLogPlace judges the place of the --log file, named inside below the
-// directory open as dirfd: whether it is one of policyFiles, or one of
-// logDirectories or below it, under whatever name that directory was reached.
-func checkLogPlace(options managerOptions, dirfd int, inside string) error {
-	directory, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", dirfd))
+// checkLogPlace judges where the --log file is: the name inside below the
+// directory open as dirfd, and the file itself, held as there, or -1 for none.
+// Whatever names lead there, it may not be at, above or below one of
+// configuredPaths, nor have a refused name in one of logDirectories. The mounts
+// are those that are there when it looks. The file may not be one that is
+// configured, and a file with another hard link is refused where that can be a
+// file of runv8.
+func checkLogPlace(options managerOptions, dirfd int, inside string, there int) error {
+	table, err := readMountTable()
 	if err != nil {
 		return err
 	}
-	// What is judged below is the pathname: it has to name the open directory.
-	var held, named unix.Stat_t
-	if err := unix.Fstat(dirfd, &held); err != nil {
-		return &os.PathError{Op: "fstat", Path: directory, Err: err}
+	at, _, err := table.placeOf(dirfd)
+	if err != nil {
+		return err
 	}
-	if err := unix.Stat(directory, &named); err != nil {
-		return &os.PathError{Op: "stat", Path: directory, Err: err}
-	}
-	if held.Dev != named.Dev || held.Ino != named.Ino {
-		return fmt.Errorf("the directory of --log is no longer at %s", directory)
-	}
-	for _, policy := range policyFiles(options) {
-		name, below, err := nameBelow(directory, inside, filepath.Dir(policy))
+	places := []place{{at.device, filepath.Join(at.path, inside)}}
+	var file unix.Stat_t
+	if there >= 0 {
+		if err := unix.Fstat(there, &file); err != nil {
+			return &os.PathError{Op: "fstat", Path: options.logPath, Err: err}
+		}
+		if err := checkLogFile(&file); err != nil {
+			return err
+		}
+		// Without its name the count of its links says nothing of another one.
+		var named unix.Stat_t
+		if err := unix.Fstatat(dirfd, inside, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil && !errors.Is(err, unix.ENOENT) {
+			return &os.PathError{Op: "fstatat", Path: options.logPath, Err: err}
+		} else if err != nil || named.Dev != file.Dev || named.Ino != file.Ino {
+			return errLogMoved
+		}
+		for _, configured := range configuredPaths(options) {
+			var st unix.Stat_t
+			if err := unix.Stat(configured, &st); err == nil && st.Dev == file.Dev && st.Ino == file.Ino {
+				return logIsConfigured(options, configured)
+			} else if err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR) {
+				return &os.PathError{Op: "stat", Path: configured, Err: err}
+			}
+		}
+		// Something else than its directory can be mounted on its name.
+		at, _, err := table.placeOf(there)
 		if err != nil {
 			return err
 		}
-		if base := filepath.Base(policy); below && (name == base || pathWithin(base, name)) {
-			return logIsPolicy(options)
-		}
+		places = append(places, at)
 	}
-	for _, root := range logDirectories(options) {
-		name, below, err := nameBelow(directory, inside, root)
-		if err != nil {
-			return err
-		}
-		if below {
-			if err := checkLogInDirectory(options, root, name); err != nil {
+	for i, at := range places {
+		linked := i > 0 && file.Nlink > 1
+		for _, configured := range configuredPaths(options) {
+			names, mounts, err := table.namesBelow(configured, at)
+			if err != nil {
 				return err
+			}
+			own, _, err := table.find(configured)
+			if err != nil {
+				return err
+			}
+			_, above := relativeWithin(at.path, own.path)
+			if len(names) > 0 || above && at.device == own.device {
+				return logIsConfigured(options, configured)
+			}
+			if linked && configured == options.crioExitsDir && slices.Contains(mounts, ".") {
+				return logIsLinked(configured)
+			}
+		}
+		for _, root := range logDirectories(options) {
+			names, mounts, err := table.namesBelow(root, at)
+			if err != nil {
+				return err
+			}
+			for _, name := range names {
+				if err := checkLogInDirectory(options, root, name); err != nil {
+					return err
+				}
+			}
+			for _, mount := range mounts {
+				if top, _, _ := strings.Cut(mount, string(filepath.Separator)); linked && (top == "." || reservedRuntimeName(top)) {
+					return logIsLinked(root)
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// nameBelow answers the name, relative to path, of the file named inside below
-// directory, when it is at path or below it. path need not be there: the two are
-// compared at the nearest of path and its parents that is, with directory and
-// its parents, by the directories they are.
-func nameBelow(directory, inside, path string) (string, bool, error) {
-	there, rest := path, "."
-	var wanted unix.Stat_t
-	for {
-		err := unix.Stat(there, &wanted)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, unix.ENOENT) || there == string(filepath.Separator) {
-			return "", false, &os.PathError{Op: "stat", Path: there, Err: err}
-		}
-		there, rest = filepath.Dir(there), filepath.Join(filepath.Base(there), rest)
-	}
-	for name, at := inside, directory; ; {
-		var st unix.Stat_t
-		if err := unix.Stat(at, &st); err != nil {
-			return "", false, &os.PathError{Op: "stat", Path: at, Err: err}
-		}
-		if st.Dev == wanted.Dev && st.Ino == wanted.Ino {
-			relative, err := filepath.Rel(rest, name)
-			if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-				return "", false, err
-			}
-			return relative, true, nil
-		}
-		if at == string(filepath.Separator) {
-			return "", false, nil
-		}
-		name, at = filepath.Join(filepath.Base(at), name), filepath.Dir(at)
-	}
-}
-
 // checkLogInDirectory judges a --log at the name inside root, one of
-// logDirectories, "." for root itself. A Manager that empties its runtime
-// directory at start keeps no log there, and nor does a Gateway in its own. In
-// a placement Manager's directory, and in another Manager's, a log keeps off the
-// names used there: the directory's own, the socket, the policy and the names
-// every layout reserves, as a single Manager uses the same directory.
+// logDirectories, "." for root itself. It keeps off the names used there: the
+// directory's own, the socket, the policy and the names every layout reserves,
+// as one layout can follow another in the same directory. A Manager that clears
+// its runtime directory at start keeps no log directly in it either, and a
+// Gateway, which starts with nothing in its own, none anywhere in it. (parseArgs
+// refuses the written path of any log there; a Manager accepts another name for a
+// subdirectory of the administrator's.) In the directories the units give,
+// "manager.sock" is reserved whatever the socket.
 func checkLogInDirectory(options managerOptions, root, inside string) error {
 	socket, policy := options.managerSocket, options.policyFile
 	switch {
 	case root != options.runtimeDir:
-		// Another Manager's, with the names its unit gives.
+		// Another Manager's, or one that can be, with the names a unit gives.
 		socket, policy = filepath.Join(root, "manager.sock"), filepath.Join(root, prestartPolicyName)
-	case !options.placement:
+	case !options.placement && (options.gateway || !strings.Contains(inside, string(filepath.Separator))):
 		return fmt.Errorf("%w: --log must be outside --runtime-dir", errLogOptionRefused)
 	}
 	named := filepath.Join(root, inside)
@@ -317,55 +298,12 @@ func checkLogInDirectory(options managerOptions, root, inside string) error {
 	overlaps := func(other string) bool {
 		return named == other || pathWithin(named, other) || pathWithin(other, named)
 	}
-	if reservedRuntimeName(top, layoutsAll) || top == criruntime.MarkerDirectory ||
-		prestartReplaces(named, false) || overlaps(socket) || overlaps(policy) {
+	if reservedRuntimeName(top) ||
+		prestartReplaces(named, false) || overlaps(socket) || overlaps(policy) ||
+		top == "manager.sock" && slices.Contains(prestartDirectories, root) {
 		return fmt.Errorf("%w: --log must not use %s in %s, %w", errLogOptionRefused, inside, root, errReservedName)
 	}
 	return nil
-}
-
-func openLogFileAt(dirfd int, name, path string) (*os.File, error) {
-	const flags = unix.O_WRONLY | unix.O_APPEND | unix.O_CLOEXEC | unix.O_NOFOLLOW
-	var before, after unix.Stat_t
-	// Made here, or else opened as the file that is there, which is judged.
-	fd, err := unix.Openat(dirfd, name, flags|unix.O_CREAT|unix.O_EXCL, 0o640)
-	created := err == nil
-	if errors.Is(err, unix.EEXIST) {
-		if err := unix.Fstatat(dirfd, name, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return nil, &os.PathError{Op: "lstat", Path: path, Err: err}
-		}
-		if err := checkLogFile(&before); err != nil {
-			return nil, err
-		}
-		// Without waiting for a reader, should a FIFO have taken the name.
-		fd, err = unix.Openat(dirfd, name, flags|unix.O_NONBLOCK, 0)
-	}
-	if err != nil {
-		if errors.Is(err, unix.ELOOP) {
-			return nil, fmt.Errorf("%w: a symbolic link", errLogOptionRefused)
-		}
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	// The umask does not decide the mode of a file made here.
-	if created {
-		if err := unix.Fchmod(fd, 0o640); err != nil {
-			_ = unix.Close(fd)
-			return nil, &os.PathError{Op: "fchmod", Path: path, Err: err}
-		}
-	}
-	if err := unix.Fstat(fd, &after); err != nil {
-		_ = unix.Close(fd)
-		return nil, &os.PathError{Op: "fstat", Path: path, Err: err}
-	}
-	if !created && (after.Dev != before.Dev || after.Ino != before.Ino) {
-		_ = unix.Close(fd)
-		return nil, fmt.Errorf("%w: replaced while opened", errLogOptionRefused)
-	}
-	if err := checkLogFile(&after); err != nil {
-		_ = unix.Close(fd)
-		return nil, err
-	}
-	return os.NewFile(uintptr(fd), path), nil
 }
 
 func checkLogFile(stat *unix.Stat_t) error {

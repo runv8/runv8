@@ -29,9 +29,10 @@ func (m *Manager) logDeleteRequested(ctx context.Context, target deleteTarget, i
 	m.emit(ctx, r)
 }
 
-// warnAnswerUnstored records that the answer of target's Delete could not be
-// stored. The launcher and the sweep try again for as long as it fails, so there
-// is at most one such record in the time between two sweeps.
+// warnAnswerUnstored records that the answer of target's Delete is not known to be
+// stored, and why. A Delete that comes again and the sweep find the same for as
+// long as that lasts, so the Manager leaves at most one such record in
+// orphanSweepInterval, of whichever task was the first.
 func (m *Manager) warnAnswerUnstored(target deleteTarget, err error) {
 	now := time.Now()
 	last := m.unstoredWarned.Load()

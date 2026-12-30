@@ -66,11 +66,19 @@ func (id Identity) Validate() error {
 	return nil
 }
 
-// Ended is the evidence that a run's goroutine has returned. Only this package
-// makes it, and only after the run's Done channel closed.
-type Ended struct{ identity Identity }
+// Ended is the evidence that a run's goroutine has returned, and of whether the
+// run failed. Only this package makes it, and only after the run's Done channel
+// closed: every evidence of one run says the same.
+type Ended struct {
+	identity Identity
+	failed   bool
+}
 
 func (e Ended) Identity() Identity { return e.identity }
+
+// Failed reports whether the run served and then ended with an error of its own,
+// which a Stop that came while it was ending does not change.
+func (e Ended) Failed() bool { return e.failed }
 
 // Matches reports whether e is the ended evidence of exactly identity.
 func (e Ended) Matches(identity Identity) bool {
@@ -96,6 +104,7 @@ type run struct {
 	readyCalled bool
 	started     bool // READY was reached
 	stopping    bool
+	failed      bool // Ended.Failed, settled with returned
 	// deadline is the startup attempt's absolute deadline, carried from Launch
 	// to WaitReady. A context reports it through Deadline before its timer
 	// callback sets Err, so it is compared with the clock under mu.
@@ -237,11 +246,14 @@ func (r *Runner) Launch(ctx context.Context, role Role, subject string, serve Se
 		r.mu.Lock()
 		entry.err, entry.returned = err, true
 		started, stopping := entry.started, entry.stopping
+		// Only no error or the run context's cancellation counts as stopped.
+		failed := started && err != nil && !(stopping && errors.Is(err, context.Canceled))
+		entry.failed = failed
 		r.mu.Unlock()
 		// A run that never reached Ready has one record, written once here
 		// after its goroutine returned; it is not termination evidence either.
 		if started {
-			r.logEnded(identity, err, stopping)
+			r.logEnded(identity, failed, stopping)
 		} else if stopping {
 			r.logStartFailed(identity, "start_canceled", err)
 		} else {
@@ -345,6 +357,11 @@ func ended(entry *run) bool {
 	}
 }
 
+// evidence is the Ended of a run whose done has closed.
+func (entry *run) evidence() Ended {
+	return Ended{identity: entry.identity, failed: entry.failed}
+}
+
 // Live is nil while the run's goroutine runs and no Stop has begun. A run
 // being stopped is ErrStopping, an ended one ErrNotLive.
 func (r *Runner) Live(identity Identity) error {
@@ -384,7 +401,7 @@ func (r *Runner) Ended(identity Identity) (Ended, bool) {
 	if err != nil || !ended(entry) {
 		return Ended{}, false
 	}
-	return Ended{identity: identity}, true
+	return entry.evidence(), true
 }
 
 // Stop cancels the run and waits for its goroutine within ctx. A run that
@@ -399,7 +416,7 @@ func (r *Runner) Stop(ctx context.Context, identity Identity) (Ended, error) {
 		return Ended{}, err
 	}
 	if ended(entry) {
-		return Ended{identity: identity}, nil
+		return entry.evidence(), nil
 	}
 	r.mu.Lock()
 	if !ended(entry) {
@@ -409,7 +426,7 @@ func (r *Runner) Stop(ctx context.Context, identity Identity) (Ended, error) {
 	entry.cancel()
 	select {
 	case <-entry.done:
-		return Ended{identity: identity}, nil
+		return entry.evidence(), nil
 	case <-ctx.Done():
 		return Ended{}, errors.Join(ErrStopUnended, ctx.Err())
 	}
@@ -599,20 +616,18 @@ func (r *Runner) logStartFailed(identity Identity, reason string, cause error) {
 	r.diag.Emit(record)
 }
 
-func (r *Runner) logEnded(identity Identity, cause error, stopping bool) {
+func (r *Runner) logEnded(identity Identity, failed, stopping bool) {
 	if r.diag == nil {
 		return
 	}
-	// A run ends because it was stopped, because its role finished on its
-	// own (a TaskService whose socket was retired), or because it failed. Its
-	// own error is a failure even when a Stop came while it was ending: only
-	// no error or the run context's cancellation counts as stopped.
+	// A run ends because it failed, because it was stopped, or because its role
+	// finished on its own (a TaskService whose socket was retired).
 	level, result, reason := diag.LevelInfo, diag.ResultOK, "returned"
 	switch {
-	case stopping && (cause == nil || errors.Is(cause, context.Canceled)):
-		reason = "stopped"
-	case cause != nil:
+	case failed:
 		level, result, reason = diag.LevelWarn, diag.ResultFailed, "serve_failed"
+	case stopping:
+		reason = "stopped"
 	}
 	record := diag.New(level, diag.EventRoleEnded)
 	record.Op, record.Result, record.Reason = "exit", result, reason

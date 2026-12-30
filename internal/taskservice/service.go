@@ -1113,11 +1113,15 @@ func (s *Service) awaitTaskTransition(ctx context.Context, taskID string, transi
 			return nil, requestEnded(ctx)
 		}
 	}
-	if requestEnded(ctx) != nil {
+	if err := requestEnded(ctx); err != nil {
 		// Recorded before the gate is free: a Create waiting for it sees it.
 		s.releaseTaskTransition(taskID, transition, ender)
 		<-transition.gate
-		return nil, requestEnded(ctx)
+		// A clock set back meanwhile can answer nil now, and the gate is given up.
+		if ended := requestEnded(ctx); ended != nil {
+			err = ended
+		}
+		return nil, err
 	}
 	return func() {
 		<-transition.gate

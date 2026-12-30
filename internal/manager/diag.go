@@ -861,6 +861,7 @@ func (m *Manager) logHostExitFailed(identity supervisor.ProcessIdentity, group, 
 // managerSentinels are the runtime's own sentinels for error classes.
 var managerSentinels = []diag.Sentinel{
 	{Err: ErrCorrupt, Class: diag.ClassCorrupt},
+	{Err: ErrAnswerUnrecordable, Class: diag.ClassCorrupt},
 	{Err: ErrNotFound, Class: diag.ClassNotFound},
 	{Err: supervisor.ErrInvalidConfig, Class: diag.ClassInvalidConfig},
 	{Err: supervisor.ErrIdentityMismatch, Class: diag.ClassIdentityMismatch},

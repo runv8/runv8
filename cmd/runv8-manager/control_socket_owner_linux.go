@@ -126,18 +126,21 @@ type managerControlSocketOwner struct {
 	driverStart        uint64
 	reconciled         bool
 	placement          bool
+	// socketLock is the writer lock of the socket's directory where that is below
+	// the runtime directory, whose lock is writerLock. It is held until Close.
+	socketLock *managerRuntimeWriterLock
 	// boundRecord is the ownership of the socket this process bound, from
 	// Listen until CleanupOwned removes it.
 	boundRecord *managerControlSocketRecord
 	closed      bool
 }
 
-func newPlacementControlSocketOwner(lock *managerRuntimeWriterLock, runtimeDir, socketPath, managerBootID string) (*managerControlSocketOwner, error) {
+func newPlacementControlSocketOwner(ctx context.Context, lock *managerRuntimeWriterLock, runtimeDir, socketPath, managerBootID string) (*managerControlSocketOwner, error) {
 	name := filepath.Base(socketPath)
-	if filepath.Dir(socketPath) != runtimeDir || reservedRuntimeName(name, layoutPlacement) {
+	if filepath.Dir(socketPath) != runtimeDir || reservedRuntimeName(name) {
 		return nil, errors.New("placement socket must be in the locked runtime directory and use an unreserved name")
 	}
-	owner, err := newManagerControlSocketOwner(lock, runtimeDir, socketPath, managerBootID)
+	owner, err := newManagerControlSocketOwner(ctx, lock, runtimeDir, socketPath, managerBootID)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +148,11 @@ func newPlacementControlSocketOwner(lock *managerRuntimeWriterLock, runtimeDir, 
 	return owner, nil
 }
 
-func newManagerControlSocketOwner(lock *managerRuntimeWriterLock, runtimeDir, socketPath, managerBootID string) (*managerControlSocketOwner, error) {
+// newManagerControlSocketOwner takes the writer lock of the socket's directory
+// too, waiting for it until ctx ends, if that is below the runtime directory: a
+// mount can make it the runtime directory of another Manager, or the directory
+// of another's socket, and only one of them may bind or remove a socket there.
+func newManagerControlSocketOwner(ctx context.Context, lock *managerRuntimeWriterLock, runtimeDir, socketPath, managerBootID string) (*managerControlSocketOwner, error) {
 	if lock == nil || !validManagerBootID(managerBootID) {
 		return nil, errors.New("manager socket owner configuration is incomplete")
 	}
@@ -171,13 +178,54 @@ func newManagerControlSocketOwner(lock *managerRuntimeWriterLock, runtimeDir, so
 		_ = unix.Close(runtimeFD)
 		return nil, err
 	}
-	return &managerControlSocketOwner{
+	owner := &managerControlSocketOwner{
 		writerLock: lock,
 		runtimeDir: runtimeDir, runtimeDirFD: runtimeFD, runtimeDevice: runtimeDevice, runtimeInode: runtimeInode,
 		socketPath: socketPath, socketParentFD: parentFD, socketParentDevice: parentDevice, socketParentInode: parentInode,
 		socketName: socketName, procFDDir: managerProcFDDir, managerBootID: managerBootID,
 		driverPID: os.Getpid(), driverStart: startTicks,
-	}, nil
+	}
+	if filepath.Dir(socketPath) != runtimeDir {
+		if err = owner.checkSocketDirectory(); err == nil {
+			owner.socketLock, err = acquireManagerRuntimeWriterLock(ctx, filepath.Dir(socketPath), parentFD)
+		}
+		if err != nil {
+			_ = owner.Close()
+			return nil, fmt.Errorf("lock the directory of the manager socket: %w", err)
+		}
+	}
+	return owner, nil
+}
+
+// checkSocketDirectory refuses a directory for the socket that is, by a mount,
+// the runtime directory or in what runv8 keeps there or in a runtime directory
+// that a unit gives. parseArgs refuses the names it uses, but sees only the
+// configured path, and the lock of the runtime directory would not be granted
+// twice.
+func (owner *managerControlSocketOwner) checkSocketDirectory() error {
+	table, err := readMountTable()
+	if err != nil {
+		return err
+	}
+	at, _, err := table.placeOf(owner.socketParentFD)
+	if err != nil {
+		return err
+	}
+	for _, root := range runtimeDirectories(owner.runtimeDir) {
+		names, _, err := table.namesBelow(root, at)
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			if name == "." && root == owner.runtimeDir {
+				return errors.New("it is another name for the runtime directory")
+			}
+			if top, _, _ := strings.Cut(name, string(filepath.Separator)); reservedRuntimeName(top) {
+				return fmt.Errorf("it is, or is in, %s in %s, %w", top, root, errReservedName)
+			}
+		}
+	}
+	return nil
 }
 
 func openManagerControlSocketParent(lock *managerRuntimeWriterLock, runtimeDir, socketPath string) (int, int, string, error) {
@@ -270,6 +318,9 @@ func (owner *managerControlSocketOwner) lockWriter(ctx context.Context) error {
 	if err == nil {
 		err = validateManagerWriterLockIdentity(lock.runtimeDirFD, lock.fd)
 	}
+	if err == nil && owner.socketLock != nil {
+		err = validateManagerWriterLockIdentity(owner.socketLock.runtimeDirFD, owner.socketLock.fd)
+	}
 	if err == nil {
 		err = owner.verifyConfiguredDirectoryPaths()
 	}
@@ -308,6 +359,11 @@ func (owner *managerControlSocketOwner) Reconcile(ctx context.Context) error {
 		owner.reconciled = true
 		return nil
 	}
+	if owner.socketLock != nil {
+		if err := owner.reconcileBelow(ctx); err != nil {
+			return err
+		}
+	}
 	// No earlier Manager's ownership survives a restart, so the socket path
 	// must be absent.
 	_, statErr := owner.statSocketPath()
@@ -326,6 +382,31 @@ func (owner *managerControlSocketOwner) Reconcile(ctx context.Context) error {
 		return fmt.Errorf("inspect unowned manager socket path: %w", statErr)
 	}
 	return errors.New("manager socket exists without an ownership record: owner_unproven")
+}
+
+// reconcileBelow removes what is at the socket's name in a directory below the
+// runtime directory, where start_empty does not look, if it is a socket that no
+// one serves on. It refuses a directory with something at the name of a placement
+// Manager's pin, and leaves what is there as it is.
+func (owner *managerControlSocketOwner) reconcileBelow(ctx context.Context) error {
+	var left unix.Stat_t
+	err := owner.fileOperations().Fstatat(owner.socketParentFD, placementSocketPinName, &left, unix.AT_SYMLINK_NOFOLLOW)
+	if err == nil {
+		return fmt.Errorf("the directory of the manager socket has a %s, a name that a placement Manager uses", placementSocketPinName)
+	}
+	if errors.Is(err, unix.ENOENT) {
+		left, err = owner.statSocketPath()
+	}
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect the directory of the manager socket: %w", err)
+	}
+	if err := owner.removeLeftSocket(ctx, owner.socketName, left, false); err != nil {
+		return fmt.Errorf("remove the manager socket that is there: %w", err)
+	}
+	return nil
 }
 
 // privateManagerSocketControl sets the sockfs inode mode before Linux bind
@@ -566,7 +647,7 @@ func (owner *managerControlSocketOwner) CleanupOwned(ctx context.Context, identi
 		return err
 	}
 	if owner.placement {
-		if err := owner.removePlacementPin(record); err != nil {
+		if err := owner.removePlacementPin(ctx, record); err != nil {
 			return err
 		}
 	}
@@ -656,12 +737,12 @@ func (owner *managerControlSocketOwner) Close() error {
 		return nil
 	}
 	owner.closed = true
-	fd, runtimeFD := owner.socketParentFD, owner.runtimeDirFD
-	owner.socketParentFD, owner.runtimeDirFD = -1, -1
+	fd, runtimeFD, socketLock := owner.socketParentFD, owner.runtimeDirFD, owner.socketLock
+	owner.socketParentFD, owner.runtimeDirFD, owner.socketLock = -1, -1, nil
 	owner.mu.Unlock()
-	var closeErr error
+	closeErr := socketLock.Close()
 	if fd >= 0 {
-		if err := unix.Close(fd); err != nil {
+		if err := unix.Close(fd); err != nil && closeErr == nil {
 			closeErr = fmt.Errorf("close pinned manager socket directory: %w", err)
 		}
 	}
