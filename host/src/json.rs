@@ -46,7 +46,8 @@ impl NotJson {
 pub(crate) enum Unsent {
     /// `InvalidJson`.
     NotJson(NotJson),
-    /// Anything else: the task's code threw, the text is too large, or the deadline passed.
+    /// Anything else: the task's code threw, the text is too large or there is no memory for it,
+    /// or the deadline passed.
     Failed(EngineError),
 }
 
@@ -96,7 +97,8 @@ pub(crate) fn serialize_output<'s>(
     deadline: Instant,
 ) -> Result<Vec<u8>, Unsent> {
     let mut writer = Writer {
-        bytes: Vec::with_capacity(wire::MAX_JSON_BYTES.min(4096)),
+        // Empty: every byte of it is asked for where the request may be refused.
+        bytes: Vec::new(),
         deadline,
     };
     let root_key: v8::Local<'s, v8::Value> = v8::String::empty(scope).into();
@@ -270,7 +272,7 @@ impl Writer {
         }
         self.bytes
             .try_reserve(value.len())
-            .map_err(|_| EngineError::TooLarge)?;
+            .map_err(|_| EngineError::OutOfMemory)?;
         self.bytes.extend_from_slice(value);
         Ok(())
     }
@@ -408,8 +410,8 @@ enum Json<'s> {
     Object(v8::Local<'s, v8::Object>),
 }
 
-/// Decides what `value`, held under `key`, is written as: calls its `toJSON` and sorts the
-/// result. A function is asked for `toJSON` only as the value of an object's property.
+/// Decides what `value`, held under `key`, is written as. The limit on depth is on what is
+/// written: a property that is left out is nowhere in the text.
 fn resolve<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
@@ -419,9 +421,27 @@ fn resolve<'s>(
     is_property: bool,
 ) -> Result<Json<'s>, Unsent> {
     check_deadline(deadline)?;
-    if depth > MAX_DEPTH {
+    // Only an object's property can be left out, so only there does `toJSON` have a say in
+    // whether something too deep is written at all.
+    if depth > MAX_DEPTH && !is_property {
         return Err(NotJson::TooDeep.into());
     }
+    let json = after_to_json(scope, value, key, deadline, is_property)?;
+    if depth > MAX_DEPTH && !matches!(json, Json::Absent) {
+        return Err(NotJson::TooDeep.into());
+    }
+    Ok(json)
+}
+
+/// Calls the `toJSON` of `value` and sorts the result. A function is asked for `toJSON` only as
+/// the value of an object's property.
+fn after_to_json<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    key: v8::Local<'s, v8::Value>,
+    deadline: Instant,
+    is_property: bool,
+) -> Result<Json<'s>, Unsent> {
     if !value.is_object()
         || (value.is_function() && !is_property)
         || value.is_promise()
@@ -505,7 +525,8 @@ struct Ancestor<'a, 's> {
 }
 
 /// Writes a value `resolve` decided on. An absent one is an error here: an object leaves such a
-/// property out before it gets this far, and nothing else can.
+/// property out before it gets this far, and nothing else can, an array proxy's properties
+/// included.
 fn write_json<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     json: Json<'s>,
@@ -515,7 +536,8 @@ fn write_json<'s>(
     depth: usize,
 ) -> Result<(), Unsent> {
     let (object, array): (v8::Local<v8::Object>, _) = match json {
-        // Below the root, only an array and a proxy of one come here with nothing.
+        // Below the root, only an array's element, or a property behind an array proxy, comes
+        // here with nothing.
         Json::Absent if depth == 0 => return Err(NotJson::Nothing.into()),
         Json::Absent => return Err(NotJson::ArrayElement.into()),
         Json::Null => return Ok(writer.append(b"null")?),
@@ -656,17 +678,22 @@ fn write_object<'s>(
             let key = keys
                 .get_index(scope, index)
                 .ok_or(EngineError::JsException)?;
-            if key.is_symbol() {
-                return if array_proxy {
-                    Err(NotJson::ArrayProperty.into())
-                } else {
-                    Ok(())
-                };
+            // Symbol keys are not written. A plain object's are passed over unasked; an array
+            // proxy may not have one, as an array may not.
+            if key.is_symbol() && !array_proxy {
+                return Ok(());
             }
-            let key = v8::Local::<v8::String>::try_from(key).map_err(|_| NotJson::Unreadable)?;
+            let key = v8::Local::<v8::Name>::try_from(key).map_err(|_| NotJson::Unreadable)?;
             let descriptor = object
-                .get_own_property_descriptor(scope, key.into())
+                .get_own_property_descriptor(scope, key)
                 .ok_or(EngineError::JsException)?;
+            // An `ownKeys` trap may list a key that the object does not have.
+            if descriptor.is_undefined() {
+                return Ok(());
+            }
+            let Ok(key) = v8::Local::<v8::String>::try_from(key) else {
+                return Err(NotJson::ArrayProperty.into());
+            };
             let enumerable = descriptor
                 .to_object(scope)
                 .and_then(|descriptor| {

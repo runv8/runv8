@@ -233,6 +233,10 @@ Cargo needs the rusty_v8 158.1.0 archive for the build platform. Set
 [denoland/rusty_v8](https://github.com/denoland/rusty_v8/releases/tag/v158.1.0), checks its
 SHA-256 and unpacks it (see `.github/workflows/check.yml`).
 
+Building the Host also requires a linker that supports `--wrap`. The Host uses it with the pinned
+rusty_v8 archive to suppress V8's reporting of exceptions that escape a microtask. When updating
+rusty_v8, check that the replacement still takes effect in the linked Host.
+
 ```sh
 make
 ./bin/runv8-host --version

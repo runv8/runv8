@@ -29,8 +29,10 @@ pub(crate) fn reject_dynamic_import<'s, 'i>(
     Some(resolver.get_promise(scope))
 }
 
-/// The name V8 knows the task's module by.
-pub(crate) const RESOURCE_NAME: &str = "runv8:module";
+/// The name V8 knows the task's module by, and `error.stack` shows. It has a space so that no
+/// text given to `eval` or `new Function` can go by it: such text names itself with a
+/// `sourceURL` comment, whose value holds no white space.
+pub(crate) const RESOURCE_NAME: &str = "runv8 module";
 pub(crate) const DYNAMIC_IMPORT: &str = "import() is not supported";
 const STATIC_IMPORT: &str = "import is not supported";
 

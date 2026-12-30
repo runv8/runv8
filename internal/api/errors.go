@@ -31,6 +31,7 @@ var (
 	ErrInvokeJSException           = errors.New("invoke raised a JavaScript exception")
 	ErrInvokeInvalidResult         = errors.New("invoke result is not a synchronous JSON value")
 	ErrInvokeResultTooLarge        = errors.New("invoke result exceeds its size limit")
+	ErrInvokeOutOfMemory           = errors.New("the Host could not get memory for the invoke result")
 	ErrInvokeUnsupportedImport     = errors.New("invoke attempted an unsupported module import")
 
 	ErrMaxTasksPerHost       = errors.New("sharing group host already holds its maximum task count")
@@ -118,6 +119,7 @@ const (
 	CodeJSException                 = "JS_EXCEPTION"
 	CodeInvalidResult               = "INVALID_RESULT"
 	CodeResultTooLarge              = "RESULT_TOO_LARGE"
+	CodeResultOutOfMemory           = "RESULT_OUT_OF_MEMORY"
 	CodeUnsupportedImport           = "UNSUPPORTED_IMPORT"
 	CodeDeadlineExceeded            = "DEADLINE_EXCEEDED"
 	CodeFailedPrecondition          = "FAILED_PRECONDITION"
@@ -214,6 +216,8 @@ func errorFromRPCCode(remote *RPCError) error {
 		return ErrInvokeInvalidResult
 	case CodeResultTooLarge:
 		return ErrInvokeResultTooLarge
+	case CodeResultOutOfMemory:
+		return ErrInvokeOutOfMemory
 	case CodeUnsupportedImport:
 		return ErrInvokeUnsupportedImport
 	case CodeUnavailable:
@@ -292,6 +296,8 @@ func errorCodeAndMessage(err error) (string, string) {
 		code, message = CodeInvalidResult, "invoke result is not a synchronous JSON value"
 	case errors.Is(err, ErrInvokeResultTooLarge):
 		code, message = CodeResultTooLarge, "invoke result exceeds its size limit"
+	case errors.Is(err, ErrInvokeOutOfMemory):
+		code, message = CodeResultOutOfMemory, "the Host could not get memory for the invoke result"
 	case errors.Is(err, ErrInvokeUnsupportedImport):
 		code, message = CodeUnsupportedImport, "invoke attempted an unsupported module import"
 	case errors.Is(err, ErrStatsBudgetExceeded):

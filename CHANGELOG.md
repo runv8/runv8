@@ -188,6 +188,55 @@ data and temporary files, must remain available for their intended use.
   first. Previously, the placement Manager and Gateways could signal the file descriptor before the
   notification to systemd failed.
 
+### Fixed
+
+- Promise callbacks queued by `handle`, or by a module as it loads, never ran: they and what they
+  referred to stayed in memory until the container exited, and a module that queued some on every
+  request could run its Host out of memory. Those that are ready now run after a successful module
+  load and after each call has prepared its result, within the same time limit. They share the
+  run's log allowance and can change state seen by later calls; one that throws does not change
+  the answer. Reactions to a pending Promise stay with it. If it settles during a later call, its
+  callbacks share that call's time and log allowance. If the time runs out or a kill comes while
+  callbacks run, the container exits. A call's failure may already be in the log when a timeout or
+  a kill ends the container. The Host can run out of heap before either takes effect; if that ends
+  a shared Host, the containers of all Pods on it stop. V8 includes synchronous frames in error
+  stacks and in the call sites passed to `Error.prepareStackTrace`. It does not add asynchronous
+  parent frames. `handle` still must return its result directly: a Promise is refused.
+
+- Saying where an error was thrown could end the Host when the task's heap was all but full,
+  because V8 takes memory from that heap to find the line. The Host may now raise a task's heap
+  limit by up to 16 MiB to report an error. It lowers the limit as far as V8 allows and tries
+  again at the start of each later call; `heap_limit_bytes` in the task's statistics shows it.
+  Some or all of the increase can remain after garbage collection if the heap still holds too
+  much, and the task can use it meanwhile. The extra space is not included in the
+  Manager's memory reservation for the task. Throwing takes memory of the task's own, as before,
+  and a task with none left still ends the Host. Checking whether `handle` accepts environment
+  variables no longer builds a table of the script's line ends.
+
+- A result was refused as nested deeper than 512 for a property that would not have been written
+  at all. Object properties omitted from the JSON result no longer count towards that limit. At
+  the limit, the Host may now call a property's `toJSON` to decide whether to omit it. The Host
+  may then visit later properties and call their getters or `toJSON` methods. These can throw or
+  cause the result to be refused for another reason. The property at the limit may itself
+  cause the result to be refused for another reason.
+
+- A result the Host could not grow its buffer for was reported as `RESULT_TOO_LARGE`. If the
+  Host reports that it could not allocate or grow the result buffer, the Manager now returns
+  `RESULT_OUT_OF_MEMORY`. A result larger than 1 MiB still gives `RESULT_TOO_LARGE`. Both give
+  HTTP 502.
+
+- A result held in a `Proxy` of an array was refused for extra properties when its `ownKeys` trap
+  listed a symbol that the array does not have. The Host now checks a listed symbol's property
+  descriptor before refusing the result. If the proxy has a `getOwnPropertyDescriptor` trap, this
+  check calls it. A symbol with no descriptor is ignored.
+
+- If an answer took more than a second to send, the Host could close its connection to the Manager
+  while the Manager was still reading, which stops every container on that Host. It now waits for
+  progress while it sends, and closes a blocked connection only after about a second without
+  visible progress in the socket's send queue. A partial read may be invisible until the Manager
+  finishes reading one write of up to 16 KiB. The Manager also has a separate deadline for
+  receiving a complete answer.
+
 ### Improved
 
 - Each sample of a Host's memory now looks up only the group of that Host, without looking through
@@ -210,9 +259,21 @@ data and temporary files, must remain available for their intended use.
   programs are also about 3 MB smaller.
 
 - A Pod whose module uses a regular expression, or runs a function often enough for V8 to compile
-  it, can take about 2 MB less memory on a node where transparent huge pages are always on, as
-  they are by default on RHEL: the Host asks the kernel not to give it any. The setting of the
-  node is not changed.
+  it, can take about 2 MB less memory on a node where transparent huge pages are always on. The
+  Host now asks the kernel for none in the range where V8 puts the code it compiles for the
+  module. The setting of the node is not changed.
+
+### Behavior changes
+
+- When the Host uses the exception to locate a module evaluation failure, the log marks the
+  location with `[location from exception]`. It may differ from the throw site. The
+  `(line L, column C)` suffix is unchanged. Log parsers that match the preceding text may need
+  updating.
+
+- The default script name of the task's module is now `runv8 module`, no longer `runv8:module`,
+  so that no text given to `eval` can be taken for it. `error.stack` and `CallSite.getFileName()`
+  give this name. A `sourceURL` directive can override the displayed name and prevent the Host
+  from reporting a location.
 
 ### Behavior changes
 
@@ -266,6 +327,15 @@ Some settings that 0.1.1 started with are now refused, before the Manager starts
   existing stdio root is not owned by root or does not have mode 0700, runv8 refuses to open log
   FIFOs under it. Use the same bundle and stdio root settings for all units that share those
   directories.
+- Use a Host and a Manager of the same version, as `install.sh` installs them: a Manager of 0.1.1
+  does not know what the new Host answers when it cannot get memory for a result.
+- Promise callbacks now run during module loading and calls. They use time and memory, and
+  Promise chains can also use more heap than before. A workload that succeeded before may time
+  out or exhaust the Host's memory. A Promise callback that runs for too long inside a built-in
+  function can also cause the Manager to shut down the whole Host. See Known limits.
+- The installer stops every runv8 Manager and Gateway on the node, so what the modules hold in
+  memory is lost, and requests fail until the Pods are back. With the default restart policy,
+  kubelet creates their containers again.
 - To go back, build 0.1.1 and run its installer with the same options. Its executables alone are
   not enough: they do not start with the units of 0.1.2. A node installed with `--cri-o` cannot
   go back, since 0.1.1 does not support CRI-O.
@@ -274,8 +344,12 @@ Some settings that 0.1.1 started with are now refused, before the Manager starts
 
 ### Known limits
 
-- Promise callbacks queued by `handle` never run. They and the objects they refer to stay in
-  memory until the container exits. Repeating this on every request can exhaust the heap.
+- Some built-in JavaScript functions can delay stopping a call, sometimes indefinitely. Examples
+  include `Array.prototype.includes` on an object with a very large `length` and an `apply` that
+  keeps calling itself. A loop of shorter calls can also delay stopping. If the Manager still has
+  no complete answer from the Host 30 seconds after the HTTP request's five-second deadline, it
+  starts shutting down the Host, which stops the containers of all Pods on it. This already
+  affected synchronous code in 0.1.1. In 0.1.2 it also affects Promise callbacks.
 
 ## 0.1.1 - 2026-12-28
 

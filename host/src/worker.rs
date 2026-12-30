@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -127,7 +127,6 @@ struct TaskLog {
 
 pub(crate) struct PreparedInvoke {
     token: DeadlineToken,
-    deadline: Instant,
     entry_time: Instant,
     invoke_sequence: u64,
 }
@@ -145,7 +144,6 @@ pub(crate) struct EnteredInitialization {
     slot: IsolateSlot,
     module: PreparedModule,
     token: DeadlineToken,
-    deadline: Instant,
 }
 
 pub(crate) struct RejectedInitialization {
@@ -167,14 +165,18 @@ thread_local! {
 /// What keeps this V8 (15.8) as V8 15.2 was for modules. A newer V8 is taken for
 /// its fixes in a patch release, and a patch release adds no JavaScript feature:
 /// those that V8 turned on in between stay off until the next minor release. The
-/// last flag keeps the finished WebAssembly stacks that an
+/// stack pool flag keeps the finished WebAssembly stacks that an
 /// isolate holds on to at the 4 MB they were limited to; V8's default is now 500.
-const V8_FLAGS: [&str; 5] = [
+/// The last flag leaves async frames out of an error's stack: V8 finds them by
+/// following pending promises without looking for a stop, and a task can join
+/// those into a ring.
+const V8_FLAGS: [&str; 6] = [
     "--no-js-iterator-join",
     "--no-js-iterator-includes",
     "--no-js-joint-iteration",
     "--no-js-pr-3883",
     "--wasm-stack-pool-capacity-mb=4",
+    "--no-async-stack-traces",
 ];
 
 /// Initializes V8 once for this process.
@@ -184,18 +186,13 @@ const V8_FLAGS: [&str; 5] = [
 /// V8 initialization state.
 pub fn initialize_v8() {
     V8_INITIALIZED.get_or_init(|| {
-        // Each isolate writes a few pages of an address range of its own for machine code. With
-        // transparent huge pages always on, the first of them can take 2 MiB of memory. A kernel
-        // that refuses this costs that memory and nothing else.
-        let (on, unused): (libc::c_ulong, libc::c_ulong) = (1, 0);
-        // SAFETY: the call takes plain numbers, each as wide as prctl reads them, and changes only
-        // how this process gets its memory.
-        let _ = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, on, unused, unused, unused) };
         // V8 takes the flags it knows out of the arguments, after a program name.
         let arguments = ["runv8-host"].iter().chain(&V8_FLAGS);
         let left =
             v8::V8::set_flags_from_command_line(arguments.map(ToString::to_string).collect());
         assert_eq!(left, ["runv8-host"], "V8 does not know a flag");
+        // A V8 that no longer has the function `report_nothing` stands in for does not link.
+        std::hint::black_box(report_from_microtask as *const ());
         v8::V8::initialize_platform(v8::new_default_platform(0, false).make_shared());
         v8::V8::initialize();
     });
@@ -383,7 +380,6 @@ impl Worker {
             slot: pending.slot,
             module,
             token,
-            deadline,
         })
     }
 
@@ -399,19 +395,18 @@ impl Worker {
             mut slot,
             module,
             token,
-            deadline,
         } = entered;
         // Read here, outside the host's lifecycle hold, so the clock read is
         // not paid under that lock.
         let entry_cpu_ns = thread_cpu_ns();
         module::reset_dynamic_import_marker();
-        self.begin_call_state(key, deadline);
+        self.begin_call_state(key, token.deadline());
         let mut failure = None;
         let result = slot.create_empty_context().and_then(|_| {
             slot.initialize_module(
                 module.code_utf8.as_bytes(),
                 &module.env,
-                deadline,
+                &token,
                 &mut failure,
             )
         });
@@ -552,7 +547,6 @@ impl Worker {
         if published && gate.begin_entry() {
             return Ok(GatedInvokeEntry::Entered(PreparedInvoke {
                 token,
-                deadline,
                 entry_time,
                 invoke_sequence,
             }));
@@ -600,7 +594,6 @@ impl Worker {
         self.check_thread()?;
         let PreparedInvoke {
             token,
-            deadline,
             entry_time,
             invoke_sequence,
         } = prepared;
@@ -609,14 +602,12 @@ impl Worker {
         let entry_cpu_ns = thread_cpu_ns();
         let registry = DeadlineRegistry::global();
         module::reset_dynamic_import_marker();
-        self.begin_call_state(key, deadline);
+        self.begin_call_state(key, token.deadline());
         let mut exception_class = CompletedInvoke::Exception;
-        let mut failure = None;
         let result = self.tasks.get_mut(key).expect("task checked above").invoke(
             input,
-            deadline,
+            &token,
             &mut exception_class,
-            &mut failure,
         );
         let completion_observed_at = Instant::now();
         let cpu_used_ns = cpu_since(entry_cpu_ns);
@@ -625,6 +616,7 @@ impl Worker {
             Ok(_) => CompletedInvoke::Ok,
             Err(EngineError::InvalidJson) => CompletedInvoke::InvalidJson,
             Err(EngineError::TooLarge) => CompletedInvoke::Limit,
+            Err(EngineError::OutOfMemory) => CompletedInvoke::OutOfMemory,
             Err(_) => exception_class,
         };
         token.record_invoke_exit(
@@ -632,12 +624,6 @@ impl Worker {
             class,
             completion_observed_at.saturating_duration_since(entry_time),
         );
-        // A call that was stopped did not fail by what it threw or returned.
-        if outcome == ExecutionOutcome::Completed
-            && let Some(line) = failure
-        {
-            record_failure(line);
-        }
         self.collect_call_logs(key);
         match outcome {
             ExecutionOutcome::Completed => {
@@ -926,7 +912,9 @@ fn accepts_environment(
     scope: &mut v8::PinScope<'_, '_>,
     handle: v8::Local<v8::Function>,
 ) -> Result<bool, EngineError> {
-    if handle.is_proxy() || handle.get_script_line_number().is_none() {
+    // Only a function with a script passes: a bound one, for one, has none. Asking for its line
+    // instead would make V8 build the table of the script's line ends.
+    if handle.is_proxy() || handle.script_id() == 0 {
         return Ok(false);
     }
     let length = v8::String::new(scope, "length").ok_or(EngineError::JsException)?;
@@ -966,6 +954,9 @@ struct IsolateSlot {
     globals: Option<SlotGlobals>,
     // V8 borrows the emitter pointer until the isolate is disposed.
     diagnostics: Option<Arc<Emitter>>,
+    /// Zero until writing a failure line has raised the heap limit, then the limit the isolate
+    /// started with: what `reason` lowers it to.
+    first_heap_limit: Cell<usize>,
 }
 
 impl IsolateSlot {
@@ -980,6 +971,9 @@ impl IsolateSlot {
         }
         let params = v8::Isolate::create_params().heap_limits(0, heap_bytes);
         let mut isolate = v8::Isolate::new(params);
+        keep_code_off_huge_pages(&isolate);
+        // With no listener, V8 writes what it reports to standard output.
+        isolate.add_message_listener(ignore_message);
         if let Some(diagnostics) = &diagnostics {
             isolate.add_near_heap_limit_callback(
                 heap_limit_reached,
@@ -998,6 +992,7 @@ impl IsolateSlot {
             isolate: Some(isolate),
             globals: None,
             diagnostics,
+            first_heap_limit: Cell::new(0),
         })
     }
 
@@ -1035,6 +1030,28 @@ impl IsolateSlot {
         let context = v8::Global::new(scope, context);
         v8::scope_with_context!(let context_scope, scope, &context);
         let global = context_scope.get_current_context().global(context_scope);
+
+        // V8 otherwise connects a Promise to one it is resolved with by itself, calling nothing,
+        // so two fulfilled with each other keep the queue going where no stop is seen. Writing
+        // `constructor` of Promise.prototype, with the value it has, has V8 call `then` from now
+        // on, where a stop is seen. Writing the same value leaves the property and its attributes
+        // unchanged.
+        let prototype = v8::PromiseResolver::new(context_scope)
+            .and_then(|resolver| {
+                resolver
+                    .get_promise(context_scope)
+                    .get_prototype(context_scope)
+            })
+            .and_then(|prototype| v8::Local::<v8::Object>::try_from(prototype).ok())
+            .ok_or(EngineError::JsException)?;
+        let constructor_name =
+            v8::String::new(context_scope, "constructor").ok_or(EngineError::JsException)?;
+        let constructor = prototype
+            .get(context_scope, constructor_name.into())
+            .ok_or(EngineError::JsException)?;
+        if prototype.set(context_scope, constructor_name.into(), constructor) != Some(true) {
+            return Err(EngineError::JsException);
+        }
 
         let reflect_name =
             v8::String::new(context_scope, "Reflect").ok_or(EngineError::JsException)?;
@@ -1102,63 +1119,77 @@ impl IsolateSlot {
         &mut self,
         module_bytes: &[u8],
         env: &Option<HashMap<String, String>>,
-        deadline: Instant,
+        run_token: &DeadlineToken,
         failure: &mut Option<String>,
     ) -> Result<(), EngineError> {
+        let deadline = run_token.deadline();
         check_operation_deadline(deadline)?;
         let isolate = self.isolate.as_mut().ok_or(EngineError::UnknownTask)?;
         let globals = self.globals.as_mut().ok_or(EngineError::UnknownTask)?;
         let mut run = TaskRun::new(&mut **isolate);
+        let room = reason::Room {
+            first_heap_limit: &self.first_heap_limit,
+            diagnostics: self.diagnostics.as_deref(),
+        };
         v8::scope_with_context!(let context_scope, run.isolate(), &globals.context);
-        v8::tc_scope!(let try_catch, context_scope);
-        check_operation_deadline(deadline)?;
-        let env_object = if let Some(env) = env {
-            let object = v8::Object::new(try_catch);
-            let null = v8::null(try_catch);
-            if object.set_prototype(try_catch, null.into()) != Some(true) {
-                return Err(EngineError::JsException);
-            }
-            for (name, value) in env {
-                check_operation_deadline(deadline)?;
-                let name = v8::String::new(try_catch, name).ok_or(EngineError::JsException)?;
-                let value = v8::String::new(try_catch, value).ok_or(EngineError::JsException)?;
-                if object.create_data_property(try_catch, name.into(), value.into()) != Some(true) {
+        // As in a call, nothing that only the load held is kept while what it queued runs.
+        {
+            v8::scope!(let scope, context_scope);
+            v8::tc_scope!(let try_catch, scope);
+            check_operation_deadline(deadline)?;
+            let env_object = if let Some(env) = env {
+                let object = v8::Object::new(try_catch);
+                let null = v8::null(try_catch);
+                if object.set_prototype(try_catch, null.into()) != Some(true) {
                     return Err(EngineError::JsException);
                 }
+                for (name, value) in env {
+                    check_operation_deadline(deadline)?;
+                    let name = v8::String::new(try_catch, name).ok_or(EngineError::JsException)?;
+                    let value =
+                        v8::String::new(try_catch, value).ok_or(EngineError::JsException)?;
+                    if object.create_data_property(try_catch, name.into(), value.into())
+                        != Some(true)
+                    {
+                        return Err(EngineError::JsException);
+                    }
+                }
+                if object.set_integrity_level(try_catch, v8::IntegrityLevel::Frozen) != Some(true) {
+                    return Err(EngineError::JsException);
+                }
+                Some(object)
+            } else {
+                None
+            };
+            let (module, handle) = match module::compile(try_catch, module_bytes) {
+                Ok(loaded) => loaded,
+                Err((error, why)) => {
+                    let caught = caught!(try_catch);
+                    *failure = reason::not_loaded(try_catch, room, run_token, why, caught);
+                    return Err(error);
+                }
+            };
+            check_operation_deadline(deadline)?;
+            if let Some(env_object) = env_object
+                && accepts_environment(try_catch, handle)?
+            {
+                globals.env = Some(v8::Global::new(try_catch, env_object));
             }
-            if object.set_integrity_level(try_catch, v8::IntegrityLevel::Frozen) != Some(true) {
-                return Err(EngineError::JsException);
-            }
-            Some(object)
-        } else {
-            None
-        };
-        let (module, handle) = match module::compile(try_catch, module_bytes) {
-            Ok(loaded) => loaded,
-            Err((error, why)) => {
-                let caught = caught!(try_catch);
-                *failure = reason::not_loaded(try_catch, deadline, why, caught);
-                return Err(error);
-            }
-        };
-        check_operation_deadline(deadline)?;
-        if let Some(env_object) = env_object
-            && accepts_environment(try_catch, handle)?
-        {
-            globals.env = Some(v8::Global::new(try_catch, env_object));
+            globals._module = Some(v8::Global::new(try_catch, module));
+            globals.handle = Some(v8::Global::new(try_catch, handle));
         }
-        globals._module = Some(v8::Global::new(try_catch, module));
-        globals.handle = Some(v8::Global::new(try_catch, handle));
+        // What the module queued while it loaded runs now, within its time.
+        run_microtasks(context_scope, run_token);
         Ok(())
     }
 
     fn invoke(
         &mut self,
         input: &[u8],
-        deadline: Instant,
+        run_token: &DeadlineToken,
         exception_class: &mut CompletedInvoke,
-        failure: &mut Option<String>,
     ) -> Result<Vec<u8>, EngineError> {
+        let deadline = run_token.deadline();
         check_operation_deadline(deadline)?;
         let isolate = self.isolate.as_mut().ok_or(EngineError::UnknownTask)?;
         let globals = self.globals.as_mut().ok_or(EngineError::UnknownTask)?;
@@ -1168,66 +1199,96 @@ impl IsolateSlot {
             .ok_or(EngineError::TaskAlreadyInitialized)?;
         let reflect_own_keys = &globals.reflect_own_keys;
         let mut run = TaskRun::new(&mut **isolate);
+        let room = reason::Room {
+            first_heap_limit: &self.first_heap_limit,
+            diagnostics: self.diagnostics.as_deref(),
+        };
+        // Before the call's JavaScript: an earlier call may have left the heap limit raised.
+        reason::put_limit_back(run.isolate(), room);
         v8::scope_with_context!(let context_scope, run.isolate(), &globals.context);
-        v8::tc_scope!(let try_catch, context_scope);
-        let reflect_own_keys = v8::Local::new(try_catch, reflect_own_keys);
-        let input = crate::json::parse_input(try_catch, input, reflect_own_keys, deadline)?;
-        check_operation_deadline(deadline)?;
-        let handle = v8::Local::new(try_catch, handle);
-        let receiver = v8::undefined(try_catch).into();
-        let output = if let Some(env) = globals.env.as_ref() {
-            let env = v8::Local::new(try_catch, env);
-            handle.call(try_catch, receiver, &[input, env.into()])
-        } else {
-            handle.call(try_catch, receiver, &[input])
-        };
-        let Some(output) = output else {
-            // Inspect native errors by prototype identity. Reading a thrown
-            // value's properties could run a getter or proxy trap.
-            if let Some(intrinsic) = &globals.syntax_error_prototype
-                && let Some(error) = try_catch.exception()
-                && error.is_native_error()
-                && let Ok(error) = v8::Local::<v8::Object>::try_from(error)
-                && let Some(prototype) = error.get_prototype(try_catch)
-                && prototype.strict_equals(v8::Local::new(try_catch, intrinsic))
-            {
-                *exception_class = CompletedInvoke::SyntaxError;
-            }
-            let caught = caught!(try_catch);
-            *failure = reason::thrown(try_catch, deadline, reason::THREW, caught);
-            return Err(EngineError::JsException);
-        };
-        let imported = || reason::fixed(reason::FAILED, module::DYNAMIC_IMPORT);
-        if module::dynamic_import_was_rejected() {
-            *failure = Some(imported());
-            return Err(EngineError::UnsupportedImport);
-        }
-        check_operation_deadline(deadline)?;
-        if output.is_promise() {
-            *failure = Some(reason::fixed(reason::NOT_JSON, NotJson::Promise.why()));
-            return Err(EngineError::UnsupportedAsync);
-        }
-        let serialized =
-            crate::json::serialize_output(try_catch, output, reflect_own_keys, deadline);
-        if module::dynamic_import_was_rejected() {
-            *failure = Some(imported());
-            return Err(EngineError::UnsupportedImport);
-        }
-        serialized.map_err(|unsent| {
-            *failure = match &unsent {
-                Unsent::NotJson(why) => Some(reason::fixed(reason::NOT_JSON, why.why())),
-                Unsent::Failed(EngineError::TooLarge) => {
-                    Some(reason::fixed(reason::NOT_JSON, "larger than 1 MiB"))
-                }
-                // A `toJSON`, a getter or a trap threw.
-                Unsent::Failed(EngineError::JsException) => {
-                    let caught = caught!(try_catch);
-                    reason::thrown(try_catch, deadline, reason::THREW, caught)
-                }
-                Unsent::Failed(_) => None,
+        // These scopes release the Host's temporary handles, to the input and to what `handle`
+        // returned or threw, before the queued jobs run. Only the answer leaves them.
+        let answer = {
+            v8::scope!(let scope, context_scope);
+            v8::tc_scope!(let try_catch, scope);
+            let reflect_own_keys = v8::Local::new(try_catch, reflect_own_keys);
+            let input = crate::json::parse_input(try_catch, input, reflect_own_keys, deadline)?;
+            check_operation_deadline(deadline)?;
+            let handle = v8::Local::new(try_catch, handle);
+            let receiver = v8::undefined(try_catch).into();
+            let output = if let Some(env) = globals.env.as_ref() {
+                let env = v8::Local::new(try_catch, env);
+                handle.call(try_catch, receiver, &[input, env.into()])
+            } else {
+                handle.call(try_catch, receiver, &[input])
             };
-            unsent.into_error()
-        })
+            let mut failure = None;
+            let answer = 'answer: {
+                let Some(output) = output else {
+                    // Inspect native errors by prototype identity. Reading a thrown
+                    // value's properties could run a getter or proxy trap.
+                    if let Some(intrinsic) = &globals.syntax_error_prototype
+                        && let Some(error) = try_catch.exception()
+                        && error.is_native_error()
+                        && let Ok(error) = v8::Local::<v8::Object>::try_from(error)
+                        && let Some(prototype) = error.get_prototype(try_catch)
+                        && prototype.strict_equals(v8::Local::new(try_catch, intrinsic))
+                    {
+                        *exception_class = CompletedInvoke::SyntaxError;
+                    }
+                    let caught = caught!(try_catch);
+                    failure = reason::thrown(try_catch, room, run_token, reason::THREW, caught);
+                    break 'answer Err(EngineError::JsException);
+                };
+                let fixed = |headline, why| reason::fixed(run_token, headline, why);
+                let imported = || fixed(reason::FAILED, module::DYNAMIC_IMPORT);
+                if module::dynamic_import_was_rejected() {
+                    failure = imported();
+                    break 'answer Err(EngineError::UnsupportedImport);
+                }
+                check_operation_deadline(deadline)?;
+                if output.is_promise() {
+                    failure = fixed(reason::NOT_JSON, NotJson::Promise.why());
+                    break 'answer Err(EngineError::UnsupportedAsync);
+                }
+                let serialized =
+                    crate::json::serialize_output(try_catch, output, reflect_own_keys, deadline);
+                if module::dynamic_import_was_rejected() {
+                    failure = imported();
+                    break 'answer Err(EngineError::UnsupportedImport);
+                }
+                serialized.map_err(|unsent| {
+                    failure = match &unsent {
+                        Unsent::NotJson(why) => fixed(reason::NOT_JSON, why.why()),
+                        Unsent::Failed(EngineError::TooLarge) => {
+                            fixed(reason::NOT_JSON, "larger than 1 MiB")
+                        }
+                        Unsent::Failed(EngineError::OutOfMemory) => fixed(
+                            reason::FAILED,
+                            "the Host could not get memory for its result",
+                        ),
+                        // A `toJSON`, a getter or a trap threw.
+                        Unsent::Failed(EngineError::JsException) => {
+                            let caught = caught!(try_catch);
+                            reason::thrown(try_catch, room, run_token, reason::THREW, caught)
+                        }
+                        Unsent::Failed(_) => None,
+                    };
+                    unsent.into_error()
+                })
+            };
+            // Recorded before what the call queued can use up the call's log. A call that was
+            // stopped did not fail by what it threw or returned.
+            if let Some(line) = failure
+                && !run_token.is_stopped()
+            {
+                record_failure(line);
+            }
+            answer
+        };
+        // Run the queued jobs under the same deadline, now that the answer is made.
+        run_microtasks(context_scope, run_token);
+        answer
     }
 }
 
@@ -1247,6 +1308,71 @@ fn check_operation_deadline(deadline: Instant) -> Result<(), EngineError> {
     } else {
         Ok(())
     }
+}
+
+/// Runs what the task queued, unless the run has stopped: V8 may already have consumed the
+/// termination request, and nothing would stop what ran next. A failing reaction may call a reject
+/// function supplied by the task. V8 reports exceptions that escape the job through
+/// `report_nothing` and continues. Whether the run was stopped, before or meanwhile, is for its
+/// token to say.
+fn run_microtasks(scope: &mut v8::PinScope<'_, '_>, run: &DeadlineToken) {
+    if !run.is_stopped() {
+        scope.perform_microtask_checkpoint();
+    }
+}
+
+unsafe extern "C" {
+    /// `v8::Isolate::GetCodeRange`, which the crate has no function for.
+    #[link_name = "_ZN2v87Isolate12GetCodeRangeEPPvPm"]
+    fn isolate_code_range(
+        isolate: v8::UnsafeRawIsolatePtr,
+        start: *mut *mut std::ffi::c_void,
+        length: *mut usize,
+    );
+}
+
+/// With transparent huge pages always on, a few pages of generated code can cost an isolate 2 MiB.
+/// Asks the kernel for none in the isolate's code range alone, so that large allocations elsewhere
+/// can still have them. A kernel that refuses only leaves the memory it could have saved.
+fn keep_code_off_huge_pages(isolate: &v8::Isolate) {
+    let (mut start, mut length) = (std::ptr::null_mut(), 0);
+    // SAFETY: on x86-64 Linux this method of V8 takes the isolate as `this`, then a void** and a
+    // size_t*. The isolate is alive and entered on this thread, and both pointers are valid. The
+    // advice changes only which pages the kernel uses for V8's own reservation.
+    unsafe {
+        isolate_code_range(isolate.as_raw_isolate_ptr(), &mut start, &mut length);
+        let _ = libc::madvise(start, length, libc::MADV_NOHUGEPAGE);
+    }
+}
+
+/// Keeps V8's reports off the Host's standard output.
+unsafe extern "C" fn ignore_message(
+    _message: v8::Local<v8::Message>,
+    _value: v8::Local<v8::Value>,
+) {
+}
+
+unsafe extern "C" {
+    /// V8's own `Runtime_ReportMessageFromMicrotask`, by the name the link gives it.
+    #[link_name = "__real__ZN2v88internal34Runtime_ReportMessageFromMicrotaskEiPmPNS0_7IsolateE"]
+    fn report_from_microtask(
+        args_length: std::ffi::c_int,
+        args: *mut usize,
+        isolate: *mut std::ffi::c_void,
+    ) -> usize;
+}
+
+/// What the link calls instead of V8's `Runtime_ReportMessageFromMicrotask` (build.rs). V8's
+/// report can turn a thrown object into a large string and run task code before calling a message
+/// listener, and the Host does not use the report. This has the shape of a V8 runtime function,
+/// and returns the small integer 0: its callers in the microtask queue's builtins use no result.
+#[unsafe(export_name = "__wrap__ZN2v88internal34Runtime_ReportMessageFromMicrotaskEiPmPNS0_7IsolateE")]
+extern "C" fn report_nothing(
+    _args_length: std::ffi::c_int,
+    _args: *mut usize,
+    _isolate: *mut std::ffi::c_void,
+) -> usize {
+    0
 }
 
 fn console_log_callback(
@@ -1399,12 +1525,14 @@ impl Drop for IsolateSlot {
 }
 
 /// An entered isolate in which the task's JavaScript runs: a module's
-/// evaluation, or a call with the serialization of its output.
+/// evaluation, or a call with the serialization of its output, and in both what
+/// it queued.
 ///
 /// A `WeakRef` that is made or dereferenced holds its target strongly until the
 /// run of JavaScript it is in ends. Under the explicit microtask policy V8 ends
-/// one only at a microtask checkpoint, which the Host never makes, so dropping
-/// this ends it: on every way out of the run, before the isolate is exited.
+/// one only at the end of a microtask checkpoint, which a failed load does not
+/// reach and a stopped run may not reach or finish, so dropping this ends it:
+/// on every way out of the run, before the isolate is exited.
 struct TaskRun<'a>(Entered<'a>);
 
 impl<'a> TaskRun<'a> {

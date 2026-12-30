@@ -117,6 +117,8 @@ func classifiedInvokeError(err error) error {
 		return ErrInvokeInvalidResult
 	case "too_large":
 		return ErrInvokeResultTooLarge
+	case "out_of_memory":
+		return ErrInvokeOutOfMemory
 	case "unsupported_import":
 		return ErrInvokeUnsupportedImport
 	case "worker_busy", "task_busy":

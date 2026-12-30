@@ -45,9 +45,13 @@ const LOG_BATCH_BYTES: usize = 16 << 10;
 const LOG_HELD_WAIT: Duration = Duration::from_micros(250);
 const CONTROL_OWNER_OPERATION_CAPACITY: usize = 2 * MAX_TASKS;
 const ERROR_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
-// How long a selected answer may take to reach the socket. Only a peer that
-// stops reading runs it out; then the stream ends.
-const TRANSPORT_WRITE_CAP: Duration = Duration::from_secs(1);
+// An answer without a caller deadline is ordered as due this long after its
+// first `selected_deadline()` call.
+const UNDATED_ANSWER_DUE: Duration = Duration::from_secs(1);
+// The stream ends after this many waits of 5 ms in a row, each run to its end,
+// with no progress seen in the send queue: about 1 s. The waits are counted,
+// not timed: time in which the Host itself did not run is not the peer's.
+const PEER_STALL_WAITS: u32 = 200;
 const MANAGED_READY_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
 // How long a Host that a Manager started waits for the two connections, from
 // shortly before its READY. The Manager connects within its startup budget (5 s
@@ -2145,6 +2149,10 @@ fn host_error_from_engine(error: EngineError) -> HostError {
             code: "too_large",
             message: "module, input, or output exceeds the size limit",
         },
+        EngineError::OutOfMemory => HostError {
+            code: "out_of_memory",
+            message: "host could not get memory for the result",
+        },
         EngineError::TaskAlreadyInitialized => HostError {
             code: "task_already_initialized",
             message: "task module is already initialized",
@@ -2613,9 +2621,8 @@ struct OutboundGroup {
     frames: VecDeque<OutboundFrame>,
     caller_deadline: Option<Instant>,
     publication: Option<ErrorPublication>,
+    /// Set at the first `selected_deadline`; orders an answer without a caller deadline.
     transport_deadline: Option<Instant>,
-    write_cap: Option<Instant>,
-    follow_up_events_after_response: bool,
     uncompleted_acks: Vec<DestroyAck>,
     // The answered request's place among the connection's: the writer takes
     // each request's work from the reader in the order the requests were
@@ -2626,33 +2633,34 @@ struct OutboundGroup {
 }
 
 enum OutboundStep {
-    Progress,
-    Waiting,
+    /// Something of the group is still to be written.
+    Pending,
     Complete,
 }
 
 impl OutboundGroup {
     // The order in which waiting answers are selected. A deadline here only
-    // orders: an answer whose deadline has passed is still written, within
-    // the write cap counted from its selection.
+    // orders: an answer whose deadline has passed is still written.
     fn priority_deadline(&self) -> Option<Instant> {
         match self.publication {
             // ErrorPublication is classified by the owner/worker and puts the
             // correlated error answer ahead of the others.
             Some(publication) => Some(publication.deadline),
-            // A group without a caller deadline gets its write cap when it is
-            // first selected; after it yields at a frame boundary, that cap
-            // orders it among the waiting groups.
+            // A group without a caller deadline gets a transport deadline at its
+            // first `selected_deadline`, which may be before its first byte and
+            // whether or not another group waits; after it yields at a frame
+            // boundary, that orders it among the waiting groups.
             None => self.caller_deadline.or(self.transport_deadline),
         }
     }
 
-    // The write cap of the selected answer: TRANSPORT_WRITE_CAP from its
-    // selection, whatever deadline the answer reports. An answer that yields
-    // at a frame boundary gets a new cap when it is selected again.
-    fn deadline(&mut self, now: Instant) -> Instant {
-        self.transport_deadline.get_or_insert(now + TRANSPORT_WRITE_CAP);
-        *self.write_cap.get_or_insert(now + TRANSPORT_WRITE_CAP)
+    // The deadline the selected answer is ordered by.
+    fn selected_deadline(&mut self) -> Instant {
+        self.priority_deadline().unwrap_or_else(|| {
+            *self
+                .transport_deadline
+                .insert(Instant::now() + UNDATED_ANSWER_DUE)
+        })
     }
 
     // A frame is partial while some but not all of its bytes are on the wire.
@@ -2672,8 +2680,8 @@ impl OutboundGroup {
             .is_some_and(|frame| matches!(frame.kind, OutboundFrameKind::Ack(_)))
     }
 
-    /// A group of ack frames with no answer: no request ID to retire, no
-    /// caller deadline, and its write cap from its selection.
+    /// A group of ack frames with no answer: no request ID to retire and no
+    /// caller deadline.
     fn acks_only() -> Self {
         Self {
             request_id: String::new(),
@@ -2683,8 +2691,6 @@ impl OutboundGroup {
             caller_deadline: None,
             publication: None,
             transport_deadline: None,
-            write_cap: None,
-            follow_up_events_after_response: false,
             uncompleted_acks: Vec::new(),
             sequence: 0,
         }
@@ -2762,8 +2768,6 @@ fn make_outbound_group(
         caller_deadline,
         publication,
         transport_deadline: None,
-        write_cap: None,
-        follow_up_events_after_response: publication.is_some(),
         uncompleted_acks: Vec::new(),
         sequence,
     };
@@ -2787,27 +2791,20 @@ fn prepend_ack_frames(host: &Host, group: &mut OutboundGroup) -> io::Result<()> 
     Ok(())
 }
 
-fn poll_writable_for_at_most_five_ms(stream: &UnixStream, deadline: Instant) -> io::Result<()> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "host response deadline elapsed",
-        ));
-    }
-    let wait = remaining.min(Duration::from_millis(5));
-    let millis = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX).max(1);
+/// Whether the 5 ms ran out. The wait ends before that once the socket can be
+/// written, and when a signal cuts it short.
+fn poll_writable_for_at_most_five_ms(stream: &UnixStream) -> io::Result<bool> {
     let mut descriptor = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: `descriptor` is one initialized pollfd and poll does not retain it.
-    let result = unsafe { libc::poll(&mut descriptor, 1, millis) };
+    let result = unsafe { libc::poll(&mut descriptor, 1, 5) };
     if result < 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::Interrupted {
-            return Ok(());
+            return Ok(false);
         }
         return Err(error);
     }
@@ -2817,48 +2814,67 @@ fn poll_writable_for_at_most_five_ms(stream: &UnixStream, deadline: Instant) -> 
             "host response socket is no longer writable",
         ));
     }
-    Ok(())
+    Ok(result == 0)
 }
 
+/// What a connection's writer has seen of its send queue while the socket takes
+/// nothing more.
+#[derive(Default)]
+struct PeerStall {
+    /// Waits in a row that ran out with no progress seen.
+    waits: u32,
+    /// The send queue's size at the last look, since the last send.
+    queued: Option<usize>,
+}
+
+impl PeerStall {
+    fn sent(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Waits up to 5 ms for room in the socket, which was found full, and fails
+    /// once no progress has been seen in its send queue for too long.
+    fn wait(&mut self, stream: &UnixStream) -> io::Result<()> {
+        // Looked at before the first wait, so what is read during it counts.
+        let before = match self.queued {
+            Some(queued) => queued,
+            None => socket_unread_bytes(stream)?,
+        };
+        self.queued = Some(before);
+        if !poll_writable_for_at_most_five_ms(stream)? {
+            return Ok(());
+        }
+        let queued = socket_unread_bytes(stream)?;
+        if queued < before {
+            self.waits = 0;
+        } else {
+            self.waits += 1;
+        }
+        self.queued = Some(queued);
+        if self.waits >= PEER_STALL_WAITS {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no progress in the host socket's send queue",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// An accepted request's answer is written, or the stream ends: the Manager
+// keeps every written request until its answer, so an answer dropped from a
+// stream that stays open would never be resolved.
 fn write_outbound_step(
     host: &Host,
     stream: &mut UnixStream,
     group: &mut OutboundGroup,
+    stall: &mut PeerStall,
 ) -> io::Result<OutboundStep> {
-    let deadline = group.deadline(Instant::now());
-    // An accepted request's answer is written within its cap, or the stream
-    // ends: the Manager keeps every written request until its answer, so an
-    // answer dropped from a stream that stays open would never be resolved.
-    if Instant::now() >= deadline {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "host response deadline elapsed",
-        ));
-    }
-
+    group.selected_deadline();
+    // No frame is empty, and one is taken off as its last byte goes.
     let Some(frame) = group.frames.front_mut() else {
         return Ok(OutboundStep::Complete);
     };
-    if frame.offset == frame.bytes.len() {
-        let finished = group.frames.pop_front().expect("front frame exists");
-        match finished.kind {
-            OutboundFrameKind::Response => {
-                if group.follow_up_events_after_response {
-                    group.follow_up_events_after_response = false;
-                    append_ack_frames(host, group)?;
-                }
-            }
-            OutboundFrameKind::Ack(ack) => {
-                host.complete_terminal_event_delivery(&ack, true);
-                group.uncompleted_acks.retain(|pending| pending != &ack);
-            }
-        }
-        if group.frames.is_empty() {
-            return Ok(OutboundStep::Complete);
-        }
-        return Ok(OutboundStep::Progress);
-    }
-
     let remaining = frame.bytes.len() - frame.offset;
     let chunk_size = remaining.min(16 * 1024);
     // SAFETY: the frame slice remains live and readable during this nonblocking send.
@@ -2871,12 +2887,11 @@ fn write_outbound_step(
         )
     };
     if sent > 0 {
+        stall.sent();
         frame.offset += sent as usize;
         let response_frame_completed =
             matches!(&frame.kind, OutboundFrameKind::Response) && frame.offset == frame.bytes.len();
-        let expired = Instant::now() > deadline;
-        // The last byte was sent even if the post-send deadline failed or a
-        // later ack frame fails.
+        // The last byte was sent even if a later ack frame fails.
         if response_frame_completed {
             if let (Some(log), Some(method)) = (&host.diagnostics, group.method) {
                 log.response(
@@ -2887,18 +2902,13 @@ fn write_outbound_step(
                 );
             }
         }
-        if expired {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "host response deadline elapsed after socket send",
-            ));
-        }
         if frame.offset == frame.bytes.len() {
             let finished = group.frames.pop_front().expect("front frame exists");
             match finished.kind {
                 OutboundFrameKind::Response => {
-                    if group.follow_up_events_after_response {
-                        group.follow_up_events_after_response = false;
+                    // Behind an error publication the acknowledgments follow its
+                    // answer, the one response frame of the group.
+                    if group.publication.is_some() {
                         append_ack_frames(host, group)?;
                     }
                 }
@@ -2911,7 +2921,7 @@ fn write_outbound_step(
         if group.frames.is_empty() {
             Ok(OutboundStep::Complete)
         } else {
-            Ok(OutboundStep::Progress)
+            Ok(OutboundStep::Pending)
         }
     } else if sent == 0 {
         Err(io::Error::new(
@@ -2921,11 +2931,11 @@ fn write_outbound_step(
     } else {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::Interrupted {
-            return Ok(OutboundStep::Waiting);
+            return Ok(OutboundStep::Pending);
         }
         if error.kind() == io::ErrorKind::WouldBlock {
-            poll_writable_for_at_most_five_ms(stream, deadline)?;
-            return Ok(OutboundStep::Waiting);
+            stall.wait(stream)?;
+            return Ok(OutboundStep::Pending);
         }
         Err(error)
     }
@@ -2937,8 +2947,6 @@ struct LogBatch {
     /// Each frame's bytes, and how many of the first one's are sent.
     frames: VecDeque<Vec<u8>>,
     offset: usize,
-    /// The end of the write of the frame begun.
-    deadline: Option<Instant>,
 }
 
 impl LogBatch {
@@ -2949,11 +2957,7 @@ impl LogBatch {
             .into_iter()
             .filter_map(log_frame)
             .collect();
-        (!frames.is_empty()).then_some(LogBatch {
-            frames,
-            offset: 0,
-            deadline: None,
-        })
+        (!frames.is_empty()).then_some(LogBatch { frames, offset: 0 })
     }
 
     fn has_partial_frame(&self) -> bool {
@@ -2961,14 +2965,15 @@ impl LogBatch {
     }
 }
 
-/// The bytes of the invoke socket the Manager has not read yet above which
-/// the writer begins no log frame: an answer written now then waits behind at
-/// most one batch's worth of log frames in the socket, besides the rest of a
-/// frame begun.
+/// When the writer sees more than this many bytes charged to the invoke
+/// socket's send queue, it holds back new log frames, so that an answer waits
+/// behind few of them. A frame already begun is finished first.
 const LOG_UNREAD_BYTES: usize = LOG_BATCH_BYTES;
 
-/// The bytes written to the socket that its peer has not read yet (the
-/// kernel's count, which includes its own overhead per write).
+/// What the kernel still counts against the sender for what it wrote to the
+/// socket, its own overhead per write included: not the number of bytes the
+/// peer has yet to read. This is the peer's reading as the sender can see it,
+/// and a read of part of what was written may not show.
 fn socket_unread_bytes(stream: &UnixStream) -> io::Result<usize> {
     let mut unread: libc::c_int = 0;
     // SAFETY: TIOCOUTQ writes one int to the pointer given, which lives
@@ -2992,21 +2997,15 @@ fn log_frame(record: LogRecord) -> Option<Vec<u8>> {
     Some(frame)
 }
 
-/// Writes some of the batch's first frame; each frame has a second to go out,
-/// as a response without a deadline of its own has.
-fn write_log_step(stream: &mut UnixStream, batch: &mut LogBatch) -> io::Result<()> {
+/// Writes some of the batch's first frame.
+fn write_log_step(
+    stream: &mut UnixStream,
+    batch: &mut LogBatch,
+    stall: &mut PeerStall,
+) -> io::Result<()> {
     let Some(frame) = batch.frames.front_mut() else {
         return Ok(());
     };
-    let deadline = *batch
-        .deadline
-        .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
-    if Instant::now() >= deadline {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "host log write deadline elapsed",
-        ));
-    }
     let chunk_size = (frame.len() - batch.offset).min(16 * 1024);
     // SAFETY: the frame slice remains live and readable during this nonblocking send.
     let sent = unsafe {
@@ -3018,11 +3017,11 @@ fn write_log_step(stream: &mut UnixStream, batch: &mut LogBatch) -> io::Result<(
         )
     };
     if sent > 0 {
+        stall.sent();
         batch.offset += sent as usize;
         if batch.offset == frame.len() {
             batch.frames.pop_front();
             batch.offset = 0;
-            batch.deadline = None;
         }
         return Ok(());
     }
@@ -3035,7 +3034,7 @@ fn write_log_step(stream: &mut UnixStream, batch: &mut LogBatch) -> io::Result<(
     let error = io::Error::last_os_error();
     match error.kind() {
         io::ErrorKind::Interrupted => Ok(()),
-        io::ErrorKind::WouldBlock => poll_writable_for_at_most_five_ms(stream, deadline),
+        io::ErrorKind::WouldBlock => stall.wait(stream),
         _ => Err(error),
     }
 }
@@ -3078,7 +3077,11 @@ fn response_dispatch_loop(
     let mut ready = Vec::<OutboundGroup>::with_capacity(wire::MAX_IN_FLIGHT_REQUEST_IDS);
     let mut current = None::<OutboundGroup>;
     let mut logs = None::<LogBatch>;
-    // Records wait while the peer has not read what was sent.
+    // One for the connection: it goes on across frames and selections, until
+    // something is sent or the send queue is seen to fall.
+    let mut stall = PeerStall::default();
+    // Records wait while much of what was sent is still counted as queued
+    // (`socket_unread_bytes`).
     let mut logs_held = false;
     let mut incoming = None;
     let mut sender_closed = false;
@@ -3423,9 +3426,7 @@ fn response_dispatch_loop(
         }
 
         if let Some(active) = current.as_mut() {
-            let current_priority = active
-                .priority_deadline()
-                .unwrap_or_else(|| active.deadline(Instant::now()));
+            let current_priority = active.selected_deadline();
             let earlier_waiting = ready
                 .iter()
                 .filter_map(OutboundGroup::priority_deadline)
@@ -3470,7 +3471,6 @@ fn response_dispatch_loop(
                 .map(|(index, _)| index)
                 .expect("ready response set is nonempty");
             let mut selected = ready.remove(selected);
-            selected.write_cap = None;
             // The acknowledgments waiting now go out ahead of the answer that
             // is written next, whatever its deadline. An error publication
             // writes its answer first and its acks after it.
@@ -3506,14 +3506,15 @@ fn response_dispatch_loop(
         } else if logs.as_ref().is_some_and(LogBatch::has_partial_frame) {
             // A frame begun is finished before any other: frames are never
             // interleaved.
-            if let Err(error) = write_log_step(&mut stream, logs.as_mut().expect("batch exists")) {
+            let batch = logs.as_mut().expect("batch exists");
+            if let Err(error) = write_log_step(&mut stream, batch, &mut stall) {
                 logs = None;
                 writer_stop = Some(shutdown(&stream, crate::diag_exit::exit_reason(&error)));
             }
             progressed = true;
         } else if let Some(active) = current.as_mut() {
-            match write_outbound_step(&host, &mut stream, active) {
-                Ok(OutboundStep::Progress | OutboundStep::Waiting) => progressed = true,
+            match write_outbound_step(&host, &mut stream, active, &mut stall) {
+                Ok(OutboundStep::Pending) => progressed = true,
                 Ok(OutboundStep::Complete) => {
                     current = None;
                     progressed = true;
@@ -3527,8 +3528,8 @@ fn response_dispatch_loop(
             }
         } else if !control_connection {
             // Nothing to answer: the tasks' console records, a frame at a
-            // time, while the peer has read all but one batch of what was
-            // sent.
+            // time, while no more than one batch of what was sent is still
+            // counted as queued.
             let waiting = logs.as_ref().is_some_and(|batch| !batch.frames.is_empty())
                 || !host.logs.is_empty();
             logs_held = waiting
@@ -3538,7 +3539,7 @@ fn response_dispatch_loop(
                     logs = LogBatch::take(&host);
                 }
                 if let Some(batch) = logs.as_mut() {
-                    if let Err(error) = write_log_step(&mut stream, batch) {
+                    if let Err(error) = write_log_step(&mut stream, batch, &mut stall) {
                         logs = None;
                         writer_stop =
                             Some(shutdown(&stream, crate::diag_exit::exit_reason(&error)));
