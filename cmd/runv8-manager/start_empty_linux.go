@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,7 +21,6 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/runv8/runv8/internal/dedicatedjournal"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/diaglog"
 	"github.com/runv8/runv8/internal/supervisor"
@@ -37,7 +37,8 @@ import (
 // (one that ran out before removing any leaves as many). Those left are given a
 // second to empty; an old Host that did not take
 // the kill, or is still there after that second, can still write into it. The
-// runtime directory itself, the lock file and the policy copy stay. Only the
+// runtime directory itself, the lock file and the policy copy stay, and so does
+// a directory in it that runv8 does not make. Only the
 // listed cgroups are ever killed: the subtree root is where this Manager starts
 // its own Hosts. A cgroup that does not empty in time, or an entry that cannot
 // be removed, is logged and does not fail start_empty. emptying holds, by name,
@@ -66,7 +67,7 @@ func startEmpty(ctx, startup context.Context, options managerOptions, lock *mana
 	if own == subtree || strings.HasPrefix(own, subtree+"/") {
 		return nil, nil, fmt.Errorf("start_empty: the Manager's cgroup %s is inside the supervisor subtree %s", own, subtree)
 	}
-	// The wipe keeps top-level names only, so refuse layouts it would break.
+	// The wipe keeps the policy file by its name there.
 	if filepath.Dir(filepath.Clean(options.policyFile)) != filepath.Clean(lock.runtimePath) {
 		return nil, nil, fmt.Errorf("start_empty: the policy file must sit directly in the runtime directory")
 	}
@@ -143,39 +144,40 @@ func startEmpty(ctx, startup context.Context, options managerOptions, lock *mana
 		}()
 	}
 	// The wipe lists and removes through the directory the writer lock holds, not
-	// through its pathname, which could by now name another directory: procfs
-	// resolves this path to the directory open as runtimeDirFD. removeWithinMount
-	// then works relative to that directory, follows no symlink and crosses no
-	// mount below it.
-	root := fmt.Sprintf("%s/%d", managerProcFDDir, lock.runtimeDirFD)
-	keep := map[string]bool{managerRuntimeWriterLockName: true, filepath.Base(options.policyFile): true}
-	// What the earlier run left for the container runtime is this run's to tell.
-	for _, name := range options.keptNames {
-		keep[name] = true
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return nil, emptied, fmt.Errorf("start_empty: read runtime directory: %w", err)
-	}
+	// through its pathname, which could by now name another directory.
+	// removeWithinMount then works relative to that directory, follows no symlink
+	// and crosses no mount below it.
 	removed, failed := 0, 0
-	for _, entry := range entries {
-		if entry.Name() == dedicatedjournal.Directory {
-			if gone, err := removeLegacySocketName(lock.runtimeDirFD, entry); err != nil {
-				failed++
-				fmt.Fprintf(os.Stderr, "runv8-manager start_empty: remove %s: %v\n", entry.Name(), err)
-			} else if gone {
+	fd, err := unix.Openat(lock.runtimeDirFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, emptied, fmt.Errorf("start_empty: open the runtime directory: %w", err)
+	}
+	directory := os.NewFile(uintptr(fd), lock.runtimePath)
+	err = eachName(startup, directory, func(name string) error {
+		if name == managerRuntimeWriterLockName || name == filepath.Base(options.policyFile) {
+			return nil
+		}
+		// The journal stays, and so does what the earlier run left for the container
+		// runtime, which is this run's to tell. A directory that runv8 does not make
+		// stays too: it can be the runtime directory of another Manager.
+		path := filepath.Join(lock.runtimePath, name)
+		if slices.Contains(clearedDirectories, name) && !slices.Contains(options.keptNames, name) {
+			if removeWithinMount(startup, fd, name, path) {
 				removed++
+			} else {
+				failed++
 			}
-			continue
-		}
-		if keep[entry.Name()] {
-			continue
-		}
-		if !removeWithinMount(lock.runtimeDirFD, entry.Name(), filepath.Join(lock.runtimePath, entry.Name())) {
+		} else if gone, err := removeNonDirectory(startup, fd, name); err != nil {
 			failed++
-			continue
+			fmt.Fprintf(os.Stderr, "runv8-manager start_empty: remove %s: %v\n", path, err)
+		} else if gone {
+			removed++
 		}
-		removed++
+		return nil
+	})
+	_ = directory.Close()
+	if err != nil {
+		return nil, emptied, fmt.Errorf("start_empty: clear the runtime directory: %w", err)
 	}
 	// The log has no event for the runtime entries; their counts are on stderr.
 	// The counts of trees are of the supervisor subtree's: the sandbox scopes are
@@ -190,10 +192,16 @@ func startEmpty(ctx, startup context.Context, options managerOptions, lock *mana
 // through it: openat2 refuses to open a directory something is mounted on, and
 // unlinkat refuses to remove a name something is mounted on. Such a name stays,
 // and so do the directories above it. It reports whether name is gone; what
-// could not be removed is named on stderr. path is name's pathname.
-func removeWithinMount(parentFD int, name, path string) bool {
+// could not be removed is named on stderr. path is name's pathname. Once ctx has
+// ended it removes nothing more.
+func removeWithinMount(ctx context.Context, parentFD int, name, path string) bool {
+	if checkManagerContext(ctx) != nil {
+		return false
+	}
 	failed := func(err error) bool {
-		fmt.Fprintf(os.Stderr, "runv8-manager start_empty: remove %s: %v\n", path, err)
+		if checkManagerContext(ctx) == nil {
+			fmt.Fprintf(os.Stderr, "runv8-manager start_empty: remove %s: %v\n", path, err)
+		}
 		return false
 	}
 	switch err := unix.Unlinkat(parentFD, name, 0); {
@@ -216,13 +224,12 @@ func removeWithinMount(parentFD int, name, path string) bool {
 	}
 	directory := os.NewFile(uintptr(fd), path)
 	defer directory.Close()
-	children, err := directory.Readdirnames(-1)
-	if err != nil {
-		return failed(err)
-	}
 	emptied := true
-	for _, child := range children {
-		emptied = removeWithinMount(fd, child, filepath.Join(path, child)) && emptied
+	if err := eachName(ctx, directory, func(child string) error {
+		emptied = removeWithinMount(ctx, fd, child, filepath.Join(path, child)) && emptied
+		return nil
+	}); err != nil {
+		return failed(err)
 	}
 	if !emptied {
 		return false
@@ -233,24 +240,48 @@ func removeWithinMount(parentFD int, name, path string) bool {
 	return true
 }
 
-// removeLegacySocketName applies the one rule for the journal's name in the
-// runtime directory: a directory stays (it is the journal); anything else
-// there is an older Manager socket or stray object, and only that one name is
-// removed, whatever its type or the configured socket path. The type was read
-// before the unlink, so the name may have become a directory since: unlinkat(2)
-// with no flags refuses a directory (EISDIR) and never recurses. An ENOENT or
-// EISDIR answer is not a failure; any other error is the caller's to report.
-func removeLegacySocketName(runtimeDirFD int, entry os.DirEntry) (removed bool, err error) {
-	if entry.IsDir() {
-		return false, nil
+// removeNonDirectory removes name from the directory open as parentFD unless it
+// is a directory. At the journal's name, or at one kept for the container
+// runtime, too, anything else is an older Manager socket or stray object. The
+// name may become a directory before the unlink: unlinkat(2) with no flags
+// refuses a directory (EISDIR) and never recurses. A name that is gone is not a
+// failure, and nor is the end of ctx, after which it removes nothing; any other
+// error is the caller's to report.
+func removeNonDirectory(ctx context.Context, parentFD int, name string) (removed bool, err error) {
+	var st unix.Stat_t
+	err = unix.Fstatat(parentFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err == nil && st.Mode&unix.S_IFMT != unix.S_IFDIR && checkManagerContext(ctx) == nil {
+		err = unix.Unlinkat(parentFD, name, 0)
+		removed = err == nil
 	}
-	switch err := unix.Unlinkat(runtimeDirFD, entry.Name(), 0); {
-	case err == nil:
-		return true, nil
-	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.EISDIR):
-		return false, nil
-	default:
-		return false, err
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EISDIR) {
+		err = nil
+	}
+	return removed, err
+}
+
+// eachName calls do with every name in directory, until do fails or ctx ends: it
+// asks before each call and after each read, the last one included.
+func eachName(ctx context.Context, directory *os.File, do func(name string) error) error {
+	for {
+		names, readErr := directory.Readdirnames(256)
+		for _, name := range names {
+			if err := checkManagerContext(ctx); err != nil {
+				return err
+			}
+			if err := do(name); err != nil {
+				return err
+			}
+		}
+		if err := checkManagerContext(ctx); err != nil {
+			return err
+		}
+		if errors.Is(readErr, io.EOF) || errors.Is(readErr, unix.ENOENT) {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
 	}
 }
 
@@ -753,10 +784,10 @@ func retryEmptyCgroups(ctx context.Context, left []*oldCgroup, scopes func(conte
 
 // dumpOnSignal: on SIGUSR1 the Manager writes, from one dump of one moment,
 // group-blockers.list (every closed group and the first condition that keeps
-// it closed; once the Manager exists), rows.jsonl (one
-// {"name","record"} per line; test driver) and then rows.list (the
-// same names, sorted), each replacing its file in the runtime directory by a
-// rename, so that a reader sees one dump of it whole. stop begins no
+// it closed; once the Manager exists), rows.jsonl (one {"name","record"} per
+// line) and then rows.list (the same names, sorted), each replacing its file in
+// the runtime directory by a rename, so that a reader sees one dump of it
+// whole. stop begins no
 // further dump; wait, after stop, waits for the one being written, so that
 // nothing is written once the runtime directory is given up.
 func dumpOnSignal(runtimeDir string, dump func() (map[string][]byte, []string, bool)) (stop func(), wait func(context.Context) error) {

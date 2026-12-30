@@ -173,6 +173,7 @@ var errnoNames = map[syscall.Errno]string{
 	syscall.ECONNREFUSED: "ECONNREFUSED", syscall.ECONNRESET: "ECONNRESET", syscall.ETIMEDOUT: "ETIMEDOUT",
 	syscall.ENOTCONN: "ENOTCONN", syscall.EADDRINUSE: "EADDRINUSE", syscall.ENOTSOCK: "ENOTSOCK",
 	syscall.EOPNOTSUPP: "EOPNOTSUPP", syscall.ECANCELED: "ECANCELED", syscall.EOVERFLOW: "EOVERFLOW",
+	syscall.ESTALE: "ESTALE",
 }
 
 // ErrnoName is the errno's symbolic name, or "EOTHER".

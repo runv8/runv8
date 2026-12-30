@@ -86,17 +86,14 @@ func (owner *managerControlSocketOwner) reconcilePlacement(ctx context.Context) 
 	if stageErr != nil && !errors.Is(stageErr, unix.ENOENT) {
 		return stageErr
 	}
-	if publicErr == nil && stageErr == nil {
-		return errors.New("placement socket and stage both exist")
-	}
 	pin, pinErr := loadPlacementSocketPin(owner)
 	if pinErr != nil && !errors.Is(pinErr, unix.ENOENT) {
 		return pinErr
 	}
-	if publicErr == nil && pinErr != nil {
-		return errors.New("placement socket exists without a valid pin")
-	}
 	if pinErr == nil {
+		if publicErr == nil && stageErr == nil {
+			return errors.New("placement socket and stage both exist beside a pin")
+		}
 		if publicErr == nil {
 			if err := managerSocketIdentityRefusal(public, pin); err != nil {
 				return err
@@ -110,55 +107,103 @@ func (owner *managerControlSocketOwner) reconcilePlacement(ctx context.Context) 
 		if err := placementPreviousOwnerAbsent(pin); err != nil {
 			return err
 		}
-	} else if stageErr == nil {
-		if staged.Mode&unix.S_IFMT != unix.S_IFSOCK || staged.Mode&0o7777 != 0o600 || staged.Uid != uint32(os.Geteuid()) {
-			return errors.New("placement socket stage is not a private socket")
-		}
 	}
 	if err := checkManagerContext(ctx); err != nil {
 		return err
 	}
-	name := ""
 	if publicErr == nil {
-		name = owner.socketName
-	} else if stageErr == nil {
-		name = stage
-	}
-	if name != "" {
-		var current unix.Stat_t
-		if err := owner.fileOperations().Fstatat(owner.socketParentFD, name, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return err
-		}
-		expected := staged
-		if publicErr == nil {
-			expected = public
-		}
-		if current.Dev != expected.Dev || current.Ino != expected.Ino || current.Mode != expected.Mode || current.Uid != expected.Uid {
-			return errors.New("placement socket changed before removal")
-		}
-		if err := owner.fileOperations().Unlinkat(owner.socketParentFD, name, 0); err != nil {
-			return err
-		}
-		if err := unix.Fsync(owner.socketParentFD); err != nil {
+		if err := owner.removeLeftSocket(ctx, owner.socketName, public, pinErr == nil); err != nil {
 			return err
 		}
 	}
-	if pinErr == nil {
-		if err := checkManagerContext(ctx); err != nil {
+	if stageErr == nil {
+		if err := owner.removeLeftSocket(ctx, stage, staged, pinErr == nil); err != nil {
 			return err
 		}
-		return owner.removePlacementPin(pin)
 	}
-	return nil
+	if pinErr != nil {
+		return nil
+	}
+	return owner.removePlacementPin(ctx, pin)
 }
 
-func (owner *managerControlSocketOwner) removePlacementPin(expected managerControlSocketRecord) error {
+// removeLeftSocket removes the socket at name if it is still the one expected.
+// Without a pin, it must be private and a connection to it must be refused.
+func (owner *managerControlSocketOwner) removeLeftSocket(ctx context.Context, name string, expected unix.Stat_t, pinned bool) error {
+	if !pinned {
+		if !isPrivateSocket(expected) {
+			return fmt.Errorf("%s has no pin and is not a private socket", name)
+		}
+		if err := owner.checkUnanswered(name, expected); err != nil {
+			return err
+		}
+	}
+	var current unix.Stat_t
+	if err := owner.fileOperations().Fstatat(owner.socketParentFD, name, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if !sameSocket(current, expected) {
+		return fmt.Errorf("%s changed before its removal", name)
+	}
+	if err := checkManagerContext(ctx); err != nil {
+		return err
+	}
+	if err := owner.fileOperations().Unlinkat(owner.socketParentFD, name, 0); err != nil {
+		return err
+	}
+	return unix.Fsync(owner.socketParentFD)
+}
+
+func sameSocket(a, b unix.Stat_t) bool {
+	return a.Dev == b.Dev && a.Ino == b.Ino && a.Mode == b.Mode && a.Uid == b.Uid
+}
+
+// checkUnanswered refuses the socket expected, which has no pin, if something
+// listens on it. A single Manager makes no pin, and a placement Manager can end
+// before it has made one. Managers that hold the same writer lock take turns at
+// binding and removing sockets here. One of 0.1.1 can have its socket here and
+// hold only the lock of its runtime directory, which is another. A refused
+// connection tells that nothing listens yet or any more, not that such a Manager
+// is not just starting or stopping.
+func (owner *managerControlSocketOwner) checkUnanswered(name string, expected unix.Stat_t) error {
+	target, info, err := pinManagerSocket(owner.socketParentFD, name)
+	if err != nil {
+		return err
+	}
+	if !sameSocket(info, expected) {
+		_ = unix.Close(target)
+		return fmt.Errorf("%s changed before its removal", name)
+	}
+	// Through the descriptor, the length of the name does not matter.
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err == nil {
+		err = unix.Connect(fd, &unix.SockaddrUnix{Name: fmt.Sprintf("%s/%d", owner.procFDDir, target)})
+		_ = unix.Close(fd)
+	}
+	_ = unix.Close(target)
+	switch {
+	case errors.Is(err, unix.ECONNREFUSED):
+		return nil
+	case err != nil:
+		return fmt.Errorf("%s has no pin and may be in use: %w", name, err)
+	}
+	return fmt.Errorf("%s has no pin and is in use", name)
+}
+
+func isPrivateSocket(st unix.Stat_t) bool {
+	return st.Mode&unix.S_IFMT == unix.S_IFSOCK && st.Mode&0o7777 == 0o600 && st.Uid == uint32(os.Geteuid())
+}
+
+func (owner *managerControlSocketOwner) removePlacementPin(ctx context.Context, expected managerControlSocketRecord) error {
 	actual, err := loadPlacementSocketPin(owner)
 	if err != nil {
 		return err
 	}
 	if actual != expected {
 		return errors.New("placement socket pin changed before removal")
+	}
+	if err := checkManagerContext(ctx); err != nil {
+		return err
 	}
 	if err := owner.fileOperations().Unlinkat(owner.socketParentFD, placementSocketPinName, 0); err != nil {
 		return err

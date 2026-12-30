@@ -18,7 +18,8 @@ import (
 // and would be given the older one's answer. Nor is a pair dropped before the
 // answer of its recorded Delete is stored, where one would be: that of the
 // latest task made from a bundle, while the bundle's claim is there. A bundle
-// which comes back is answered from there.
+// which comes back is answered from there for as long as both files are there and
+// can be read.
 
 // sweepRetainedRecords drops the tombstone and the delete request, as one
 // unit, of each finalized app task of an ordinary sandbox whose bundle is

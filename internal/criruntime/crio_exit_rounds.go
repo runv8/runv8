@@ -54,22 +54,15 @@ func waitAfter(passed int) time.Duration {
 }
 
 // failure is that the last attempt at one file failed, the zero one that it did
-// not: the error, and the time of the pass since which every attempt has.
+// not: the error, and whether an earlier pass ended with the failure standing.
 type failure struct {
-	err   error
-	since time.Time
+	err error
+	old bool
 }
 
-// note takes the outcome of an attempt in the pass of now.
-func (f *failure) note(err error, now time.Time) {
-	switch {
-	case err == nil:
-		*f = failure{}
-	case f.err == nil:
-		*f = failure{err: err, since: now}
-	default:
-		f.err = err
-	}
+// note takes the outcome of an attempt.
+func (f *failure) note(err error) {
+	f.err, f.old = err, f.old && err != nil
 }
 
 // failures sums up the files that fail at the end of a pass: how many, whether
@@ -80,9 +73,11 @@ type failures struct {
 	err   error
 }
 
-func (s *failures) add(f failure, now time.Time) {
+// add takes in f, once in a pass, at its end: to the next pass f is old.
+func (s *failures) add(f *failure) {
 	if f.err != nil {
-		s.count, s.old, s.err = s.count+1, s.old || f.since.Before(now), f.err
+		s.count, s.old, s.err = s.count+1, s.old || f.old, f.err
+		f.old = true
 	}
 }
 
@@ -150,11 +145,10 @@ func (r *exitRounds) due(run string, now time.Time) bool {
 	return !next.IsZero() && !now.Before(next)
 }
 
-// failing sums up the second files of run that fail, at the end of the pass of
-// now.
-func (r *exitRounds) failing(run string, now time.Time) (sum failures) {
+// failing sums up the second files of run that fail, at the end of a pass.
+func (r *exitRounds) failing(run string) (sum failures) {
 	for _, pending := range r.again[run] {
-		sum.add(pending.failure, now)
+		sum.add(&pending.failure)
 	}
 	return sum
 }
@@ -176,12 +170,12 @@ func (r *exitRounds) exchange(run string, runFD int, exits exitsDirectory, now t
 			continue
 		}
 		done, passed, err := exchangeMarker(runFD, name, exits)
-		tried := time.Now()
 		if done {
 			delete(r.again[run], name)
 			continue
 		}
-		pending.failure.note(err, now)
+		tried := time.Now()
+		pending.failure.note(err)
 		if passed {
 			pending.passed++
 		}
@@ -248,8 +242,9 @@ type EndedRuns struct {
 	markers *ExitMarkers
 	skip    string // the teller's own run
 	rounds  exitRounds
-	// warned names the runs whose failure is recorded, until a pass finds none.
-	// The run "" is the listing of the runs.
+	// warned names the runs whose failure is recorded, until a pass finds none
+	// in the run, whichever of its files failed. The run "" is the listing of the
+	// runs.
 	warned map[string]bool
 }
 
@@ -310,7 +305,7 @@ func (e *EndedRuns) Pass(ctx context.Context, exitsDir string) (next time.Time, 
 			delete(e.warned, run)
 			continue
 		default:
-			all := failures{count: left, err: err}.with(e.rounds.failing(run, now))
+			all := failures{count: left, err: err}.with(e.rounds.failing(run))
 			e.record(run, all.err, all.count)
 		}
 		kept = true

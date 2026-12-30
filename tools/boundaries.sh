@@ -121,6 +121,7 @@ internal/manager -> internal/rolerun
 internal/manager -> internal/supervisor
 internal/placement -> internal/bundle
 internal/placement -> internal/fsguard
+internal/placement -> internal/keylock
 internal/placement -> internal/privatedir
 internal/placement -> internal/systembus
 internal/podcgroup -> internal/criruntime

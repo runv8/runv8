@@ -17,10 +17,12 @@ import (
 )
 
 const (
-	// sweepPeriod separates two passes of the sweep; a Delete asks for one sooner.
+	// sweepPeriod separates two passes of the sweep; a Delete that shows a Gateway
+	// to have stopped asks for one sooner.
 	sweepPeriod = 30 * time.Second
-	// sweepStepTimeout bounds one sandbox's turn in a pass, so a gateway's
-	// lifecycle exclusion held for a start does not hold up the others.
+	// sweepStepTimeout bounds the wait for the locks of one sandbox, or of one
+	// task's records, in a pass, so that a lock held for a start does not hold up
+	// the others.
 	sweepStepTimeout = 5 * time.Second
 	// deleteDeadBudget is the time containerd's delete launcher leaves an answer.
 	deleteDeadBudget = 4500 * time.Millisecond
@@ -34,7 +36,7 @@ const (
 // have ended before another is made, and a claim which is not a record names
 // none. 255 is the answer when the owner's Gateway is shown to have stopped, and
 // also when there is nobody, which shows nothing of the task itself. It reclaims
-// nothing: it only asks the sweep to pass soon.
+// nothing: a Gateway shown to have stopped has it ask for an early sweep.
 func (h *placementHandler) deleteDead(message api.Message) (any, error) {
 	var request api.DeleteDeadRequest
 	if err := api.DecodeServerPayload(message.Payload, &request); err != nil {
@@ -118,8 +120,9 @@ func (h *placementHandler) sweepLoop(ctx context.Context) {
 // reclaimAssignment). The second looks at every task's claim and result and
 // removes those of a task whose bundle is gone. The third tells CRI-O of the
 // exits that runs which have ended left (criruntime.EndedRuns). Whatever it
-// cannot tell it leaves for the next pass. Every sandbox's and every run's lock
-// is only tried.
+// cannot tell it leaves for the next pass. A sandbox's own lock and a run's are
+// only tried; the shorter holds of a publication lock and of a claim are waited
+// for.
 func (h *placementHandler) sweep(ctx context.Context) {
 	h.sweepAssignments(ctx)
 	h.sweepTaskRecords(ctx)
@@ -165,22 +168,28 @@ func (h *placementHandler) sweepAssignment(ctx context.Context, id string) {
 }
 
 func (h *placementHandler) sweepTaskRecords(ctx context.Context) {
-	records, err := placement.ListTaskRecords(h.assignmentsDir, h.runtimeDir)
+	keys, err := placement.ListTaskRecords(h.assignmentsDir, h.runtimeDir)
 	if err != nil {
 		return
 	}
-	done := map[placement.TaskClaimKey]bool{}
-	for _, record := range records {
+	// The sandboxes whose publication lock could not be taken. Their other tasks
+	// need it too, and wait for the next pass.
+	busy := make(map[string]bool)
+	for _, key := range keys {
 		if ctx.Err() != nil {
 			return
 		}
-		if done[record.Key] {
+		gone := func() bool { return h.bundleGone(key) }
+		// No lock is taken for a task whose bundle is there; under the locks it
+		// is looked at again.
+		if busy[key.SandboxID] || !gone() {
 			continue
 		}
-		done[record.Key] = true
-		// The look at the bundle can outlast ctx.
-		if h.bundleGone(record.Key) && ctx.Err() == nil {
-			_ = placement.RemoveTaskRecords(h.assignmentsDir, h.runtimeDir, record.Key)
+		step, cancel := context.WithTimeout(ctx, sweepStepTimeout)
+		err := placement.RemoveTaskRecords(step, h.assignmentsDir, h.runtimeDir, key, gone)
+		cancel()
+		if errors.Is(err, placement.ErrPublicationLock) {
+			busy[key.SandboxID] = true
 		}
 	}
 }

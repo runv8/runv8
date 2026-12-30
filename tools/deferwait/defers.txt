@@ -28,7 +28,6 @@ cmd/runv8-manager/gateway_start_linux.go	runv8-manager.startGateway	"defer unix.
 cmd/runv8-manager/gateway_start_linux.go	runv8-manager.startGateway	"defer events.Close()"
 cmd/runv8-manager/log_file.go	runv8-manager.openLogFile	"defer unix.Close(dirfd)"
 cmd/runv8-manager/log_file.go	runv8-manager.checkAbsentLogPlace	"defer unix.Close(dirfd)"
-cmd/runv8-manager/log_file.go	runv8-manager.walkLogDirectory	"defer func() {\n\tif err != nil {\n\t\t_ = unix.Close(at)\n\t}\n}()"
 cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManager	"defer cancelLifetime()"
 cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManager	"defer cancelStartup()"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).Open	"defer h.mu.Unlock()"

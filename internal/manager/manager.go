@@ -369,13 +369,13 @@ type Manager struct {
 	taskServiceDirectories  map[string]taskServiceDirectoryRow
 	hostExit                hostRetireLock
 	taskServiceLossAttempts map[string]*sandboxLossAttempt
-	// lostFronts holds, by sandbox ID, every Front of the sandbox whose run
-	// ended without a Stop: each is added in the hold that asks its tasks to
-	// end and never replaced, so that a Create that resolved one of them
-	// before is refused in its binding hold, whatever order the losses were
+	// endedFronts holds, by sandbox ID, every Front of the sandbox whose run
+	// was reported to have ended: each is added in the hold that asks its tasks
+	// to end and never replaced, so that a Create that resolved one of them
+	// before is refused in its binding hold, whatever order the ends were
 	// reported in. A later Front of the sandbox is another identity. The set
-	// goes with the sandbox's other records at its retirement. Under mu.
-	lostFronts map[string]map[FrontIdentity]bool
+	// goes with the retired sandbox, once no report can come. Under mu.
+	endedFronts map[string]map[FrontIdentity]bool
 }
 
 func NewManagerWithStartupContext(parent context.Context, config Config, dependencies Dependencies) (*Manager, error) {
@@ -1496,7 +1496,7 @@ func (m *Manager) deleteTask(ctx context.Context, key hostproto.TaskKey, held *f
 			defer m.unlockRPC()
 			task, _, err = m.authorizeKeyLocked(ctx, key)
 			if errors.Is(err, ErrTaskFinalized) {
-				return errTaskGone // by another Delete, while this one waited
+				return errTaskGone // finalized while this Delete waited
 			}
 			if err != nil {
 				return err
@@ -1840,6 +1840,8 @@ func (m *Manager) ConfirmExit(ctx context.Context, key hostproto.TaskKey, proof 
 	return m.confirmInfraExit(key, proof)
 }
 
+// OnFrontFailure takes the report that a Front has ended, whether it was asked to
+// or not.
 func (m *Manager) OnFrontFailure(ctx context.Context, identity FrontIdentity) error {
 	if ctx == nil || identity.Role != rolerun.RoleFront {
 		return ErrFailedPrecondition
@@ -1848,56 +1850,55 @@ func (m *Manager) OnFrontFailure(ctx context.Context, identity FrontIdentity) er
 	defer m.mu.Unlock()
 	// A Create that resolved this Front but has not bound it yet is not
 	// among the tasks below: its binding hold reads this and refuses it.
-	if m.lostFronts == nil {
-		m.lostFronts = make(map[string]map[FrontIdentity]bool)
+	if m.endedFronts == nil {
+		m.endedFronts = make(map[string]map[FrontIdentity]bool)
 	}
-	if m.lostFronts[identity.SubjectID] == nil {
-		m.lostFronts[identity.SubjectID] = make(map[FrontIdentity]bool)
+	if m.endedFronts[identity.SubjectID] == nil {
+		m.endedFronts[identity.SubjectID] = make(map[FrontIdentity]bool)
 	}
-	m.lostFronts[identity.SubjectID][identity] = true
+	m.endedFronts[identity.SubjectID][identity] = true
 	// Only the unsettled app tasks bound to this Front and to a Host: not
 	// finalized and with no confirmed exit. A settled task's binding is
 	// history; the Host it names may serve other sandboxes. An open app (no
 	// Front bound yet) is refused in its binding hold if it resolved this Front
-	// (lostFronts), and is left alone if it resolved another. Each is asked of
-	// its record for an end (Front lost, kill); its list ends it, and nothing
-	// else of its Host. The doubt reaches this sandbox only, so no group is
-	// closed: another sandbox's Create in the group goes on.
-	for _, task := range m.tasks {
+	// (endedFronts), and is left alone if it resolved another. After a Stop there
+	// is none, as it waits for their exits. Each is asked of its record for an
+	// end (Front lost, kill); its list ends it, and nothing else of its Host. The
+	// doubt reaches this sandbox only, so no group is closed: another sandbox's
+	// Create in the group goes on.
+	for _, task := range m.sandboxTasks[identity.SubjectID] {
 		if task.Kind == TaskApp && !task.Finalized && !taskExitConfirmed(task) && task.Front == identity &&
 			m.hostLifeOfLocked(task.Host) != nil {
 			m.requestTaskEndLocked(task, endCauseFrontLost, endKill)
 		}
 	}
-	m.settleLostFrontInfraLocked(identity.SubjectID)
+	m.settleEndedFrontInfraLocked(identity.SubjectID)
 	return nil
 }
 
-// settleLostFrontInfraLocked confirms the exit of a sandbox's infra task whose
-// Front's run ended without a Stop, so that the container runtime sees the
-// sandbox's task end and Kubernetes makes the Pod's sandbox again. The proof
+// settleEndedFrontInfraLocked confirms the exit of a sandbox's infra task whose
+// Front's run ended, so that the container runtime sees the sandbox's task end:
+// after a loss Kubernetes then makes the Pod's sandbox again, and after a Stop
+// or a Delete whose caller left before the end nobody else confirms it. The proof
 // is the run's Ended evidence; the sandbox's apps must all have a confirmed
-// exit first (childrenTerminalLocked), as for a Stop. It runs at each of the
-// three events whose last one makes the conditions true: the Front's loss is
+// exit first (confirmInfraExitLocked), as for a Stop. It runs at each of the
+// three events whose last one makes the conditions true: the Front's end is
 // recorded (OnFrontFailure), an app's exit becomes confirmed
 // (taskChangedLocked), and the infra task's Create is published (placeInfra:
 // its Front may have ended after Ensure and before the commit).
-func (m *Manager) settleLostFrontInfraLocked(sandbox string) {
-	lost := m.lostFronts[sandbox]
-	if len(lost) == 0 || m.deps.Runs == nil {
+func (m *Manager) settleEndedFrontInfraLocked(sandbox string) {
+	reported := m.endedFronts[sandbox]
+	if len(reported) == 0 || m.deps.Runs == nil {
 		return
 	}
-	for _, task := range m.tasks {
-		if task.SandboxID != sandbox || task.Kind != TaskInfra || task.Finalized || taskExitConfirmed(task) ||
-			task.Aborted || task.frontEnsurePending || !createPublished(task) || !lost[task.Front] {
+	for _, task := range m.sandboxTasks[sandbox] {
+		if task.Kind != TaskInfra || task.Finalized || taskExitConfirmed(task) ||
+			task.Aborted || task.frontEnsurePending || !createPublished(task) || !reported[task.Front] {
 			continue
 		}
-		proof, ended := m.deps.Runs.Ended(task.Front)
-		if !ended || !childrenTerminalLocked(m, sandbox, task.Key) {
-			continue
+		if proof, ended := m.deps.Runs.Ended(task.Front); ended {
+			_ = m.confirmInfraExitLocked(task, proof)
 		}
-		// Killed (137), as the apps that went with the Front.
-		_ = m.confirmInfraExitLocked(task, proof, destroyAckStatus(hostproto.DestroyCauseKill), "front exited unexpectedly")
 	}
 }
 
@@ -1916,18 +1917,27 @@ func (m *Manager) confirmInfraExit(key hostproto.TaskKey, proof rolerun.Ended) e
 	if task.frontEnsurePending {
 		return ErrUncertainCleanup
 	}
-	return m.confirmInfraExitLocked(task, proof, 0, "front exited")
+	return m.confirmInfraExitLocked(task, proof)
 }
 
-// confirmInfraExitLocked confirms an infra task's exit, code and message, on
-// the evidence that its Front's run ended.
-func (m *Manager) confirmInfraExitLocked(task *taskRecord, proof rolerun.Ended, code int32, message string) error {
+// confirmInfraExitLocked confirms an infra task's exit on the evidence that its
+// Front's run ended. The evidence decides the exit, not who brings it: a Stop, a
+// Delete and the report of the Front's end each can come with it first.
+func (m *Manager) confirmInfraExitLocked(task *taskRecord, proof rolerun.Ended) error {
 	if task.Kind != TaskInfra || task.Front.Role != rolerun.RoleFront || !proof.Matches(task.Front) ||
 		!childrenTerminalLocked(m, task.SandboxID, task.Key) {
 		return ErrFailedPrecondition
 	}
-	if !taskExitConfirmed(task) && task.FrontAbortDisposition == frontAbortPending {
+	if taskExitConfirmed(task) {
+		return nil
+	}
+	if task.FrontAbortDisposition == frontAbortPending {
 		task.FrontAbortDisposition = ""
+	}
+	code, message := int32(0), "front exited"
+	if proof.Failed() && createPublished(task) {
+		// Killed (137), as the apps that went with the Front.
+		code, message = destroyAckStatus(hostproto.DestroyCauseKill), "front exited unexpectedly"
 	}
 	m.markTerminalLocked(task, code, message)
 	m.taskChangedLocked(task)
@@ -2052,7 +2062,7 @@ func (m *Manager) taskChangedWithInvokeDispositionLocked(task *taskRecord, dispo
 	m.logTaskChangeLocked(task, taskRowFrom(task), disposition)
 	if task.Kind == TaskApp && taskSettled(task) {
 		m.reopenSettledGroupsLocked()
-		m.settleLostFrontInfraLocked(task.SandboxID)
+		m.settleEndedFrontInfraLocked(task.SandboxID)
 	}
 }
 
@@ -2331,7 +2341,7 @@ func (m *Manager) abortLateInfraCreate(ctx context.Context, task *taskRecord, id
 			m.unlockRPC()
 			return err
 		}
-		if err := m.confirmInfraExitLocked(task, proof, 0, "front exited"); err != nil {
+		if err := m.confirmInfraExitLocked(task, proof); err != nil {
 			err = errors.Join(cause, err)
 			if exactRetirement {
 				task.frontEnsurePending = false
@@ -2537,8 +2547,8 @@ func (m *Manager) watchOwnerLease(owner *ownerCapability) {
 }
 
 func (m *Manager) hasUnsettledChildrenLocked(sandbox string, infra hostproto.TaskKey) bool {
-	for _, task := range m.tasks {
-		if task.SandboxID == sandbox && task.Key != infra && task.Kind == TaskApp && !task.Finalized {
+	for _, task := range m.sandboxTasks[sandbox] {
+		if task.Key != infra && task.Kind == TaskApp && !task.Finalized {
 			return true
 		}
 	}
@@ -2546,8 +2556,8 @@ func (m *Manager) hasUnsettledChildrenLocked(sandbox string, infra hostproto.Tas
 }
 
 func childrenTerminalLocked(m *Manager, sandbox string, infra hostproto.TaskKey) bool {
-	for _, task := range m.tasks {
-		if task.SandboxID == sandbox && task.Key != infra && task.Kind == TaskApp && (task.Exit == nil || !task.Exit.Confirmed) {
+	for _, task := range m.sandboxTasks[sandbox] {
+		if task.Key != infra && task.Kind == TaskApp && !taskExitConfirmed(task) {
 			return false
 		}
 	}

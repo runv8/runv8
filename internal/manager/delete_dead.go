@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -13,6 +14,10 @@ import (
 
 const managerDeleteRequestKind = "manager-delete-request"
 const maxDeadDeleteTimeout = 4 * time.Second
+
+// ErrAnswerUnrecordable is of a Delete whose answer a delete launcher may still
+// ask for and which cannot be made a record (Dependencies.ConfirmGatewayDelete).
+var ErrAnswerUnrecordable = errors.New("delete answer cannot be recorded")
 
 type deleteSource string
 
@@ -431,19 +436,22 @@ func (call *deleteCall) await(ctx context.Context) (api.DeleteDeadResponse, erro
 // that drops the task's records alike. It stores answer unless one stands
 // already, and returns the one that stands; there is nothing to store without a
 // Gateway or a confirmed exit. unrecorded reports an answer a delete launcher
-// may still ask for and which could not be made a record. An I/O failure leaves
-// the Delete unanswered, to be retried. It is called without m.mu.
+// may still ask for and which could not be made a record. Any other failure
+// leaves the Delete unanswered, to be retried. It is called without m.mu.
 func (m *Manager) confirmDeleteAnswer(target deleteTarget, answer api.DeleteDeadResponse) (_ api.DeleteDeadResponse, unrecorded bool, _ error) {
 	confirm := m.deps.ConfirmGatewayDelete
 	if confirm == nil || target.identity == nil || !answer.Exit.Confirmed || answer.Exit.Code < 0 || answer.SandboxPID < 0 {
 		return answer, false, nil
 	}
-	confirmed, unrecorded, err := confirm(target.sandbox, target.key.TaskID, target.directory, *target.identity, target.key.Generation.OwnerSession, target.key.Generation.CreateSequence, answer)
+	confirmed, err := confirm(target.sandbox, target.key.TaskID, target.directory, *target.identity, target.key.Generation.OwnerSession, target.key.Generation.CreateSequence, answer)
 	if err != nil {
 		m.warnAnswerUnstored(target, err)
+		if errors.Is(err, ErrAnswerUnrecordable) {
+			return confirmed, true, nil
+		}
 		return api.DeleteDeadResponse{}, false, ErrManagerNotReady
 	}
-	return confirmed, unrecorded, nil
+	return confirmed, false, nil
 }
 
 // deleteAnswerLocked reads the confirmed answer of a task without recording

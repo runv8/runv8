@@ -6,12 +6,14 @@ import (
 	"strings"
 
 	"github.com/runv8/runv8/internal/api"
+	"github.com/runv8/runv8/internal/criruntime"
 	"github.com/runv8/runv8/internal/dedicatedjournal"
 )
 
 // The names the program itself gives what it makes directly in its runtime
-// directory. A configured file under a name its layout uses would be
-// overwritten, removed or taken for something else, so parseArgs refuses it.
+// directory. A configured file under one of them could be overwritten, removed or
+// taken for something else, by this Manager or by the next one that uses the
+// directory, so it is refused (reservedRuntimeName).
 const (
 	managerRuntimeWriterLockName  = "manager-writer.lock"
 	placementSocketStageName      = ".placement-sock"
@@ -31,11 +33,19 @@ const (
 // prestartDirectories are the runtime directories the units' prestart writes in.
 var prestartDirectories = []string{defaultRuntimeDir, api.DedicatedRuntimeDir}
 
-// policyFiles are the policy files no Manager's --log may name: the installed
-// one, what a unit's prestart puts in its runtime directory and the file it
-// stages that as, a Gateway's placement Manager's, and the Manager's own.
-func policyFiles(o managerOptions) []string {
-	files := []string{installedPolicyPath}
+// configuredPaths are the configured and the installed paths that no Manager's
+// --log may be at, above or below: its own socket, CRI-O's exits directory and the
+// policy files, which are the installed one, what a unit's prestart puts in its
+// runtime directory and the file it stages that as, a Gateway's placement
+// Manager's, one beside the socket and the Manager's own.
+func configuredPaths(o managerOptions) []string {
+	files := []string{o.managerSocket, installedPolicyPath}
+	if o.crioExitsDir != "" {
+		files = append(files, o.crioExitsDir)
+	}
+	if directory := filepath.Dir(o.managerSocket); directory != o.runtimeDir {
+		files = append(files, filepath.Join(directory, prestartPolicyName))
+	}
 	for _, directory := range prestartDirectories {
 		files = append(files, filepath.Join(directory, prestartPolicyName), filepath.Join(directory, prestartStagingName))
 	}
@@ -64,67 +74,34 @@ func prestartReplaces(path string, policy bool) bool {
 // dumpStagingName is the name a dump is written under before it takes its own.
 func dumpStagingName(name string) string { return "." + name + ".tmp" }
 
-// runtimeLayout is how a Manager runs, which decides what it makes in its
-// runtime directory.
-type runtimeLayout uint8
-
-const (
-	layoutSingle runtimeLayout = 1 << iota
-	layoutDedicated
-	layoutPlacement
-	layoutGateway
-)
-
-const (
-	layoutsRunningHosts = layoutSingle | layoutDedicated | layoutGateway
-	layoutsAll          = layoutsRunningHosts | layoutPlacement
-)
-
-// reservedRuntimeNames lists, for each name, the layouts that use it.
-var reservedRuntimeNames = map[string]runtimeLayout{
-	managerRuntimeWriterLockName:      layoutsAll,
-	placementSocketStageName:          layoutPlacement,
-	placementSocketPinName:            layoutPlacement,
-	dumpBlockersName:                  layoutsRunningHosts,
-	dumpStagingName(dumpBlockersName): layoutsRunningHosts,
-	dumpRowsName:                      layoutsRunningHosts,
-	dumpStagingName(dumpRowsName):     layoutsRunningHosts,
-	dumpRowNamesName:                  layoutsRunningHosts,
-	dumpStagingName(dumpRowNamesName): layoutsRunningHosts,
-	dedicatedjournal.Directory:        layoutSingle | layoutDedicated,
-	"hosts":                           layoutsRunningHosts,
-	// A Gateway's task sockets are made below the placement Manager's directory.
-	"task-services":   layoutSingle | layoutDedicated | layoutPlacement,
-	"assignments":     layoutPlacement,
-	"activation.sock": layoutGateway,
+// reservedRuntimeNames are the names that some layout, or the support for some
+// container runtime, uses in a runtime directory.
+var reservedRuntimeNames = []string{
+	managerRuntimeWriterLockName,
+	placementSocketStageName,
+	placementSocketPinName,
+	dumpBlockersName, dumpStagingName(dumpBlockersName),
+	dumpRowsName, dumpStagingName(dumpRowsName),
+	dumpRowNamesName, dumpStagingName(dumpRowNamesName),
+	dedicatedjournal.Directory,
+	"hosts",
+	"task-services",
+	"assignments",
+	"activation.sock",
+	criruntime.MarkerDirectory,
 }
 
-func (o managerOptions) layout() runtimeLayout {
-	switch {
-	case o.placement:
-		return layoutPlacement
-	case o.gateway:
-		return layoutGateway
-	case o.dedicated:
-		return layoutDedicated
-	}
-	return layoutSingle
-}
+// clearedDirectories are the directories that a start empties of what an earlier
+// Manager left. Together with the journal they are all that runv8 makes in a
+// runtime directory; 0.1.0 and 0.1.1 made no others.
+var clearedDirectories = []string{"assignments", criruntime.MarkerDirectory, "hosts", "task-services"}
 
-// reserves reports whether the Manager of o uses name in its runtime directory:
-// a name of its layout, or one it keeps for its container runtime. A Gateway
-// keeps none there: what it leaves for the runtime is below the placement
-// Manager's directory.
-func (o managerOptions) reserves(name string) bool {
-	return reservedRuntimeName(name, o.layout()) || !o.gateway && slices.Contains(o.keptNames, name)
-}
-
-// reservedRuntimeName reports whether any of the layouts in layout uses name.
-func reservedRuntimeName(name string, layout runtimeLayout) bool {
-	if reservedRuntimeNames[name]&layout != 0 {
-		return true
-	}
+// reservedRuntimeName reports whether runv8 uses name in a runtime directory.
+// One layout can follow another in the same directory, so it does not matter
+// which of them uses it.
+func reservedRuntimeName(name string) bool {
 	// A pin is staged under the prefix and 16 random bytes in hex.
 	nonce, staged := strings.CutPrefix(name, placementSocketPinStagePrefix)
-	return layout&layoutPlacement != 0 && staged && len(nonce) == 32 && strings.Trim(nonce, "0123456789abcdef") == ""
+	return slices.Contains(reservedRuntimeNames, name) ||
+		staged && len(nonce) == 32 && strings.Trim(nonce, "0123456789abcdef") == ""
 }

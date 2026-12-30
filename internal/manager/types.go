@@ -297,10 +297,9 @@ type Dependencies struct {
 	// Gateway's records and returns the answer that stands: the first one
 	// written for the task, else answer. ownerSession and sequence are those of
 	// the task's Create; nothing is written unless the task is the latest one
-	// the assignment made from the bundle. The bool reports an answer that a
-	// delete launcher may still ask for and which no record there can hold. Nil
-	// for a Manager without a Gateway.
-	ConfirmGatewayDelete func(sandboxID, taskID, bundleDir string, identity api.BundleIdentity, ownerSession string, sequence uint64, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, bool, error)
+	// the assignment made from the bundle. With ErrAnswerUnrecordable answer
+	// stands as well. Nil for a Manager without a Gateway.
+	ConfirmGatewayDelete func(sandboxID, taskID, bundleDir string, identity api.BundleIdentity, ownerSession string, sequence uint64, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, error)
 }
 
 // GatewayAssignments checks the current slot, and keeps for its assignment what

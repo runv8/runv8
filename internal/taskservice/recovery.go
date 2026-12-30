@@ -233,7 +233,7 @@ func bootstrapLaunchWithin(ctx context.Context, timeout time.Duration, route lau
 			}
 			return bootstrapEnsureTaskService(wait, managerSocket, sandboxID, validatedBundle, parsed.debug, route.placement, "", "", nil, &sent)
 		}
-		if err := validateAssignmentSocket(runtimeDir, assignment); err != nil {
+		if _, err := validateAssignmentSocket(runtimeDir, assignment); err != nil {
 			return api.BootstrapEnsureTaskServiceResponse{}, err
 		}
 		identity := socketIdentity{device: assignment.SocketDev, inode: assignment.SocketIno}
@@ -320,10 +320,10 @@ func bootstrapLaunchWithin(ctx context.Context, timeout time.Duration, route lau
 		if current != assignment {
 			return result, launchError("publish_failed", errors.New("sandbox assignment changed"))
 		}
-		if err := validateAssignmentSocket(runtimeDir, assignment); err != nil {
+		gatewayID, err := validateAssignmentSocket(runtimeDir, assignment)
+		if err != nil {
 			return result, launchError("publish_failed", err)
 		}
-		gatewayID := strings.TrimPrefix(filepath.Base(filepath.Dir(assignment.SocketPath)), "runv8-gw-")
 		if err := placement.VerifyGatewayInvocation(ctx, gatewayID, assignment.GatewayGeneration); err != nil {
 			return result, launchError("publish_failed", fmt.Errorf("verify gateway invocation: %w", err))
 		}
@@ -363,7 +363,7 @@ func bootstrapLaunchWithin(ctx context.Context, timeout time.Duration, route lau
 		if err := placement.VerifyGatewayInvocation(ctx, gatewayID, assignment.GatewayGeneration); err != nil {
 			return result, launchError("publish_failed", fmt.Errorf("recheck gateway invocation: %w", err))
 		}
-		if err := validateAssignmentSocket(runtimeDir, assignment); err != nil {
+		if _, err := validateAssignmentSocket(runtimeDir, assignment); err != nil {
 			return result, launchError("publish_failed", err)
 		}
 		if err := verifyBootstrapSocket(address, socketIdentity{device: response.SocketDev, inode: response.SocketIno}); err != nil {
@@ -908,17 +908,18 @@ func validateSocketDirectory(runtimeDir, path string) error {
 	return unix.Close(fd)
 }
 
-func validateAssignmentSocket(runtimeDir string, assignment placement.SandboxAssignment) error {
+// validateAssignmentSocket checks that the assignment's socket is still the one
+// it was made with, and names its Gateway instance.
+func validateAssignmentSocket(runtimeDir string, assignment placement.SandboxAssignment) (instance string, err error) {
+	instance, _, err = assignment.Gateway(runtimeDir)
+	if err != nil {
+		return "", err
+	}
 	root := filepath.Dir(assignment.SocketPath)
-	name := filepath.Base(root)
-	const prefix = "runv8-gw-"
-	if filepath.Dir(root) != filepath.Dir(filepath.Clean(runtimeDir)) || !strings.HasPrefix(name, prefix) || validateSandboxID(strings.TrimPrefix(name, prefix)) != nil || assignment.SocketPath != filepath.Join(root, "manager.sock") {
-		return errors.New("assignment socket is not in a sibling gateway runtime")
-	}
 	if err := validateSocketDirectory(root, root); err != nil {
-		return err
+		return "", err
 	}
-	return verifyBootstrapSocket(assignment.SocketPath, socketIdentity{device: assignment.SocketDev, inode: assignment.SocketIno})
+	return instance, verifyBootstrapSocket(assignment.SocketPath, socketIdentity{device: assignment.SocketDev, inode: assignment.SocketIno})
 }
 
 func lstatSocket(path string) (socketIdentity, error) {
@@ -1213,6 +1214,7 @@ func DeleteLaunch(ctx context.Context, args []string, directory string) (*taskap
 // answers still fail closed.
 func deleteDeadDuringRestart(ctx context.Context, route launcherRoute, request api.DeleteDeadRequest) (api.DeleteDeadResponse, error) {
 	runtimeDir, socket := route.runtimeDir, route.managerSocket
+	recorded := recordedTask{runtimeDir: runtimeDir, key: taskClaimKey(request)}
 	var lastFailure error
 	for {
 		var response api.DeleteDeadResponse
@@ -1232,7 +1234,7 @@ func deleteDeadDuringRestart(ctx context.Context, route launcherRoute, request a
 		attempt := request
 		attempt.GatewayAssignmentID, attempt.GatewayGeneration = "", ""
 		if route.placement {
-			answer, done, err := placedDelete(ctx, runtimeDir, request)
+			answer, done, err := placedDelete(ctx, request, &recorded)
 			if errors.Is(err, errPlacedRetry) {
 				retry = launchError("manager_unreachable", err)
 			} else {
@@ -1246,19 +1248,13 @@ func deleteDeadDuringRestart(ctx context.Context, route launcherRoute, request a
 			response, retry, refused = managerDelete(ctx, runtimeDir, socket, attempt)
 		}
 		if retry == nil && route.placement {
-			// A Gateway forgets a task once its result is recorded, and the
-			// placement Manager answers for one that has stopped without reading
-			// the result: it can have been recorded since the look above. Nor does
-			// a Manager that cannot be asked take away what is recorded.
-			claim, err := placement.LoadTaskClaim(filepath.Join(runtimeDir, "assignments"), runtimeDir, taskClaimKey(request))
-			if err == nil {
-				var answer api.DeleteDeadResponse
-				var recorded bool
-				if answer, recorded, err = recordedDelete(runtimeDir, claim); recorded {
-					return answer, nil
-				}
+			// The result can have been recorded since the look above, and stands
+			// before whatever was answered, or not, meanwhile.
+			answer, done, err := recorded.result()
+			if done {
+				return answer, nil
 			}
-			if err != nil && !placement.NotTaskRecord(err) {
+			if err != nil {
 				retry = launchError("manager_unreachable", err)
 			}
 		}
@@ -1310,34 +1306,28 @@ var errPlacedRetry = errors.New("recorded delete result not readable")
 // placedDelete is one attempt of a delete under placement, before the placement
 // Manager is asked. A confirmed result already recorded for the task is the
 // answer. Otherwise the task's own Gateway is asked, when the sandbox's current
-// assignment is the one that holds the task's claim (or no claim says
-// otherwise), and only an answer from it ends the attempt: a socket that cannot
-// be validated or reached, and an UNAVAILABLE answer, leave the attempt to the
-// placement Manager. Any other refusal by the Gateway is the answer, unless a
-// second look finds a recorded result.
-func placedDelete(ctx context.Context, runtimeDir string, request api.DeleteDeadRequest) (api.DeleteDeadResponse, bool, error) {
+// assignment is the task's, and only an answer from it ends the attempt: a
+// socket that cannot be validated or reached, and an UNAVAILABLE answer, leave
+// the attempt to the placement Manager. Any other refusal by the Gateway is the
+// answer, unless a second look finds a recorded result.
+func placedDelete(ctx context.Context, request api.DeleteDeadRequest, recorded *recordedTask) (api.DeleteDeadResponse, bool, error) {
+	if answer, done, err := recorded.result(); done || err != nil {
+		return answer, done, err
+	}
 	var response api.DeleteDeadResponse
-	assignmentsDir := filepath.Join(runtimeDir, "assignments")
-	claim, claimErr := placement.LoadTaskClaim(assignmentsDir, runtimeDir, taskClaimKey(request))
-	if claimErr == nil {
-		if answer, recorded, err := recordedDelete(runtimeDir, claim); recorded || err != nil {
-			return answer, recorded, err
-		}
-	} else if !placement.NotTaskRecord(claimErr) {
+	runtimeDir := recorded.runtimeDir
+	assignment, err := placement.LoadSandboxAssignment(filepath.Join(runtimeDir, "assignments"), runtimeDir, request.SandboxID)
+	if err != nil || !recorded.madeUnder(assignment) {
 		return response, false, nil
 	}
-	assignment, err := placement.LoadSandboxAssignment(assignmentsDir, runtimeDir, request.SandboxID)
-	if err != nil || claimErr == nil && claim.Assignment != assignment {
-		return response, false, nil
-	}
-	if validateAssignmentSocket(runtimeDir, assignment) != nil {
+	if _, err := validateAssignmentSocket(runtimeDir, assignment); err != nil {
 		return response, false, nil
 	}
 	conn, err := dialManager(ctx, assignment.SocketPath)
 	if err != nil {
 		return response, false, nil
 	}
-	if validateAssignmentSocket(runtimeDir, assignment) != nil {
+	if _, err := validateAssignmentSocket(runtimeDir, assignment); err != nil {
 		conn.Close()
 		return response, false, nil
 	}
@@ -1362,12 +1352,40 @@ func taskClaimKey(request api.DeleteDeadRequest) placement.TaskClaimKey {
 	}}
 }
 
-// recordedDelete is the result recorded for the Delete of claim's task, if
-// there is one; a file which is not a result counts as none. On errPlacedRetry
-// one may be there that cannot be read now: the first one written stands, so
-// nothing else may answer before it is read.
-func recordedDelete(runtimeDir string, claim placement.TaskClaim) (api.DeleteDeadResponse, bool, error) {
-	result, err := placement.LoadTaskDeleteResult(filepath.Join(runtimeDir, "assignments"), runtimeDir, claim)
+// recordedTask is what the records say of the task a delete launcher is for. The
+// first assignment it sees is the task's to the end: the one the task's claim
+// names, or without a claim the sandbox's current one. When the sandbox has been
+// assigned anew since, the same bundle can have been claimed again, for another
+// task.
+type recordedTask struct {
+	runtimeDir string
+	key        placement.TaskClaimKey
+	assignment placement.SandboxAssignment // zero until one is seen
+}
+
+// madeUnder reports whether assignment is the task's; the first one it is asked
+// about is.
+func (t *recordedTask) madeUnder(assignment placement.SandboxAssignment) bool {
+	if t.assignment == (placement.SandboxAssignment{}) {
+		t.assignment = assignment
+	}
+	return t.assignment == assignment
+}
+
+// result is the result recorded for the Delete of the task, if there is one; a
+// file which is not a record counts as none. On errPlacedRetry one may be there
+// that cannot be read now: the first one written stands, so nothing else may
+// answer before it is read.
+func (t *recordedTask) result() (api.DeleteDeadResponse, bool, error) {
+	assignmentsDir := filepath.Join(t.runtimeDir, "assignments")
+	var result placement.TaskDeleteResult
+	claim, err := placement.LoadTaskClaim(assignmentsDir, t.runtimeDir, t.key)
+	if err == nil {
+		if !t.madeUnder(claim.Assignment) {
+			return api.DeleteDeadResponse{}, false, nil
+		}
+		result, err = placement.LoadTaskDeleteResult(assignmentsDir, t.runtimeDir, claim)
+	}
 	switch {
 	case err == nil:
 		return api.DeleteDeadResponse{
