@@ -87,7 +87,7 @@ impl HostCounters {
                 CompletedInvoke::Ok => &self.completed,
                 CompletedInvoke::Exception | CompletedInvoke::InvalidJson => &self.exception,
                 CompletedInvoke::SyntaxError => &self.syntax_error,
-                CompletedInvoke::Limit => &self.limit,
+                CompletedInvoke::Limit | CompletedInvoke::OutOfMemory => &self.limit,
             },
             InvokeEvent::TimedOut { .. } => &self.timed_out,
             InvokeEvent::Killed { .. } => &self.killed,
@@ -169,6 +169,8 @@ pub(super) enum CompletedInvoke {
     InvalidJson,
     SyntaxError,
     Limit,
+    /// The Host could not get memory for the result: told apart from the limits on its size.
+    OutOfMemory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -874,6 +876,7 @@ impl CompletedInvoke {
             Self::InvalidJson => ("exception", "failed", "invalid_json"),
             Self::SyntaxError => ("syntax_error", "failed", ""),
             Self::Limit => ("limit", "failed", ""),
+            Self::OutOfMemory => ("limit", "failed", "out_of_memory"),
         }
     }
 }

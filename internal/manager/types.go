@@ -43,6 +43,7 @@ var (
 	ErrInvokeJSException           = api.ErrInvokeJSException
 	ErrInvokeInvalidResult         = api.ErrInvokeInvalidResult
 	ErrInvokeResultTooLarge        = api.ErrInvokeResultTooLarge
+	ErrInvokeOutOfMemory           = api.ErrInvokeOutOfMemory
 	ErrInvokeUnsupportedImport     = api.ErrInvokeUnsupportedImport
 
 	// Explicit admission rejections.

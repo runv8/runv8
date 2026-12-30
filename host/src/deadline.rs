@@ -75,6 +75,18 @@ impl DeadlineToken {
         DeadlineRegistry::global().require_entry(self);
     }
 
+    /// Whether the run this token watches has been told to stop, or is past its time. It is
+    /// the Host's own record, set before V8 is told: what V8 still says of a termination after
+    /// it has unwound depends on the `TryCatch`es around it.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0.outcome.load(Ordering::Acquire) != ACTIVE || Instant::now() >= self.0.deadline
+    }
+
+    /// When the run's time is up.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.0.deadline
+    }
+
     pub fn key(&self) -> &TaskKey {
         &self.0.key
     }
@@ -261,9 +273,12 @@ impl Default for ExecutionStartGate {
 struct RegistryState {
     next_id: u64,
     active: HashMap<TaskKey, Arc<Execution>>,
-    /// When the watchdog's present sleep ends by itself; None: it sleeps until
+    /// When the watchdog's present sleep is set to end; None: it sleeps until
     /// woken. No execution it watches is due before this, so only one that
-    /// becomes watched with an earlier deadline has to wake it.
+    /// becomes watched with an earlier deadline has to wake it. The thread can
+    /// wake later, by as long as the system kept it from running, also between
+    /// working out the time left and going to sleep. JavaScript runs on until
+    /// then, but `finish` makes no success of what ended past its deadline.
     watchdog_until: Option<Instant>,
 }
 

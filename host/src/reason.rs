@@ -5,8 +5,11 @@
 //! copying more of a string than the line holds. V8's `Message::get` gives the text of a throw,
 //! but first joins all of it into one piece, as long as the task made it.
 
-use std::time::Instant;
+use std::cell::Cell;
+use std::ffi::c_void;
 
+use crate::deadline::DeadlineToken;
+use crate::diag_log::Emitter;
 use crate::module::{self, LoadFailure};
 use crate::worker::{MAX_CONSOLE_RECORD_BYTES, push_bounded};
 
@@ -22,64 +25,168 @@ const CUT: &str = "\u{2026}";
 /// A thrown value, and what V8 noted of the throw.
 pub(crate) type Caught<'s> = (v8::Local<'s, v8::Value>, Option<v8::Local<'s, v8::Message>>);
 
-/// The line for a failure that the Host has its own words for.
-pub(crate) fn fixed(headline: &str, why: &str) -> String {
+/// How far past the isolate's heap limit V8 may go while a line is written. A module of 1 MiB of
+/// line breaks takes about 8 MiB of line table, the largest there can be; the most measured for
+/// writing a line, under the conditions tried, was 8.4 MiB. The rest is margin.
+const ROOM: usize = 16 << 20;
+
+/// What writing a line needs of its isolate.
+#[derive(Clone, Copy)]
+pub(crate) struct Room<'a> {
+    /// Zero until writing has raised the heap limit, then the limit the isolate started with.
+    pub(crate) first_heap_limit: &'a Cell<usize>,
+    /// Told each time V8 asks and there is no more room to give.
+    pub(crate) diagnostics: Option<&'a Emitter>,
+}
+
+fn started(headline: &str, why: &str) -> String {
     format!("[runv8] {headline}: {why}")
 }
 
+/// The line for a failure that the Host has its own words for. None once the run has been
+/// stopped.
+pub(crate) fn fixed(run: &DeadlineToken, headline: &str, why: &str) -> Option<String> {
+    (!run.is_stopped()).then(|| started(headline, why))
+}
+
 /// The line for what was thrown, no longer than one console record. None without something
-/// thrown, or past the call's deadline.
+/// thrown, or once the run has been stopped.
 pub(crate) fn thrown<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    deadline: Instant,
+    room: Room<'_>,
+    run: &DeadlineToken,
     headline: &str,
     caught: Option<Caught<'s>>,
 ) -> Option<String> {
     let (value, message) = caught?;
-    if Instant::now() >= deadline {
+    if run.is_stopped() {
         return None;
     }
+    Some(with_room(scope, room, |scope| {
+        written(scope, headline, value, message, "")
+    }))
+}
+
+/// `source` goes before the place, and only with one.
+fn written<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    headline: &str,
+    value: v8::Local<'s, v8::Value>,
+    message: Option<v8::Local<'s, v8::Message>>,
+    source: &str,
+) -> String {
     let place = message
         .and_then(|message| place(scope, message))
         .map_or_else(String::new, |(line, column)| {
-            format!(" (line {line}, column {column})")
+            format!("{source} (line {line}, column {column})")
         });
-    let mut line = fixed(headline, "");
+    let mut line = started(headline, "");
     let limit = MAX_CONSOLE_RECORD_BYTES - place.len();
     describe(scope, value, &mut line, limit);
     line.push_str(&place);
-    Some(line)
+    line
 }
 
-/// The line for a module that did not load. `caught` is what the caller's `TryCatch` holds.
+/// Runs `write`, which only reads what was thrown, with `ROOM` more heap if V8 asks for it.
+///
+/// To say where in the module something was thrown V8 works out the source positions of the
+/// function and builds a table of the module's line ends, eight bytes a line;
+/// `create_message` turns the frames an error kept into objects. The task did not ask for any
+/// of that, and V8 ends the process when the heap cannot take it. Positions and line ends are
+/// only worked out for the module's own text (`place`), which bounds what they take. The limit
+/// is put back afterwards, or as near as what the task holds allows, and `put_limit_back` tries
+/// again as each later call starts.
+fn with_room<'s, 'i, T>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    room: Room<'_>,
+    write: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> T,
+) -> T {
+    allow_room(scope, &room);
+    let written = write(scope);
+    end_room(scope, &room);
+    written
+}
+
+/// Lowers a heap limit that `with_room` raised and could not put back, as far as what the task
+/// holds now allows. An isolate whose limit was never raised is not touched.
+pub(crate) fn put_limit_back(isolate: &mut v8::Isolate, room: Room<'_>) {
+    if room.first_heap_limit.get() != 0 {
+        allow_room(isolate, &room);
+        end_room(isolate, &room);
+    }
+}
+
+/// `room` has to stay where it is until `end_room`.
+fn allow_room(isolate: &mut v8::Isolate, room: &Room<'_>) {
+    isolate.add_near_heap_limit_callback(more_room, std::ptr::from_ref(room).cast_mut().cast());
+}
+
+/// V8 takes a callback's limit off only as it removes the callback: to the first limit, or a
+/// quarter above what is held if that is more, and never up. Zero leaves the limit as it is.
+fn end_room(isolate: &mut v8::Isolate, room: &Room<'_>) {
+    isolate.remove_near_heap_limit_callback(more_room, room.first_heap_limit.get());
+}
+
+/// Counted from the isolate's first limit, not the current one: however often it is called for,
+/// the limit goes no further.
+unsafe extern "C" fn more_room(
+    data: *mut c_void,
+    current_heap_limit: usize,
+    initial_heap_limit: usize,
+) -> usize {
+    // SAFETY: the callback is added and removed while the `Room` that `allow_room` was given is
+    // borrowed. V8 calls it on the thread that holds the isolate, from within what that thread
+    // is asking of V8, so nothing else uses the cell meanwhile.
+    let room = unsafe { &*data.cast::<Room<'_>>() };
+    room.first_heap_limit.set(initial_heap_limit);
+    let limit = initial_heap_limit.saturating_add(ROOM);
+    if current_heap_limit < limit {
+        return limit;
+    }
+    // Nothing more to give. V8 may still free enough and go on, and so record this again; nor
+    // does it always ask once more before it ends the process.
+    if let Some(diagnostics) = room.diagnostics {
+        diagnostics.heap_limit_reached();
+    }
+    current_heap_limit
+}
+
+/// The line for a module that did not load. `caught` is what the caller's `TryCatch` holds. None
+/// once the run has been stopped.
 pub(crate) fn not_loaded<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    deadline: Instant,
+    room: Room<'_>,
+    run: &DeadlineToken,
     failure: LoadFailure<'s>,
     caught: Option<Caught<'s>>,
 ) -> Option<String> {
+    if run.is_stopped() {
+        return None;
+    }
     let caught = match failure {
         LoadFailure::Thrown => caught,
-        // The evaluation caught this itself, so no `TryCatch` has a message of it: V8 makes
-        // one from where the value, if it is an error, was made.
+        // The evaluation caught this itself, so no `TryCatch` has a message of it. V8 makes
+        // one from the place the value carries, for an error usually where it was made, which
+        // need not be where it was thrown: the line says that it is the exception's.
         LoadFailure::Rejected(value) => {
-            Some((value, Some(v8::Exception::create_message(scope, value))))
+            return Some(with_room(scope, room, |scope| {
+                let message = v8::Exception::create_message(scope, value);
+                let source = " [location from exception]";
+                written(scope, NOT_LOADED, value, Some(message), source)
+            }));
         }
-        LoadFailure::Unsupported(why) => return Some(fixed(NOT_LOADED, why)),
+        LoadFailure::Unsupported(why) => return Some(started(NOT_LOADED, why)),
         LoadFailure::Internal => return None,
     };
-    thrown(scope, deadline, NOT_LOADED, caught)
+    thrown(scope, room, run, NOT_LOADED, caught)
 }
 
-/// Where in the module V8 says the value was thrown, or an error thrown while the module loaded
-/// was made, counted from 1. Nothing is said of a place elsewhere: in text given to `eval` or
-/// `JSON.parse`, or in no script at all. Text for `eval` that names itself as the module is named
-/// is not told apart from it.
-///
-/// V8 makes a table of the script's line ends for this, and `create_message` reads all the frames
-/// the error kept. That is memory the Host asks for, without a bound of ours, on a throw whose
-/// `stack` the task may never have read: a heap that is all but full can run out here. It is
-/// accepted because reading a `stack` can take as much, and because the text of a module is short.
+/// The place in the module that `message` holds, counted from 1: for what a call threw, where
+/// it was thrown; for a module that did not load, the place the exception carries. Nothing is
+/// said of a place elsewhere: in text given to `eval` or `JSON.parse`, or in no script at all.
+/// No text given to `eval` passes for the module (`module::RESOURCE_NAME`). The name is
+/// compared before the line is asked for: asking is what makes V8 work out positions and line
+/// ends.
 fn place<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     message: v8::Local<'s, v8::Message>,

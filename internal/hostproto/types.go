@@ -393,7 +393,7 @@ var methodErrorCodes = map[Method][]string{
 	MethodInitialize: {"unknown_task", "task_busy", "task_terminating", "task_already_initialized", "invalid_heap_size", "too_large",
 		"js_exception", "invalid_module", "unsupported_async", "unsupported_import", "task_killed"},
 	MethodInvoke: {"unknown_task", "task_busy", "task_terminating", "task_not_initialized", "queue_deadline_exceeded",
-		"js_exception", "invalid_json", "too_large", "unsupported_async", "unsupported_import", "task_killed"},
+		"js_exception", "invalid_json", "too_large", "out_of_memory", "unsupported_async", "unsupported_import", "task_killed"},
 	MethodEnd:    {"unknown_task", "task_busy"},
 	MethodForget: {"unknown_task", "task_busy"},
 	MethodStats:  {"unknown_task", "task_busy", "task_terminating", "task_not_initialized", "stats_unavailable"},

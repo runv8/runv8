@@ -106,6 +106,8 @@ pub enum EngineError {
     InvalidJson,
     #[error("value is too large")]
     TooLarge,
+    #[error("out of memory for a value")]
+    OutOfMemory,
     #[error("execution deadline exceeded")]
     DeadlineExceeded,
     #[error("invoke expired before V8 entry")]

@@ -104,12 +104,12 @@ type invokeDecoded struct {
 // applyInvokeResultLocked writes an Invoke's result into its correlation (the
 // Answers table). ok completes it. A failure that carries the task's receipt
 // (deadline_exceeded, task_killed) is the task's end: the receipt is received
-// and its commit settles the correlation. A failure without one, and an
-// Invoke never written that the receipt held does not name, retire it: the
-// Host ran nothing of it. A failed
-// stream, the client's close, and any other answer leave its outcome
-// unknown; a failed stream with the gate open, and an answer outside the
-// table, are a doubt about the Host.
+// and its commit settles the correlation. An invokeAnswerFailed response
+// retires the correlation without reporting the task's end. An unwritten Invoke
+// also retires it if the receipt held does not name that Invoke. A failed
+// stream, the client's close, and any other answer leave its outcome unknown; a
+// failed stream with the gate open, and an answer outside the table, are a
+// doubt about the Host.
 func (m *Manager) applyInvokeResultLocked(task *taskRecord, life *hostLife, sequence uint64, result hostpool.CallResult, answered invokeDecoded) invokeOutcome {
 	index := invokeCorrelationIndex(task, sequence)
 	unknown := func(cause error) invokeOutcome {
@@ -204,13 +204,12 @@ func (m *Manager) applyInvokeResultLocked(task *taskRecord, life *hostLife, sequ
 	return invokeOutcome{output: json.RawMessage(invoked.OutputJSON)}
 }
 
-// invokeAnswerFailed reports the Invoke failures that carry no receipt and
-// left the task as it was: the Host ran nothing of the call, or ran it and
-// failed it.
+// invokeAnswerFailed identifies the nonterminal failures the Manager accepts
+// without a receipt. The Invoke may have run and changed what the task holds.
 func invokeAnswerFailed(code string) bool {
 	switch code {
 	case "worker_busy", "task_busy", "task_terminating", "queue_deadline_exceeded", "js_exception", "invalid_json",
-		"too_large", "unsupported_async", "unsupported_import":
+		"too_large", "out_of_memory", "unsupported_async", "unsupported_import":
 		return true
 	}
 	return false
