@@ -43,5 +43,5 @@ type RSSSample struct {
 // implementations must not reenter Manager methods or wait for another
 // operation to acquire its lock.
 type RSSSampler interface {
-	SampleHostRSS(ctx context.Context, identity supervisor.ProcessIdentity) (RSSSample, error)
+	SampleHostRSS(ctx context.Context, group string, identity supervisor.ProcessIdentity) (RSSSample, error)
 }

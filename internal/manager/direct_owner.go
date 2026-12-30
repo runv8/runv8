@@ -24,10 +24,11 @@ import (
 var directLogLimits = logbuf.Limits{Lines: 256, Bytes: 256 << 10}
 
 // The number of requests of each concurrency class (api.CallKindForMethod) one
-// endpoint runs at a time.
+// endpoint runs at a time. A Wait takes no slot: it runs until its task ends,
+// and the task service runs one for each task that something waits on, so a
+// limit would keep the exit of one task from being seen while others run.
 const (
 	directWorkSlots     = 8
-	directWaitSlots     = 64
 	directControlSlots  = 8
 	directSnapshotSlots = 1
 )
@@ -39,10 +40,11 @@ const (
 //
 // A request runs on the session's context, with the caller's cancellation
 // forwarded to it; the caller's deadline travels only in the request fields
-// that carry one. A caller that ends returns at once; its request keeps its
-// class slot and is joined until the Manager returns. Closing or revoking the
-// endpoint refuses new requests with net.ErrClosed; expiry of the Manager's
-// capability does not.
+// that carry one. A caller that ends returns at once, its request keeping its
+// class slot and joined until the Manager returns; only a Wait without a
+// deadline returns what the Manager does, also when it is the endpoint that
+// ends. Closing or revoking the endpoint refuses new requests with
+// net.ErrClosed; expiry of the Manager's capability does not.
 type DirectOwner struct {
 	server *IPCServer
 	// id numbers the endpoint among the server's connections and requests
@@ -53,7 +55,7 @@ type DirectOwner struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	work, wait, control, snapshot chan struct{}
+	work, control, snapshot chan struct{}
 
 	// registered is closed when the registration request has returned;
 	// drained when the endpoint is closed and no request runs; done when it has
@@ -133,8 +135,8 @@ func (s *IPCServer) newDirectOwner(ctx context.Context, sandboxID string) (*Dire
 	h := &DirectOwner{
 		server: s, id: s.nextConnID.Add(1), peer: launchsvc.PeerIdentity{UID: euid, PID: pid, StartTimeTicks: start},
 		lease: newRPCLease(), ctx: session, cancel: cancel,
-		work: make(chan struct{}, directWorkSlots), wait: make(chan struct{}, directWaitSlots),
-		control: make(chan struct{}, directControlSlots), snapshot: make(chan struct{}, directSnapshotSlots),
+		work: make(chan struct{}, directWorkSlots), control: make(chan struct{}, directControlSlots),
+		snapshot:   make(chan struct{}, directSnapshotSlots),
 		registered: make(chan struct{}), drained: make(chan struct{}), done: make(chan struct{}),
 		sandbox: sandboxID, inflight: 1, logs: logbuf.New[api.TaskKey](directLogLimits),
 	}
@@ -249,9 +251,10 @@ func registerDirect[Registration any](ctx context.Context, s *IPCServer, sandbox
 }
 
 // directCall runs one request on the endpoint. It waits for the method's
-// class slot (a snapshot call not marked to wait is refused busy instead),
-// checks the caller again, and runs the owner call on its own goroutine. The
-// slot is released, and a Stop or refused Create recorded as dispatched,
+// class slot, if its class has slots (a snapshot call not marked to wait is
+// refused busy instead), checks the caller again, and runs the owner call on
+// its own goroutine. The slot is released, and a Stop or refused Create
+// recorded as dispatched,
 // before the answer is handed to the caller; the answer is handed before a
 // contact report's reply lease is released.
 func directCall[Result any](h *DirectOwner, ctx context.Context, method string, run func(context.Context, ownerEndpoint) (Result, error)) directCallResult[Result] {
@@ -269,11 +272,19 @@ func directCallRetained[Result any](h *DirectOwner, ctx context.Context, method 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	slots := h.slots(api.CallKindForMethod(method))
-	if slots == nil {
+	kind := api.CallKindForMethod(method)
+	slots := h.slots(kind)
+	// Only a Wait runs without a slot: any other method without one, an
+	// unknown method among them, is refused.
+	if slots == nil && kind != api.CallWait {
 		return directCallResult[Result]{value: zero, err: api.ErrProtocol}
 	}
-	if slots == h.snapshot && !api.WaitsForSnapshotSlot(ctx) {
+	release := func() {
+		if slots != nil {
+			<-slots
+		}
+	}
+	if kind == api.CallSnapshot && !api.WaitsForSnapshotSlot(ctx) {
 		if err := ctx.Err(); err != nil {
 			return directCallResult[Result]{value: zero, err: err}
 		}
@@ -285,7 +296,7 @@ func directCallRetained[Result any](h *DirectOwner, ctx context.Context, method 
 		default:
 			return directCallResult[Result]{value: zero, err: api.ErrResourceExhausted}
 		}
-	} else {
+	} else if slots != nil {
 		select {
 		case slots <- struct{}{}:
 		case <-ctx.Done():
@@ -296,12 +307,12 @@ func directCallRetained[Result any](h *DirectOwner, ctx context.Context, method 
 	}
 	// The caller may have ended while it waited for the slot.
 	if err := callerEnded(ctx); err != nil {
-		<-slots
+		release()
 		return directCallResult[Result]{value: zero, err: err}
 	}
 	seq, ok := h.admit()
 	if !ok {
-		<-slots
+		release()
 		return directCallResult[Result]{value: zero, err: net.ErrClosed}
 	}
 	dispatched = true
@@ -350,7 +361,7 @@ func directCallRetained[Result any](h *DirectOwner, ctx context.Context, method 
 			h.server.manager.rpcStage(callCtx, "dispatched")
 		}
 		h.server.manager.logRPCDone(callCtx, err, started)
-		<-slots
+		release()
 		cancelled := errors.Is(err, context.Canceled) && callCtx.Err() != nil
 		result <- directOutcome[Result]{value: value, err: directError(err), cancelled: cancelled}
 		if staged {
@@ -390,16 +401,27 @@ func directCallRetained[Result any](h *DirectOwner, ctx context.Context, method 
 			return directCallResult[Result]{value: zero, err: err, started: true}
 		}
 	}
+	var end error
 	select {
 	case outcome := <-result:
 		return answer(outcome)
 	case <-ctx.Done():
 		// The cancellation reaches the call before the caller returns.
 		forward()
-		return ended(ctx.Err())
+		end = ctx.Err()
 	case <-h.ctx.Done():
-		return ended(net.ErrClosed)
+		// The session's end has cancelled the call's context.
+		end = net.ErrClosed
 	}
+	if method == api.MethodWait && !bounded {
+		// A Wait without a deadline is a task service's watch. It gets what the
+		// Manager returns: while the owner's authorization is valid, an exit
+		// confirmed before the cancellation reached the Manager is not lost (a
+		// session that has ended can take the authorization with it), and the
+		// watch's next Wait cannot run beside this one.
+		return answer(<-result)
+	}
+	return ended(end)
 }
 
 // callerEnded is the caller's context error, or DeadlineExceeded once its
@@ -427,8 +449,6 @@ func (h *DirectOwner) slots(lane api.CallKind) chan struct{} {
 	switch lane {
 	case api.CallWork:
 		return h.work
-	case api.CallWait:
-		return h.wait
 	case api.CallControl:
 		return h.control
 	case api.CallSnapshot:
@@ -603,10 +623,10 @@ func (h *DirectOwner) Close() error {
 }
 
 // Create copies mutable fields: the call can outlive its caller.
-func (h *DirectOwner) Create(ctx context.Context, request api.CreateRequest) (api.Generation, error) {
+func (h *DirectOwner) Create(ctx context.Context, request api.CreateRequest) (api.Created, error) {
 	request.BundleIdentity = cloneBundleIdentity(request.BundleIdentity)
 	request.Env = maps.Clone(request.Env)
-	r := directCall(h, ctx, api.MethodCreate, func(ctx context.Context, owner ownerEndpoint) (api.Generation, error) {
+	r := directCall(h, ctx, api.MethodCreate, func(ctx context.Context, owner ownerEndpoint) (api.Created, error) {
 		return h.server.ownerCreate(ctx, owner, request)
 	})
 	return r.value, r.err

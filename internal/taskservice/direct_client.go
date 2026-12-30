@@ -251,11 +251,11 @@ func observe(c *observedManagerClient, ctx context.Context, method string, paylo
 	return err
 }
 
-func (c *observedManagerClient) Create(ctx context.Context, request api.CreateRequest) (api.Generation, error) {
+func (c *observedManagerClient) Create(ctx context.Context, request api.CreateRequest) (api.Created, error) {
 	call := c.begin(ctx, api.MethodCreate, request)
-	generation, err := c.ManagerClient.Create(ctx, request)
-	c.end(ctx, call, err, err == nil && c.diag.writer != nil && generation.Validate() != nil)
-	return generation, err
+	created, err := c.ManagerClient.Create(ctx, request)
+	c.end(ctx, call, err, err == nil && c.diag.writer != nil && created.Generation.Validate() != nil)
+	return created, err
 }
 
 func (c *observedManagerClient) Start(ctx context.Context, key api.TaskKey) error {

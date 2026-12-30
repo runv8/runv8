@@ -43,7 +43,7 @@ func AcquireSandboxPublicationLock(ctx context.Context, path, root, sandboxID st
 	defer unix.Close(dir)
 	name := sandboxID + ".assignment"
 	for attempt := 1; ; attempt++ {
-		fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		fd, err := openRecord(dir, name, unix.O_RDONLY)
 		if err != nil {
 			return nil, err
 		}
@@ -87,15 +87,24 @@ func waitSandboxLock(ctx context.Context, dir int, name string, f *os.File) erro
 // the only place that creates the sandbox's lock file: a new assignment calls
 // it. The caller owns the returned FD and releases its reference by closing it;
 // it must never explicitly unlock it. A caller that gives the lock up while the
-// sandbox has no assignment calls ReleaseUnassignedSandboxLock first.
-func AcquireSandboxLock(path, root, sandboxID string) (int, error) {
+// sandbox has no assignment calls ReleaseUnassignedSandboxLock first. ctx's
+// time is looked at before each open that can make the file, the first and every
+// later one.
+func AcquireSandboxLock(ctx context.Context, path, root, sandboxID string) (int, error) {
 	dir, name, err := sandboxLockDir(path, root, sandboxID)
 	if err != nil {
 		return -1, err
 	}
 	defer unix.Close(dir)
 	for attempt := 1; ; attempt++ {
-		fd, err := unix.Openat(dir, name, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0o600)
+		if err := ctx.Err(); err != nil {
+			return -1, err
+		}
+		// The deadline can have passed before its timer closed Done.
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return -1, context.DeadlineExceeded
+		}
+		fd, err := openRecord(dir, name, unix.O_RDWR|unix.O_CREAT)
 		if err != nil {
 			return -1, err
 		}
@@ -118,7 +127,7 @@ func AcquireExistingSandboxLock(path, root, sandboxID string) (int, error) {
 	}
 	defer unix.Close(dir)
 	for attempt := 1; ; attempt++ {
-		fd, err := unix.Openat(dir, name, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		fd, err := openRecord(dir, name, unix.O_RDWR)
 		if err != nil {
 			return -1, err
 		}

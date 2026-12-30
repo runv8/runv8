@@ -110,7 +110,7 @@ func (m *Manager) sampleHostRSSForAdmission(ctx context.Context, group string, i
 	if err := hostpool.CheckRSSDeadline(sampleCtx, deadline, time.Now); err != nil {
 		return 0, hostRSSLateForCaller(ctx, err)
 	}
-	sample, err := m.deps.Hosts.SampleHostRSS(sampleCtx, identity) // read without m.mu
+	sample, err := m.deps.Hosts.SampleHostRSS(sampleCtx, group, identity) // read without m.mu
 	completedAt := time.Now()
 	m.lockRPC(ctx)
 	defer func() {
@@ -253,7 +253,7 @@ func (m *Manager) observeHostRSS(ctx context.Context, group string, identity sup
 	deadline := started.Add(hostpool.RSSSampleMaxAge)
 	sampleCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	sample, err := m.deps.Hosts.SampleHostRSS(sampleCtx, identity)
+	sample, err := m.deps.Hosts.SampleHostRSS(sampleCtx, group, identity)
 	completedAt := time.Now()
 	if err != nil && !errors.Is(err, hostpool.ErrHostProcessGone) && !errors.Is(err, hostpool.ErrRSSLate) && m.deps.Supervisor != nil {
 		// /proc could not tell (a reaped Host's entry is absent): the

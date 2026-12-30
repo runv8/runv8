@@ -58,7 +58,7 @@ func (realCgroupHandleKernel) CgroupPopulated(ctx context.Context, fd int) (bool
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return readCgroupPopulation(fd)
+	return CgroupPopulation(fd)
 }
 
 func probeOwnCgroupHandles(mount *os.File, kernel cgroupHandleKernel) error {

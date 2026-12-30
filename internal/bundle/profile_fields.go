@@ -136,7 +136,8 @@ func validateKnownFields(data []byte, prefix string, typ reflect.Type) error {
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			if err := validateKnownFields(object[name], prefix+"."+name, typ.Elem()); err != nil {
+			// The key stays out of the refused field, which names the map.
+			if err := validateKnownFields(object[name], prefix, typ.Elem()); err != nil {
 				return err
 			}
 		}

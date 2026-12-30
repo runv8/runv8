@@ -2,12 +2,14 @@ package placement
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"sync"
 	"time"
 
+	"github.com/runv8/runv8/internal/bundle"
 	"github.com/runv8/runv8/internal/fsguard"
 	"github.com/runv8/runv8/internal/privatedir"
 	"golang.org/x/sys/unix"
@@ -27,6 +29,28 @@ type GatewayLease struct {
 	ioMu                         sync.Mutex
 	lockFD, httpFD               int
 	committed, removing, removed bool // protected by owner.mu
+	// bundles is what the lease knows of its sandbox's task bundles, by the
+	// digest in the names of a bundle's record files. It lasts as long as the
+	// lease and is written to no file. Protected by owner.mu.
+	bundles map[[sha256.Size]byte]taskBundle
+	listed  bool // earlier records are noted in bundles; protected by ioMu
+}
+
+// taskBundle is one bundle's entry: created is the latest task made from it,
+// and closed says that the assignment takes no Create of the bundle: a Delete
+// of such a task is recorded, or an earlier assignment left a record of the
+// bundle, a claim alone being enough.
+type taskBundle struct {
+	created taskGeneration
+	closed  bool
+}
+
+// taskGeneration tells apart the tasks a lease can be asked about: the owner
+// session which created a task, and the sequence it did so with. Each session
+// counts its sequences from the start.
+type taskGeneration struct {
+	ownerSession string
+	sequence     uint64
 }
 
 func NewGatewayLeases(assignmentDir, runtimeDir string) *GatewayLeases {
@@ -41,7 +65,7 @@ func (g *GatewayLeases) Stage(a GatewayActivation, fds []int) (*GatewayLease, er
 	if len(fds) != 1+boolInt(a.HasHTTPFD) || fds[0] < 0 || (a.HasHTTPFD && (fds[1] < 0 || fds[1] == fds[0])) {
 		return nil, fmt.Errorf("invalid activation descriptors")
 	}
-	l := &GatewayLease{owner: g, assignment: a.Assignment, lockFD: fds[0], httpFD: -1}
+	l := &GatewayLease{owner: g, assignment: a.Assignment, lockFD: fds[0], httpFD: -1, bundles: make(map[[sha256.Size]byte]taskBundle)}
 	if a.HasHTTPFD {
 		l.httpFD = fds[1]
 	}
@@ -74,6 +98,51 @@ func (l *GatewayLease) Commit() bool {
 	return true
 }
 
+// noteTaskBundle applies note to the entry of key's bundle in the sandbox's
+// committed lease. Without such a lease, or with a key which names no record
+// file, nothing is noted.
+func (g *GatewayLeases) noteTaskBundle(key TaskClaimKey, note func(*taskBundle)) {
+	digest, err := taskClaimDigest(key)
+	if err != nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if l := g.leases[key.SandboxID]; l != nil && l.committed {
+		entry := l.bundles[digest]
+		note(&entry)
+		l.bundles[digest] = entry
+	}
+}
+
+// NoteTaskCreate notes that the owner session's Create of sequence made a task
+// from the bundle. It does no I/O.
+func (g *GatewayLeases) NoteTaskCreate(sandboxID, taskID, bundleDir string, identity bundle.Identity, ownerSession string, sequence uint64) {
+	key := TaskClaimKey{SandboxID: sandboxID, TaskID: taskID, BundleDir: bundleDir, Bundle: identity}
+	g.noteTaskBundle(key, func(b *taskBundle) { b.created = taskGeneration{ownerSession, sequence} })
+}
+
+// NoteTaskDelete notes that a Delete of a task made from the bundle is
+// recorded. It does no I/O.
+func (g *GatewayLeases) NoteTaskDelete(sandboxID, taskID, bundleDir string, identity bundle.Identity) {
+	key := TaskClaimKey{SandboxID: sandboxID, TaskID: taskID, BundleDir: bundleDir, Bundle: identity}
+	g.noteTaskBundle(key, func(b *taskBundle) { b.closed = true })
+}
+
+// TaskBundleClosed reports that the sandbox's assignment takes no further
+// Create of the bundle: a Delete of a task made from it is recorded, or an
+// earlier assignment left a record of it. It does no I/O.
+func (g *GatewayLeases) TaskBundleClosed(sandboxID, taskID, bundleDir string, identity bundle.Identity) bool {
+	digest, err := taskClaimDigest(TaskClaimKey{SandboxID: sandboxID, TaskID: taskID, BundleDir: bundleDir, Bundle: identity})
+	if err != nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	l := g.leases[sandboxID]
+	return l != nil && l.committed && l.bundles[digest].closed
+}
+
 // TakeHTTP transfers the committed lease's HTTP descriptor at most once.
 func (g *GatewayLeases) TakeHTTP(sandboxID string) *os.File {
 	g.mu.Lock()
@@ -104,6 +173,21 @@ func (g *GatewayLeases) PublishTaskServiceDirectory(sandboxID string) (fsguard.P
 	g.mu.Unlock()
 	if !valid {
 		return zero, zero, zero, unix.ESTALE
+	}
+	// The address is not published yet, so this assignment has claimed nothing:
+	// every record of the sandbox is an earlier assignment's, whose delete
+	// launcher may still be given what it stored.
+	if !l.listed {
+		digests, err := recordedTaskBundles(g.assignmentDir, g.runtimeDir, sandboxID)
+		if err != nil {
+			return zero, zero, zero, err
+		}
+		g.mu.Lock()
+		for digest := range digests {
+			l.bundles[digest] = taskBundle{closed: true}
+		}
+		g.mu.Unlock()
+		l.listed = true
 	}
 	if err := PrepareSandboxTaskDirectory(g.assignmentDir, g.runtimeDir, l.lockFD, l.assignment); err != nil {
 		return zero, zero, zero, err
@@ -268,63 +352,76 @@ func (g *GatewayLeases) Retire(ctx context.Context, sandboxID string) error {
 }
 
 // ConfirmTaskDelete is where a task's confirmed Delete is fixed, whichever
-// entry the Delete came through. When the task's claim is this lease's, the
-// result stored for it, the first one written, is the answer; else result is
-// stored and answers. Without a committed lease or a claim of this lease's
-// assignment nothing is written and result answers as it is. Only an I/O error
-// stops the answer.
-func (g *GatewayLeases) ConfirmTaskDelete(sandboxID string, key TaskClaimKey, result TaskDeleteResult) (TaskDeleteResult, error) {
+// entry the Delete came through; ownerSession and sequence are those of the
+// task's Create. When the task's claim is this lease's, the result stored for
+// it, the first one written, is the answer; else result is stored and answers.
+// Without a committed lease or a claim of this lease's assignment, or unless
+// the task is the latest one the assignment made from the bundle, nothing is
+// written and result answers as it is. unrecorded reports that the claim is
+// there and the answer is not beside it: what is there is not a record, or this
+// one cannot be made one. Without a claim that can be read nothing can be
+// recorded, and the answer is kept only as long as the bundle is there. Only an
+// I/O error stops the answer.
+func (g *GatewayLeases) ConfirmTaskDelete(sandboxID string, key TaskClaimKey, ownerSession string, sequence uint64, result TaskDeleteResult) (_ TaskDeleteResult, unrecorded bool, _ error) {
+	digest, err := taskClaimDigest(key)
+	if err != nil {
+		// A key which names no record file names no claim.
+		return result, false, nil
+	}
 	g.mu.Lock()
 	l := g.leases[sandboxID]
 	g.mu.Unlock()
 	if l == nil {
-		return result, nil
+		return result, false, nil
 	}
 	l.ioMu.Lock()
 	defer l.ioMu.Unlock()
 	g.mu.Lock()
 	valid := g.leases[sandboxID] == l && l.committed && !l.removing && !l.removed
+	// What is stored for the bundle is given to the delete launcher of the
+	// latest task made from it: only that task's answer is stored or read. A
+	// task which an earlier assignment's owner session made is another.
+	latest := l.bundles[digest].created == taskGeneration{ownerSession, sequence}
 	g.mu.Unlock()
-	if !valid {
-		return result, nil
+	if !valid || !latest {
+		return result, false, nil
 	}
 	claim, err := LoadTaskClaim(g.assignmentDir, g.runtimeDir, key)
 	if err != nil {
-		// A key that is not a valid one names no claim.
-		if notTaskRecord(err) || errors.Is(err, unix.EINVAL) {
-			return result, nil
+		if NotTaskRecord(err) {
+			return result, false, nil
 		}
-		return result, err
+		return result, false, err
 	}
 	if claim.Assignment != l.assignment {
-		return result, nil
+		return result, false, nil
 	}
 	stored, err := LoadTaskDeleteResult(g.assignmentDir, g.runtimeDir, claim)
 	if err == nil {
-		return stored, nil
+		return stored, false, nil
 	}
-	if !notTaskRecord(err) {
-		return result, err
+	if !NotTaskRecord(err) {
+		return result, false, err
 	}
 	if err := StoreTaskDeleteResult(g.assignmentDir, g.runtimeDir, claim, result); err != nil {
 		if errors.Is(err, unix.EINVAL) {
-			// A result that cannot be recorded (an exit time out of range) is
-			// answered as it is.
-			return result, nil
+			// A result that cannot be recorded (one out of range) is answered
+			// as it is.
+			return result, true, nil
 		}
-		if !errors.Is(err, unix.ESTALE) {
-			return result, err
+		if !NotTaskRecord(err) {
+			return result, false, err
 		}
-		// Another writer's result stands.
+		// Another writer's result stands, or the claim has gone meanwhile.
 		if stored, err = LoadTaskDeleteResult(g.assignmentDir, g.runtimeDir, claim); err != nil {
-			if notTaskRecord(err) {
-				return result, nil
+			if NotTaskRecord(err) {
+				return result, true, nil
 			}
-			return result, err
+			return result, false, err
 		}
-		return stored, nil
+		return stored, false, nil
 	}
-	return result, nil
+	return result, false, nil
 }
 
 // The publication lock precedes ioMu, which precedes mu; no operation waits

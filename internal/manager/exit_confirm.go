@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/runv8/runv8/internal/api"
-	"github.com/runv8/runv8/internal/crioexits"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/supervisor"
@@ -238,28 +237,8 @@ func (m *Manager) confirmExitLocked(task *taskRecord, exit Exit) Exit {
 		exit.ExitedAt = time.Now().UTC()
 	}
 	task.Exit = &exit
-	m.leaveExitFileLocked(task)
+	m.tellExitLocked(task)
 	return exit
-}
-
-// leaveExitFileLocked leaves the empty file named after task's container in
-// CRI-O's exits directory, as conmon does: CRI-O learns by it of an exit that
-// no Wait of its own tells it of. A Create that failed is told by its answer,
-// and CRI-O would leave the file of a container it has dropped. A failure is
-// logged and changes nothing.
-func (m *Manager) leaveExitFileLocked(task *taskRecord) {
-	if m.cfg.CrioExitsDir == "" || !createPublished(task) {
-		return
-	}
-	err := crioexits.Leave(m.cfg.CrioExitsDir, task.Key.TaskID)
-	if err == nil {
-		return
-	}
-	r := diag.New(diag.LevelWarn, diag.EventTaskExitFileFailed)
-	r.Result, r.Scope, r.Next = diag.ResultFailed, diag.ScopeTask, diag.NextNone
-	taskFields(&r, task)
-	diag.Classify(err, managerSentinels...).Apply(&r)
-	m.emitLocked(r)
 }
 
 // resumeTaskLocked runs first wherever m.mu is taken again after a Host call

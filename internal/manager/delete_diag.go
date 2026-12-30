@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"strconv"
+	"time"
 
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/diag"
@@ -26,6 +27,21 @@ func (m *Manager) logDeleteRequested(ctx context.Context, target deleteTarget, i
 	r.Op = api.MethodDeleteDead
 	r.Str(diag.FieldSource, string(intent.Source))
 	m.emit(ctx, r)
+}
+
+// warnAnswerUnstored records that the answer of target's Delete could not be
+// stored. The launcher and the sweep try again for as long as it fails, so there
+// is at most one such record in the time between two sweeps.
+func (m *Manager) warnAnswerUnstored(target deleteTarget, err error) {
+	now := time.Now()
+	last := m.unstoredWarned.Load()
+	if last != nil && now.Sub(*last) < orphanSweepInterval || !m.unstoredWarned.CompareAndSwap(last, &now) {
+		return
+	}
+	r := deleteFact(diag.EventTaskDeleteStoreFailed, target.sandbox, target.incarnation, target.key)
+	r.Level, r.Result, r.Scope, r.Next = diag.LevelWarn, diag.ResultFailed, diag.ScopeTask, diag.NextRetry
+	diag.Classify(err, managerSentinels...).Apply(&r)
+	m.emit(context.Background(), r)
 }
 
 func deleteExitFields(r *diag.Record, exit api.Exit, sandboxPID int) {

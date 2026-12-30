@@ -5,12 +5,44 @@ name=${1:?gateway instance is required}
 case "$name" in
   *[!a-z0-9_-]*|[-_]*|'') echo 'invalid gateway instance' >&2; exit 1 ;;
 esac
+# RUNV8_BUNDLE_ROOTS and RUNV8_STDIO_ROOTS are comma-separated lists, split at commas only. Every
+# element of both is checked before anything is made: one the Manager refuses (empty, relative,
+# not a clean path, or /, or with a colon in a stdio root) fails the start with nothing made.
+set -f
+IFS=,
+check_roots() {
+  case ",$1," in *,,*) return 1 ;; esac
+  for root in $1; do
+    case $root in
+      /) return 1 ;;
+      /*) case $root/ in *//* | */./* | */../*) return 1 ;; esac ;;
+      *) return 1 ;;
+    esac
+  done
+}
+check_roots "$RUNV8_BUNDLE_ROOTS" || { echo 'runv8: RUNV8_BUNDLE_ROOTS must be comma-separated clean absolute paths other than /' >&2; exit 1; }
+case $RUNV8_STDIO_ROOTS in
+  *:*) false ;;
+  *) check_roots "$RUNV8_STDIO_ROOTS" ;;
+esac || { echo 'runv8: RUNV8_STDIO_ROOTS must be comma-separated clean absolute paths other than / and without a colon' >&2; exit 1; }
 install -d -m 0700 -o root -g root "/run/runv8-gw-$name"
-# CRI-O (RUNV8_ROOTS_PRIVATE=1) makes these 0700, parents included: a missing one is made so,
-# and one that is there is left as it is.
+# A directory that is there is left as it is, its mode too. A missing one is made: by CRI-O
+# (RUNV8_ROOTS_PRIVATE=1) 0700, parents included, and else with the mode containerd gives it.
+# Each is made with its mode at once, and from the top down: a root can lie below another, and
+# mkdir -p of the lower one alone would make the upper one as a mere parent.
+bundle_mode=0711
 if [ "${RUNV8_ROOTS_PRIVATE:-}" = 1 ]; then
-  (umask 077 && mkdir -p "$RUNV8_BUNDLE_ROOTS" "$RUNV8_STDIO_ROOTS")
-else
-  install -d -m 0711 "$RUNV8_BUNDLE_ROOTS"
-  install -d -m 0700 "$RUNV8_STDIO_ROOTS"
+  umask 077
+  bundle_mode=0700
 fi
+make_root() {
+  case $1 in /*/*) make_root "${1%/*}" ;; esac
+  case ",$RUNV8_STDIO_ROOTS," in
+    *",$1,"*) mkdir -p -m 0700 -- "$1" ;;
+    *) case ",$RUNV8_BUNDLE_ROOTS," in
+        *",$1,"*) mkdir -p -m "$bundle_mode" -- "$1" ;;
+        *) mkdir -p -- "$1" ;;
+      esac ;;
+  esac
+}
+for root in $RUNV8_BUNDLE_ROOTS $RUNV8_STDIO_ROOTS; do make_root "$root"; done

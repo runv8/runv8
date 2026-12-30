@@ -81,7 +81,8 @@ func (readiness *managerReadinessFD) Close() error {
 
 // managerRunCleanup preserves descriptor, socket, and runtime-writer ownership
 // until the RPC serve loop and every tracked worker have joined, and the writer
-// lock also until a dump being written and the role runs have.
+// lock also until a dump being written, the emptying of an earlier run's
+// cgroups and the role runs have.
 const managerTeardownTimeout = 5 * time.Second
 
 // managerServingRunGrace bounds, within the teardown timeout, the wait for role
@@ -116,8 +117,11 @@ type managerRunCleanup struct {
 	beginDumpStop         func()
 	waitDump              func(context.Context) error
 	closeDedicatedJournal func() error
-	closeWriterLock       func() error
-	teardownTimeout       time.Duration
+	// emptied, if not nil, is closed once the background emptying of an earlier
+	// run's cgroups has ended; stopService ends it.
+	emptied         <-chan struct{}
+	closeWriterLock func() error
+	teardownTimeout time.Duration
 }
 
 func (cleanup managerRunCleanup) finish(runErr error) (result error) {
@@ -150,7 +154,7 @@ func (cleanup managerRunCleanup) finish(runErr error) (result error) {
 
 	var teardownCtx context.Context
 	var cancelTeardown context.CancelFunc
-	if cleanup.waitServer != nil || cleanup.waitRegistry != nil || cleanup.waitManagerClose != nil || cleanup.waitRunner != nil || cleanup.waitJournalRecovery != nil || cleanup.waitDump != nil || cleanup.cleanupOwnedSocket != nil {
+	if cleanup.waitServer != nil || cleanup.waitRegistry != nil || cleanup.waitManagerClose != nil || cleanup.waitRunner != nil || cleanup.waitJournalRecovery != nil || cleanup.waitDump != nil || cleanup.emptied != nil || cleanup.cleanupOwnedSocket != nil {
 		teardownTimeout := cleanup.teardownTimeout
 		if teardownTimeout <= 0 {
 			teardownTimeout = managerTeardownTimeout
@@ -217,8 +221,8 @@ func (cleanup managerRunCleanup) finish(runErr error) (result error) {
 		}
 	}
 	// A dump uses neither the socket nor the journal, but an unjoined one may
-	// still write into the runtime directory: then only the writer lock is kept
-	// until process exit.
+	// still write into the runtime directory: then only the locks of that
+	// directory are kept until process exit.
 	if cleanup.waitDump != nil {
 		dumpCtx, cancelDump := context.WithTimeout(teardownCtx, managerDumpJoinTimeout)
 		err := cleanup.waitDump(dumpCtx)
@@ -227,13 +231,25 @@ func (cleanup managerRunCleanup) finish(runErr error) (result error) {
 			return errors.Join(runErr, fmt.Errorf("wait for the dump being written: %w", err))
 		}
 	}
+	if cleanup.emptied != nil {
+		// An ended emptying is joined even when the time for waiting has run out.
+		select {
+		case <-cleanup.emptied:
+		default:
+			select {
+			case <-cleanup.emptied:
+			case <-teardownCtx.Done():
+				return errors.Join(runErr, fmt.Errorf("wait for the emptying of an earlier run's cgroups to end: %w", teardownCtx.Err()))
+			}
+		}
+	}
 	// Role runs reach the Manager, which has closed, and nothing closed above.
 	// They are waited for last.
 	if cleanup.waitRunner != nil {
 		err := cleanup.waitRunner(teardownCtx)
 		if errors.Is(err, rolerun.ErrServingUnended) {
-			// A run that served ends with the process, and only the writer lock
-			// is kept until then. The stop has not failed.
+			// A run that served ends with the process, and only the locks of the
+			// runtime directory are kept until then. The stop has not failed.
 			return runErr
 		}
 		if err != nil {

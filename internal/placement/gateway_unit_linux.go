@@ -3,11 +3,16 @@ package placement
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	systemd "github.com/coreos/go-systemd/v22/dbus"
+	"github.com/godbus/dbus/v5"
+
+	"github.com/runv8/runv8/internal/systembus"
 )
 
 // GatewayUnitObservation is a single snapshot of a gateway unit.
@@ -22,25 +27,58 @@ type GatewayUnitObservation struct {
 	Running      bool
 }
 
-// ReadGatewayUnit observes a gateway without starting or stopping it.
-func ReadGatewayUnit(ctx context.Context, conn *systemd.Conn, id string) (GatewayUnitObservation, error) {
+// unitReadBudget bounds one read of a unit under a context with no earlier
+// deadline.
+const unitReadBudget = 25 * time.Second
+
+// unitProperties reads all properties of unit name over a connection of its own
+// to PID 1, closed before it returns. It subscribes to no signal, and ctx ending
+// aborts it wherever it waits.
+func unitProperties(ctx context.Context, name string) (map[string]dbus.Variant, error) {
+	ctx, cancel := context.WithTimeout(ctx, unitReadBudget)
+	defer cancel()
+	bus, err := systembus.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer bus.Close()
+	body, err := bus.Call(dbus.ObjectPath("/org/freedesktop/systemd1/unit/"+systemd.PathBusEscape(name)), "org.freedesktop.DBus.Properties.GetAll", "")
+	if err != nil {
+		return nil, err
+	}
+	var properties map[string]dbus.Variant
+	if err := dbus.Store(body, &properties); err != nil {
+		return nil, err
+	}
+	return properties, nil
+}
+
+// ReadGatewayUnit observes a gateway without starting or stopping it. A unit
+// systemd says it does not know (NoSuchUnit) is observed as an inactive one, as
+// a systemd that loads the instance to answer reports it: what may be left of
+// it is for the check of its cgroup, as for any stopped unit.
+func ReadGatewayUnit(ctx context.Context, id string) (GatewayUnitObservation, error) {
 	var observation GatewayUnitObservation
-	if ctx == nil || conn == nil || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
-		return observation, fmt.Errorf("invalid gateway connection or instance ID")
+	if ctx == nil || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+		return observation, fmt.Errorf("invalid gateway instance ID")
 	}
 	name := "runv8-gw@" + id + ".service"
-	properties, err := conn.GetAllPropertiesContext(ctx, name)
+	properties, err := unitProperties(ctx, name)
+	var dbusErr dbus.Error
+	if errors.As(err, &dbusErr) && dbusErr.Name == "org.freedesktop.systemd1.NoSuchUnit" {
+		return GatewayUnitObservation{Name: name, ActiveState: "inactive", SubState: "dead"}, nil
+	}
 	if err != nil {
 		return observation, fmt.Errorf("read %s: %w", name, err)
 	}
 	observation.Name = name
 	var activeOK, subOK, sliceOK, groupOK, pidOK, idOK bool
-	observation.ActiveState, activeOK = properties["ActiveState"].(string)
-	observation.SubState, subOK = properties["SubState"].(string)
-	observation.Slice, sliceOK = properties["Slice"].(string)
-	observation.ControlGroup, groupOK = properties["ControlGroup"].(string)
-	observation.MainPID, pidOK = properties["MainPID"].(uint32)
-	rawID, idOK := properties["InvocationID"].([]byte)
+	observation.ActiveState, activeOK = properties["ActiveState"].Value().(string)
+	observation.SubState, subOK = properties["SubState"].Value().(string)
+	observation.Slice, sliceOK = properties["Slice"].Value().(string)
+	observation.ControlGroup, groupOK = properties["ControlGroup"].Value().(string)
+	observation.MainPID, pidOK = properties["MainPID"].Value().(uint32)
+	rawID, idOK := properties["InvocationID"].Value().([]byte)
 	if !activeOK || observation.ActiveState == "" || !subOK || observation.SubState == "" ||
 		!sliceOK || !groupOK || !pidOK || !idOK || (len(rawID) != 0 && len(rawID) != len(observation.InvocationID)) {
 		return GatewayUnitObservation{}, fmt.Errorf("%s has invalid or incomplete runtime properties", name)
@@ -62,96 +100,55 @@ func VerifyGatewayInvocation(ctx context.Context, instance, generation string) e
 	if ctx == nil || len(instance) != 32 || strings.Trim(instance, "0123456789abcdef") != "" || len(generation) != 32 || strings.Trim(generation, "0123456789abcdef") != "" {
 		return fmt.Errorf("invalid gateway invocation identity")
 	}
-	conn, err := systemd.NewSystemConnectionContext(ctx)
+	observation, err := ReadGatewayUnit(ctx, instance)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	name := "runv8-gw@" + instance + ".service"
-	properties, err := conn.GetAllPropertiesContext(ctx, name)
-	if err != nil {
-		return err
-	}
-	active, activeOK := properties["ActiveState"].(string)
-	sub, subOK := properties["SubState"].(string)
-	slice, sliceOK := properties["Slice"].(string)
-	group, groupOK := properties["ControlGroup"].(string)
-	pid, pidOK := properties["MainPID"].(uint32)
-	invocation, invocationOK := properties["InvocationID"].([]byte)
-	if !activeOK || active != "active" || !subOK || sub != "running" ||
-		!sliceOK || slice != "system.slice" || !groupOK || group != "/system.slice/"+name ||
-		!pidOK || pid == 0 || pid > math.MaxInt32 || !invocationOK || len(invocation) != 16 ||
-		hex.EncodeToString(invocation) != generation || strings.Trim(generation, "0") == "" {
+	if !observation.Running || hex.EncodeToString(observation.InvocationID[:]) != generation {
 		return fmt.Errorf("gateway invocation changed")
 	}
 	return ctx.Err()
 }
 
+// unitJobBudget bounds the wait for a start or stop job under a context with no
+// earlier deadline.
+const unitJobBudget = 10 * time.Minute
+
 // StopGatewayUnit asks systemd to stop the instance and waits for that job. A
-// job that ended does not show the unit stopped: the caller observes it. The
-// caller owns conn. Cancellation does not cancel a job already sent to systemd.
-func StopGatewayUnit(ctx context.Context, conn *systemd.Conn, id string) error {
-	if conn == nil || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
-		return fmt.Errorf("invalid gateway connection or instance ID")
-	}
-	name := "runv8-gw@" + id + ".service"
-	result := make(chan string, 1)
-	if _, err := conn.StopUnitContext(ctx, name, "fail", result); err != nil {
-		return fmt.Errorf("stop %s: %w", name, err)
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case status := <-result:
-		if status != "done" {
-			return fmt.Errorf("stop %s: job result %q", name, status)
-		}
-	}
-	return nil
+// job that ended does not show the unit stopped: the caller observes it.
+// Cancellation does not cancel a job already sent to systemd.
+func StopGatewayUnit(ctx context.Context, id string) error {
+	return gatewayUnitJob(ctx, "stop", "StopUnit", id)
 }
 
-// StartGatewayUnit starts the instance and returns its observed process identity.
-// The caller owns conn. Cancellation does not cancel a job already sent to systemd.
-func StartGatewayUnit(ctx context.Context, conn *systemd.Conn, id string) (string, uint32, string, [16]byte, error) {
-	var invocation [16]byte
-	if conn == nil || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
-		return "", 0, "", invocation, fmt.Errorf("invalid gateway connection or instance ID")
+// StartGatewayUnit asks systemd to start the instance and waits for that job. A
+// job that ended does not show the unit running: the caller observes it.
+// Cancellation does not cancel a job already sent to systemd.
+func StartGatewayUnit(ctx context.Context, id string) error {
+	return gatewayUnitJob(ctx, "start", "StartUnit", id)
+}
+
+// gatewayUnitJob runs one job of the instance's unit over a connection of its
+// own to PID 1, closed before it returns; ctx ending aborts it wherever it
+// waits.
+func gatewayUnitJob(ctx context.Context, verb, member, id string) error {
+	if ctx == nil || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+		return fmt.Errorf("invalid gateway instance ID")
 	}
 	name := "runv8-gw@" + id + ".service"
-	result := make(chan string, 1)
-	if _, err := conn.StartUnitContext(ctx, name, "fail", result); err != nil {
-		return "", 0, "", invocation, fmt.Errorf("start %s: %w", name, err)
-	}
-	select {
-	case <-ctx.Done():
-		return "", 0, "", invocation, ctx.Err()
-	case status := <-result:
-		if status != "done" {
-			return "", 0, "", invocation, fmt.Errorf("start %s: job result %q", name, status)
-		}
-	}
-	unit, err := conn.GetUnitPropertiesContext(ctx, name)
+	ctx, cancel := context.WithTimeout(ctx, unitJobBudget)
+	defer cancel()
+	bus, err := systembus.Open(ctx)
 	if err != nil {
-		return "", 0, "", invocation, fmt.Errorf("read %s: %w", name, err)
+		return fmt.Errorf("%s %s: %w", verb, name, err)
 	}
-	service, err := conn.GetUnitTypePropertiesContext(ctx, name, "Service")
+	defer bus.Close()
+	result, err := bus.UnitJob(member, name)
 	if err != nil {
-		return "", 0, "", invocation, fmt.Errorf("read %s service: %w", name, err)
+		return fmt.Errorf("%s %s: %w", verb, name, err)
 	}
-	active, activeOK := unit["ActiveState"].(string)
-	sub, subOK := unit["SubState"].(string)
-	slice, sliceOK := service["Slice"].(string)
-	group, groupOK := service["ControlGroup"].(string)
-	pid, pidOK := service["MainPID"].(uint32)
-	rawID, idOK := unit["InvocationID"].([]byte)
-	if !activeOK || active != "active" || !subOK || sub != "running" ||
-		!sliceOK || slice != "system.slice" || !groupOK || group != "/system.slice/"+name ||
-		!pidOK || pid == 0 || pid > math.MaxInt32 || !idOK || len(rawID) != len(invocation) {
-		return "", 0, "", invocation, fmt.Errorf("%s has invalid or incomplete runtime properties", name)
+	if result != "done" {
+		return fmt.Errorf("%s %s: job result %q", verb, name, result)
 	}
-	copy(invocation[:], rawID)
-	if invocation == [16]byte{} {
-		return "", 0, "", invocation, fmt.Errorf("%s has empty invocation ID", name)
-	}
-	return name, pid, group, invocation, nil
+	return nil
 }

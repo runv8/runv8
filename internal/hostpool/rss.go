@@ -49,9 +49,10 @@ func RSSLateError(ctx context.Context, what string) error {
 }
 
 // SampleHostRSS reads the kernel's procfs resident-page count for one exact,
-// currently cached RoleHost identity. It deliberately avoids a host RPC so a
-// busy V8 worker cannot block the manager's memory admission check.
-func (p *Pool) SampleHostRSS(ctx context.Context, identity supervisor.ProcessIdentity) (RSSSample, error) {
+// currently cached RoleHost identity, the one of group. It deliberately avoids
+// a host RPC so a busy V8 worker cannot block the manager's memory admission
+// check.
+func (p *Pool) SampleHostRSS(ctx context.Context, group string, identity supervisor.ProcessIdentity) (RSSSample, error) {
 	if p == nil || ctx == nil {
 		return RSSSample{}, ErrRSSUnavailable
 	}
@@ -65,7 +66,7 @@ func (p *Pool) SampleHostRSS(ctx context.Context, identity supervisor.ProcessIde
 	if err := CheckRSSDeadline(sampleCtx, deadline, time.Now); err != nil {
 		return RSSSample{}, err
 	}
-	cached, err := cachedReadyHost(sampleCtx, p, identity)
+	cached, err := cachedReadyHost(sampleCtx, p, group, identity)
 	if err != nil {
 		return RSSSample{}, err
 	}
@@ -78,7 +79,7 @@ func (p *Pool) SampleHostRSS(ctx context.Context, identity supervisor.ProcessIde
 	if err := CheckRSSDeadline(sampleCtx, deadline, time.Now); err != nil {
 		return RSSSample{}, err
 	}
-	current, err := cachedReadyHost(sampleCtx, p, identity)
+	current, err := cachedReadyHost(sampleCtx, p, group, identity)
 	if err != nil {
 		return RSSSample{}, err
 	}
@@ -201,9 +202,10 @@ func cachedReadyBindingLocked(
 	return entry, ReadyBindingCheck{Status: ReadyBindingExactReadyLive, Identity: identity}, nil
 }
 
-// cachedReadyHost returns the one READY entry the pool holds for the identity.
-// It reads nothing of the process.
-func cachedReadyHost(ctx context.Context, pool *Pool, identity supervisor.ProcessIdentity) (*hostStartup, error) {
+// cachedReadyHost returns group's entry when it is the READY one of the
+// identity. It looks at that entry alone, since it runs for every RSS sample of
+// every Host, and reads nothing of the process.
+func cachedReadyHost(ctx context.Context, pool *Pool, group string, identity supervisor.ProcessIdentity) (*hostStartup, error) {
 	if identity.Validate() != nil || identity.Role != supervisor.RoleHost || identity.ManagerBootID != pool.config.ManagerBootID {
 		return nil, fmt.Errorf("invalid or foreign RoleHost identity: %w", ErrRSSUnavailable)
 	}
@@ -211,30 +213,13 @@ func cachedReadyHost(ctx context.Context, pool *Pool, identity supervisor.Proces
 		return nil, fmt.Errorf("lock READY host cache: %w", err)
 	}
 	defer pool.mu.Unlock()
-	matched := findCachedHostByIdentityLocked(pool, identity)
-	if matched == nil {
-		// The pool no longer holds this incarnation as its READY Host: it was
-		// released or replaced.
-		return nil, fmt.Errorf("RoleHost identity is not one uniquely cached READY host: %w", ErrHostProcessGone)
+	startup := pool.groups[group]
+	if !hostStartupPublished(startup) || startup.identity != identity || startup.backend == nil || startup.err != nil {
+		// The pool no longer holds this incarnation as the group's READY Host:
+		// it was released or replaced.
+		return nil, fmt.Errorf("RoleHost identity is not the group's cached READY host: %w", ErrHostProcessGone)
 	}
-	return matched, nil
-}
-
-func findCachedHostByIdentityLocked(pool *Pool, identity supervisor.ProcessIdentity) *hostStartup {
-	var matched *hostStartup
-	for _, startup := range pool.groups {
-		if !hostStartupPublished(startup) {
-			continue
-		}
-		if !HasProcessIdentity(startup.identity) || startup.identity != identity || startup.backend == nil || startup.err != nil {
-			continue
-		}
-		if matched != nil {
-			return nil
-		}
-		matched = startup
-	}
-	return matched
+	return startup, nil
 }
 
 func hostStartupPublished(startup *hostStartup) bool {

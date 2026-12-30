@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/runv8/runv8/internal/api"
+	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/fsguard"
 	"github.com/runv8/runv8/internal/hostpool"
 	"github.com/runv8/runv8/internal/hostproto"
@@ -149,6 +150,17 @@ func (m *Manager) createTask(ctx context.Context, request CreateRequest) (_ host
 		return generation, err
 	}()
 	releaseTransition()
+	// A Create that published nothing is told of by its answer alone. One that
+	// recorded a task made its marker with it.
+	if createErr != nil && c.task != nil {
+		if err := m.exits.Forget(container(c.key)); err != nil {
+			// This Create does not try again, though an AbortCreate of it may.
+			// What is left is seen to once this run has ended.
+			record := ExitNoticeFailed(err, 1)
+			record.Next = diag.NextNone
+			m.emit(context.Background(), record)
+		}
+	}
 	return generation, createErr
 }
 
@@ -169,6 +181,10 @@ func (c *createCall) checkRequest() error {
 	}
 	if request.TaskKind != TaskApp && request.TaskKind != TaskInfra {
 		return ErrInvalidTaskKind
+	}
+	// The infra task's ID is the sandbox's, and no other task has it.
+	if (request.TaskKind == TaskInfra) != (request.TaskID == request.SandboxID) {
+		return ErrFailedPrecondition
 	}
 	request.BundleIdentity = cloneBundleIdentity(request.BundleIdentity)
 	if request.BundleDir == "" && (request.BundleIdentity != nil || request.AnnotationFamily != "") ||
@@ -258,6 +274,30 @@ func (c *createCall) groupClosedErrLocked(stage string) error {
 // was bound to it.
 var errFrontLost = fmt.Errorf("%w: the sandbox's Front ended before the task was bound", ErrFailedPrecondition)
 
+// heldTaskIDErrLocked is the refusal of a Create whose task ID current, not yet
+// finalized, still holds. For current's own owner, when current's Create failed,
+// it is a matter of time: the Manager finalizes that task without another
+// request, and the refusal for holding the ID goes away then.
+func heldTaskIDErrLocked(current *taskRecord, session string) error {
+	if current.Key.Generation.OwnerSession == session && finalizingFailedCreate(current) {
+		return api.NewRefusal(api.ReasonTaskIDReclaiming, "", nil)
+	}
+	return ErrAlreadyExists
+}
+
+// bundleClosedLocked reports that a Gateway takes no further Create of the
+// bundle request names: the answer of a Delete of an earlier task made from it
+// is, or can still be, stored for the bundle (confirmDeleteAnswer), and a delete
+// launcher of a task made from the bundle now would be given it, without
+// reaching the task. Of an earlier assignment's tasks only the records' names
+// are known, so a claim alone refuses the bundle too, though no Delete of it may
+// ever have been asked.
+func (m *Manager) bundleClosedLocked(sandbox string, request *CreateRequest) bool {
+	assignments := m.deps.GatewayAssignments
+	return assignments != nil && request.BundleIdentity != nil &&
+		assignments.TaskBundleClosed(sandbox, request.TaskID, request.BundleDir, bundleIdentityOf(*request.BundleIdentity))
+}
+
 // admitApp derives the task's key and, for an app task, checks admission
 // before the owner lease and the sandbox transition are taken.
 func (c *createCall) admitApp() error {
@@ -292,9 +332,17 @@ func (c *createCall) admitApp() error {
 		} else if rowOwner := m.ownerRows[owner.session]; rowOwner == nil || request.CreateSequence <= rowOwner.LastCreateSequence {
 			m.unlockRPC()
 			return ErrStaleGeneration
-		} else if current := m.latestBySandboxTask[sandboxTaskKey(owner.sandbox, request.TaskID)]; current != nil && !current.Finalized {
+		} else if m.infraGoneLocked(owner.sandbox) {
+			// Before the task ID and the room are looked at: neither changes it.
 			m.unlockRPC()
-			return ErrAlreadyExists
+			return ErrFailedPrecondition
+		} else if current := m.latestBySandboxTask[sandboxTaskKey(owner.sandbox, request.TaskID)]; current != nil && !current.Finalized {
+			err := heldTaskIDErrLocked(current, owner.session)
+			m.unlockRPC()
+			return err
+		} else if m.bundleClosedLocked(owner.sandbox, request) {
+			m.unlockRPC()
+			return ErrFailedPrecondition
 		}
 		if !exactRetry {
 			usage := m.groupUsage[group]
@@ -379,15 +427,20 @@ func (c *createCall) admitLocked() (hostproto.Generation, bool, error) {
 		m.unlockRPC()
 		return hostproto.Generation{}, true, ErrStaleGeneration
 	}
-	if current := m.latestBySandboxTask[sandboxTaskKey(owner.sandbox, request.TaskID)]; current != nil && !current.Finalized {
+	if m.infraGoneLocked(owner.sandbox) {
 		m.unlockRPC()
-		return hostproto.Generation{}, true, ErrAlreadyExists
+		return hostproto.Generation{}, true, ErrFailedPrecondition
 	}
-	if request.TaskKind == TaskInfra && m.otherInfraTaskLocked(owner.sandbox, request.TaskID) {
+	if current := m.latestBySandboxTask[sandboxTaskKey(owner.sandbox, request.TaskID)]; current != nil && !current.Finalized {
+		err := heldTaskIDErrLocked(current, owner.session)
 		m.unlockRPC()
-		return hostproto.Generation{}, true, errSecondInfraTask
+		return hostproto.Generation{}, true, err
 	}
 	if request.TaskKind == TaskApp {
+		if m.bundleClosedLocked(owner.sandbox, request) {
+			m.unlockRPC()
+			return hostproto.Generation{}, true, ErrFailedPrecondition
+		}
 		if m.pendingInfraFront[owner.sandbox] != nil {
 			m.unlockRPC()
 			return hostproto.Generation{}, true, ErrUncertainCleanup
@@ -434,10 +487,11 @@ func (c *createCall) recordTaskLocked() error {
 		m.unlockRPC()
 		return ErrFailedPrecondition
 	}
+	var lifetime *sandboxLifetime
 	var incarnation uint64
 	if request.BundleIdentity != nil {
 		var err error
-		incarnation, err = m.ensureSandboxIncarnationLocked(owner.sandbox, request.AnnotationFamily)
+		lifetime, err = m.sandboxForCreateLocked(owner.sandbox, request.AnnotationFamily)
 		if err != nil {
 			if err == ErrResourceExhausted {
 				// The sandbox incarnation counter is spent: an operator's to fix.
@@ -446,15 +500,11 @@ func (c *createCall) recordTaskLocked() error {
 			m.unlockRPC()
 			return err
 		}
-		lifetime := m.sandboxLifetimes[owner.sandbox]
 		if lifetime.row.OwnerSession != "" && lifetime.row.OwnerSession != owner.session {
 			m.unlockRPC()
 			return ErrFailedPrecondition
 		}
-		if lifetime.row.OwnerSession == "" {
-			lifetime.row.OwnerSession = owner.session
-		}
-		m.bindTaskServiceContactsLocked(owner.sandbox, lifetime)
+		incarnation = lifetime.row.Incarnation
 	}
 	now := time.Now().UTC()
 	task := &taskRecord{
@@ -467,11 +517,28 @@ func (c *createCall) recordTaskLocked() error {
 		changed: make(chan struct{}), createDone: make(chan struct{}), createCancel: cancelCreate,
 		createCtx: c.createCtx, createLease: owner.lease,
 	}
+	// The marker of the container's exit is made in the hold that records the
+	// task: whatever else sees the task finds its marker made. A container
+	// whose end could not be told is not created.
+	if err := m.exits.Prepare(container(key)); err != nil {
+		m.unlockRPC()
+		m.warnExitNotice(err, 1)
+		return fmt.Errorf("make the marker of the container's exit: %w", err)
+	}
+	// Recorded only now: a sandbox whose infra task was never recorded has to
+	// stay unknown, for its first Create's deadline to reclaim it.
+	if lifetime != nil {
+		m.recordSandboxLocked(lifetime, owner.session)
+	}
 	m.retainTaskLocked(task)
 	m.byOwnerSequence[seqKey] = task
 	m.latestBySandboxTask[sandboxTaskKey(owner.sandbox, request.TaskID)] = task
 	if request.TaskKind == TaskApp {
 		m.noteSandboxGroupLocked(owner.sandbox, group)
+	}
+	// Of every task: an answer to a Delete is stored for no other one.
+	if assignments := m.deps.GatewayAssignments; assignments != nil && request.BundleIdentity != nil {
+		assignments.NoteTaskCreate(owner.sandbox, request.TaskID, request.BundleDir, bundleIdentityOf(*request.BundleIdentity), owner.session, request.CreateSequence)
 	}
 	// An abort can finalize the task before this body finishes using the Host.
 	// Drop the retirement fence at return, reusing the final RPC lock when

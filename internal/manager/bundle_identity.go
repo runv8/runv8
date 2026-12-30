@@ -1,6 +1,9 @@
 package manager
 
-import "github.com/runv8/runv8/internal/api"
+import (
+	"github.com/runv8/runv8/internal/api"
+	"github.com/runv8/runv8/internal/criruntime"
+)
 
 func cloneBundleIdentity(identity *api.BundleIdentity) *api.BundleIdentity {
 	if identity == nil {
@@ -11,7 +14,7 @@ func cloneBundleIdentity(identity *api.BundleIdentity) *api.BundleIdentity {
 }
 
 func validBundleMetadata(identity *api.BundleIdentity, family string) bool {
-	if family != "crio" && family != "containerd" {
+	if !criruntime.Known(family) {
 		return false
 	}
 	return validBundleIdentity(identity)

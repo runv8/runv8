@@ -21,7 +21,7 @@ type taskDirectoryPins struct {
 
 func readTaskDirectoryPins(dir int, name string) (taskDirectoryPins, error) {
 	var pins taskDirectoryPins
-	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	fd, err := openRecord(dir, name, unix.O_RDONLY)
 	if err != nil {
 		return pins, err
 	}

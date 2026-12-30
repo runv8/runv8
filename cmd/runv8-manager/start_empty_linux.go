@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -22,93 +23,139 @@ import (
 	"github.com/runv8/runv8/internal/dedicatedjournal"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/diaglog"
+	"github.com/runv8/runv8/internal/supervisor"
 )
 
 // startEmpty prepares the Manager to serve with no history: every task service and
 // Front lives in the Manager and dies with it, containerd drops their sandboxes,
 // and kubelet recreates the Pods, so nothing on disk or in the supervisor subtree
 // can still be answered for. It runs after the writer lock is held and the policy
-// is read. The old cgroups are listed once and killed first, so no old Host can
-// still write into the runtime directory while it is wiped; the runtime
-// directory itself, the lock file and the policy copy stay. Only that list is
-// ever killed: the subtree root is where this Manager starts its own Hosts. A
-// cgroup that does not empty in time, or an entry that cannot be removed, is
-// logged and does not fail start_empty. emptying names the cgroups directly
-// below the supervisor subtree that took cgroup.kill and are still being
-// emptied in the background; the Manager's check for unknown populated cgroups
-// leaves those names out. A cgroup whose cgroup.kill write failed is not named:
-// its processes may go on running, so that check judges it.
-func startEmpty(options managerOptions, lock *managerRuntimeWriterLock, log *diaglog.Writer) (emptying []string, err error) {
+// is read. The old cgroups of the supervisor subtree are listed once, a few names
+// at a time, and, before the runtime directory is wiped, each is taken up before
+// more are listed: killed, and removed at once when no process is read in it, so
+// that what a start that runs out of time has removed is not left for the next
+// (one that ran out before removing any leaves as many). Those left are given a
+// second to empty; an old Host that did not take
+// the kill, or is still there after that second, can still write into it. The
+// runtime directory itself, the lock file and the policy copy stay. Only the
+// listed cgroups are ever killed: the subtree root is where this Manager starts
+// its own Hosts. A cgroup that does not empty in time, or an entry that cannot
+// be removed, is logged and does not fail start_empty. emptying holds, by name,
+// the cgroups directly below the supervisor subtree that took cgroup.kill and
+// are still being emptied in the background; the Manager's check for unknown
+// populated cgroups leaves those out. A cgroup whose cgroup.kill write failed is
+// not among them: its processes may go on running, so that check judges it.
+// emptied, if not nil, is closed once that background work has ended, which ctx
+// makes it do. startup is the context of the start: once its time has passed, no
+// further cgroup of the subtree is listed or taken up and start_empty fails. The
+// sandbox scopes of earlier builds are listed and taken up by the background work
+// only, so that they neither hold up the start nor fail it. No released version
+// made them.
+func startEmpty(ctx, startup context.Context, options managerOptions, lock *managerRuntimeWriterLock, log *diaglog.Writer) (emptying map[string]supervisor.CgroupID, emptied <-chan struct{}, err error) {
+	inTime := func() error {
+		if err := checkManagerContext(startup); err != nil {
+			return fmt.Errorf("start_empty: the start ran out of time emptying the cgroups of an earlier run: %w", err)
+		}
+		return nil
+	}
 	own, err := ownCgroupPath()
 	if err != nil {
-		return nil, fmt.Errorf("start_empty: read own cgroup: %w", err)
+		return nil, nil, fmt.Errorf("start_empty: read own cgroup: %w", err)
 	}
 	subtree := filepath.Clean(options.supervisorCgroup)
 	if own == subtree || strings.HasPrefix(own, subtree+"/") {
-		return nil, fmt.Errorf("start_empty: the Manager's cgroup %s is inside the supervisor subtree %s", own, subtree)
+		return nil, nil, fmt.Errorf("start_empty: the Manager's cgroup %s is inside the supervisor subtree %s", own, subtree)
 	}
 	// The wipe keeps top-level names only, so refuse layouts it would break.
 	if filepath.Dir(filepath.Clean(options.policyFile)) != filepath.Clean(lock.runtimePath) {
-		return nil, fmt.Errorf("start_empty: the policy file must sit directly in the runtime directory")
+		return nil, nil, fmt.Errorf("start_empty: the policy file must sit directly in the runtime directory")
 	}
-	// The policy file is kept by name, but the journal's name is only ever
-	// kept when it is a directory: a policy file of that name would be removed.
-	if dedicatedJournalPathConflict(lock.runtimePath, options.policyFile) {
-		return nil, fmt.Errorf("start_empty: the policy file %s collides with the dedicated journal", options.policyFile)
+	// spare reports whether the start has more time left than the rest of it
+	// is given.
+	spare := func() bool {
+		deadline, bounded := startup.Deadline()
+		return inTime() == nil && (!bounded || time.Until(deadline) > startReserve)
 	}
-	if path := options.logPath; path != "" && pathWithin(lock.runtimePath, path) {
-		return nil, fmt.Errorf("start_empty: %s is inside the runtime directory and would be wiped", path)
-	}
-	targets, _ := filepath.Glob(filepath.Join(subtree, "*"))
-	targets = onlyDirs(targets)
-	if !options.dedicated {
-		// The dedicated Manager touches no cgroup but its own subtree: the
-		// Hosts of the Pods it served are in their Pods' cgroups and are ended
-		// through the journal.
-		scopes, _ := filepath.Glob("/sys/fs/cgroup/kubepods.slice/*/runv8-sandbox-*.scope")
-		deeper, _ := filepath.Glob("/sys/fs/cgroup/kubepods.slice/*/*/runv8-sandbox-*.scope")
-		targets = append(targets, append(scopes, deeper...)...)
-	}
-	// A cgroup that was gone before it could take the kill is done with: its
-	// name is not looked at again, so it is never taken for a killed one.
 	var found startCgroups
-	var listed []string
-	var killErrs []error
-	for _, target := range targets {
-		gone, err := killCgroup(target)
-		if gone {
-			found.gone++
-			continue
+	var listed []*oldCgroup
+	if err := eachCgroup(subtree, inTime, func(target string) {
+		// The error of this first population read or removal is not reported:
+		// the pass over listed below tries the tree again and reports what fails
+		// then.
+		if cgroup, _ := found.take(startup, target); cgroup != nil {
+			listed = append(listed, cgroup)
 		}
-		listed, killErrs = append(listed, target), append(killErrs, err)
+	}, func(err error) {
+		found.count(err, false, nil)
+		fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroups not listed: %v\n", err)
+	}); err != nil {
+		return nil, nil, err
 	}
-	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline) && anyPopulated(listed); {
+	// scopes lists the sandbox scopes of earlier builds, for the background work.
+	// The dedicated Manager touches no cgroup but its own subtree: the Hosts of
+	// the Pods it served are in their Pods' cgroups and are ended through the
+	// journal.
+	var scopes func(context.Context) []string
+	if !options.dedicated {
+		scopes = func(ctx context.Context) []string { return oldSandboxScopes(ctx, "/sys/fs/cgroup/kubepods.slice") }
+	}
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline) && spare() && anyPopulated(startup, listed); {
 		time.Sleep(10 * time.Millisecond)
 	}
-	var left []string
-	for i, target := range listed {
-		gone := removeCgroupTree(target)
-		found.count(target, gone, killErrs[i])
-		if !gone {
-			left = append(left, target)
-			if killErrs[i] == nil && filepath.Dir(target) == subtree {
-				emptying = append(emptying, filepath.Base(target))
-			}
+	var left []*oldCgroup
+	emptying = make(map[string]supervisor.CgroupID)
+	for _, cgroup := range listed {
+		if err := inTime(); err != nil {
+			return nil, nil, err
+		}
+		state, cause := cgroup.remove(startup)
+		populated := false
+		if state == nil {
+			populated, state = cgroup.populated(startup)
+		}
+		found.count(state, populated, cgroup.killErr)
+		if isCgroupDone(state) {
+			cgroup.reportReplaced(state)
+			continue
+		}
+		if state != nil {
+			fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroup not checked: %v\n", state)
+		}
+		if cause != nil {
+			fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroup tree %s not removed yet: %v\n", cgroup.path, cause)
+		}
+		left = append(left, cgroup)
+		if cgroup.killErr == nil {
+			emptying[filepath.Base(cgroup.path)] = cgroup.id
 		}
 	}
 	found.emit(log)
-	if len(left) > 0 {
-		go retryEmptyCgroups(left, log)
+	// A start out of time begins neither the background work nor the wipe.
+	if err := inTime(); err != nil {
+		return nil, nil, err
+	}
+	if len(left) > 0 || scopes != nil {
+		done := make(chan struct{})
+		emptied = done
+		go func() {
+			defer close(done)
+			retryEmptyCgroups(ctx, left, scopes, log)
+		}()
 	}
 	// The wipe lists and removes through the directory the writer lock holds, not
 	// through its pathname, which could by now name another directory: procfs
-	// resolves this path to the directory open as runtimeDirFD. os.RemoveAll
-	// then works relative to the parent it opens and follows no symlink below it.
+	// resolves this path to the directory open as runtimeDirFD. removeWithinMount
+	// then works relative to that directory, follows no symlink and crosses no
+	// mount below it.
 	root := fmt.Sprintf("%s/%d", managerProcFDDir, lock.runtimeDirFD)
 	keep := map[string]bool{managerRuntimeWriterLockName: true, filepath.Base(options.policyFile): true}
+	// What the earlier run left for the container runtime is this run's to tell.
+	for _, name := range options.keptNames {
+		keep[name] = true
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, fmt.Errorf("start_empty: read runtime directory: %w", err)
+		return nil, emptied, fmt.Errorf("start_empty: read runtime directory: %w", err)
 	}
 	removed, failed := 0, 0
 	for _, entry := range entries {
@@ -124,23 +171,66 @@ func startEmpty(options managerOptions, lock *managerRuntimeWriterLock, log *dia
 		if keep[entry.Name()] {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+		if !removeWithinMount(lock.runtimeDirFD, entry.Name(), filepath.Join(lock.runtimePath, entry.Name())) {
 			failed++
-			fmt.Fprintf(os.Stderr, "runv8-manager start_empty: remove %s: %v\n", entry.Name(), err)
 			continue
 		}
 		removed++
 	}
 	// The log has no event for the runtime entries; their counts are on stderr.
-	fmt.Fprintf(os.Stderr, "runv8-manager start_empty: removed %d runtime entries (%d failed), %d cgroup trees emptied, %d left for background retry\n", removed, failed, len(targets)-len(left), len(left))
-	return emptying, nil
+	// The counts of trees are of the supervisor subtree's: the sandbox scopes are
+	// taken up in the background.
+	fmt.Fprintf(os.Stderr, "runv8-manager start_empty: removed %d top-level runtime entries (%d failed), %d cgroup trees emptied, %d not checked, %d left for background retry\n", removed, failed, found.gone, found.unchecked, len(left))
+	return emptying, emptied, nil
 }
 
-// dedicatedJournalPathConflict reports whether a configured file (the Manager
-// socket or the policy file) is the journal's directory or lies inside it.
-func dedicatedJournalPathConflict(runtimeDir, file string) bool {
-	journalPath := filepath.Join(runtimeDir, dedicatedjournal.Directory)
-	return file == journalPath || pathWithin(journalPath, file)
+// removeWithinMount removes name, and everything below it, from the directory
+// open as parentFD without crossing a mount, so that nothing mounted below the
+// runtime directory, a bind mount of the same filesystem included, is removed
+// through it: openat2 refuses to open a directory something is mounted on, and
+// unlinkat refuses to remove a name something is mounted on. Such a name stays,
+// and so do the directories above it. It reports whether name is gone; what
+// could not be removed is named on stderr. path is name's pathname.
+func removeWithinMount(parentFD int, name, path string) bool {
+	failed := func(err error) bool {
+		fmt.Fprintf(os.Stderr, "runv8-manager start_empty: remove %s: %v\n", path, err)
+		return false
+	}
+	switch err := unix.Unlinkat(parentFD, name, 0); {
+	case err == nil, errors.Is(err, unix.ENOENT):
+		return true
+	case !errors.Is(err, unix.EISDIR):
+		return failed(err)
+	}
+	fd, err := unix.Openat2(parentFD, name, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_XDEV,
+	})
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return true
+	case errors.Is(err, unix.EXDEV):
+		return failed(errors.New("something is mounted on it"))
+	case err != nil:
+		return failed(err)
+	}
+	directory := os.NewFile(uintptr(fd), path)
+	defer directory.Close()
+	children, err := directory.Readdirnames(-1)
+	if err != nil {
+		return failed(err)
+	}
+	emptied := true
+	for _, child := range children {
+		emptied = removeWithinMount(fd, child, filepath.Join(path, child)) && emptied
+	}
+	if !emptied {
+		return false
+	}
+	if err := unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
+		return failed(err)
+	}
+	return true
 }
 
 // removeLegacySocketName applies the one rule for the journal's name in the
@@ -179,89 +269,390 @@ func ownCgroupPath() (string, error) {
 	return "", fmt.Errorf("no cgroup v2 entry")
 }
 
-func onlyDirs(paths []string) []string {
+// cgroupDirectories lists the cgroups directly below dir by path, none when dir
+// is not there. With an error it returns those it could list.
+func cgroupDirectories(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
 	var dirs []string
-	for _, path := range paths {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			dirs = append(dirs, path)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			dirs = append(dirs, filepath.Join(dir, entry.Name()))
 		}
 	}
-	return dirs
+	return dirs, err
 }
 
-// killCgroup writes cgroup.kill, and returns why the write failed. gone says
-// that it could not be written because the directory is no longer there. A
-// directory without cgroup.kill is a failure.
-func killCgroup(dir string) (gone bool, err error) {
-	err = writeCgroupKill(filepath.Join(dir, "cgroup.kill"))
-	if err == nil {
-		return false, nil
+// startReserve is what of the start's time the rest of the start is given: a
+// cgroup is waited for only while more than this is left.
+const startReserve = time.Second
+
+// cgroupBatch is how many entries of the supervisor subtree are read at once.
+const cgroupBatch = 64
+
+// eachCgroup calls take with every cgroup directly below dir, reading only
+// cgroupBatch entries before it has taken those up; none is there when dir is
+// not. It answers inTime's error, asked before the open, each read and each
+// take. A dir that cannot be listed is given to failed, after what could be
+// listed.
+func eachCgroup(dir string, inTime func() error, take func(string), failed func(error)) error {
+	if err := inTime(); err != nil {
+		return err
 	}
-	if _, statErr := os.Lstat(dir); errors.Is(statErr, os.ErrNotExist) {
-		return true, nil
+	directory, err := os.Open(dir)
+	if err != nil {
+		if !errors.Is(err, unix.ENOENT) {
+			failed(err)
+		}
+		return nil
 	}
-	fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroup.kill %s: %v\n", dir, err)
-	return false, err
+	defer directory.Close()
+	for {
+		if err := inTime(); err != nil {
+			return err
+		}
+		entries, err := directory.ReadDir(cgroupBatch)
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			if err := inTime(); err != nil {
+				return err
+			}
+			take(filepath.Join(dir, entry.Name()))
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				failed(err)
+			}
+			return nil
+		}
+	}
 }
 
-func writeCgroupKill(path string) error {
-	// Without O_CREATE: an absent control file is a failed kill.
-	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+// oldSandboxScopes lists, below kubepods, the runv8-sandbox-*.scope cgroups that
+// earlier builds made in a Pod's cgroup. No directory is listed once ctx ends.
+func oldSandboxScopes(ctx context.Context, kubepods string) []string {
+	list := func(dir string) []string {
+		if checkManagerContext(ctx) != nil {
+			return nil
+		}
+		dirs, err := cgroupDirectories(dir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroups not listed: %v\n", err)
+		}
+		return dirs
+	}
+	var scopes []string
+	add := func(dirs []string) {
+		for _, dir := range dirs {
+			if name := filepath.Base(dir); strings.HasPrefix(name, "runv8-sandbox-") && strings.HasSuffix(name, ".scope") {
+				scopes = append(scopes, dir)
+			}
+		}
+	}
+	for _, first := range list(kubepods) {
+		for _, second := range list(first) {
+			add([]string{second})
+			add(list(second))
+		}
+	}
+	return scopes
+}
+
+// oldCgroup is one cgroup of an earlier run, listed at start and known by the
+// identity its directory had when first opened. No descriptor is held: each
+// operation opens the name again (in) and acts only while it still is that
+// directory, so that a cgroup made later under the same name is left alone.
+// Between the listing and that first open the name is taken on trust: only runv8
+// makes cgroups of these names, those below its subtree each under a new random
+// one, and it no longer makes the scopes of sandboxes.
+type oldCgroup struct {
+	path    string
+	id      supervisor.CgroupID
+	killErr error // why the last write of cgroup.kill failed
+}
+
+// The two ways a listed cgroup is no longer under its name.
+var (
+	errCgroupAbsent   = errors.New("the cgroup is no longer there")
+	errCgroupReplaced = errors.New("another cgroup has its name")
+)
+
+// openOldCgroup opens the directory at path and returns its identity.
+func openOldCgroup(path string) (int, supervisor.CgroupID, error) {
+	var st unix.Stat_t
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, supervisor.CgroupID{}, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, supervisor.CgroupID{}, &os.PathError{Op: "fstat", Path: path, Err: err}
+	}
+	return fd, supervisor.CgroupID{Device: uint64(st.Dev), Inode: st.Ino}, nil
+}
+
+// in calls use with the listed cgroup's directory, open. It answers
+// errCgroupAbsent or errCgroupReplaced, and does not call use, when the name is
+// no longer that directory. Every operation on a listed cgroup goes through it:
+// ctx is looked at before the open and again before use, and its error is the
+// answer. An end of ctx between such a look and the system call after it is not
+// seen.
+func (c *oldCgroup) in(ctx context.Context, use func(dirFD int) error) error {
+	if err := checkManagerContext(ctx); err != nil {
+		return err
+	}
+	fd, id, err := openOldCgroup(c.path)
+	if errors.Is(err, unix.ENOENT) {
+		return errCgroupAbsent
+	}
 	if err != nil {
 		return err
+	}
+	defer unix.Close(fd)
+	if id != c.id {
+		return errCgroupReplaced
+	}
+	if err := checkManagerContext(ctx); err != nil {
+		return err
+	}
+	return use(fd)
+}
+
+// done answers errCgroupAbsent or errCgroupReplaced once the name is no longer
+// the listed directory, and nil while it is or when that cannot be judged.
+func (c *oldCgroup) done(ctx context.Context) error {
+	err := c.in(ctx, func(int) error { return nil })
+	if isCgroupDone(err) {
+		return err
+	}
+	return nil
+}
+
+func isCgroupDone(err error) bool {
+	return errors.Is(err, errCgroupAbsent) || errors.Is(err, errCgroupReplaced)
+}
+
+// kill writes cgroup.kill. A write that failed because the listed cgroup is no
+// longer under its name answers as done does; any other failure is in killErr.
+// A directory without cgroup.kill is such a failure.
+func (c *oldCgroup) kill(ctx context.Context) (done error) {
+	c.killErr = c.in(ctx, func(dirFD int) error { return c.writeKill(ctx, dirFD) })
+	if c.killErr == nil {
+		return nil
+	}
+	if done = c.done(ctx); done == nil && checkManagerContext(ctx) == nil {
+		fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroup.kill %s: %v\n", c.path, c.killErr)
+	}
+	return done
+}
+
+func (c *oldCgroup) writeKill(ctx context.Context, dirFD int) error {
+	path := filepath.Join(c.path, "cgroup.kill")
+	// Without O_CREATE: an absent control file is a failed kill.
+	fd, err := unix.Openat(dirFD, "cgroup.kill", unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	file := os.NewFile(uintptr(fd), path)
+	if err := checkManagerContext(ctx); err != nil {
+		return errors.Join(err, file.Close())
 	}
 	_, err = file.WriteString("1")
 	return errors.Join(err, file.Close())
 }
 
-func anyPopulated(dirs []string) bool {
-	for _, dir := range dirs {
-		if populated(dir) {
+// anyPopulated reports whether a process is read in one of cgroups; false once
+// ctx ends.
+func anyPopulated(ctx context.Context, cgroups []*oldCgroup) bool {
+	for _, cgroup := range cgroups {
+		if ctx.Err() != nil {
+			return false
+		}
+		if populated, err := cgroup.populated(ctx); err == nil && populated {
 			return true
 		}
 	}
 	return false
 }
 
-func populated(root string) bool {
-	data, err := os.ReadFile(filepath.Join(root, "cgroup.events"))
-	return err == nil && strings.Contains(string(data), "populated 1")
-}
-
-// removeCgroupTree removes root and every cgroup below it, deepest first, and
-// reports whether the tree is gone: only root being absent says so, since what
-// could not be listed or stat'ed was not necessarily removed.
-func removeCgroupTree(root string) bool {
-	var dirs []string
-	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-		if err == nil && entry.IsDir() {
-			dirs = append(dirs, path)
+// populated reads whether the listed cgroup holds a process. An error says that
+// it could not be read.
+func (c *oldCgroup) populated(ctx context.Context) (populated bool, err error) {
+	err = c.in(ctx, func(dirFD int) error {
+		var err error
+		if populated, err = supervisor.CgroupPopulation(dirFD); err != nil {
+			return &os.PathError{Op: "read", Path: filepath.Join(c.path, "cgroup.events"), Err: err}
 		}
 		return nil
 	})
-	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
-	for _, dir := range dirs {
-		_ = os.Remove(dir)
+	if err != nil {
+		// A cgroup removed while it was read is gone, not unreadable.
+		if done := c.done(ctx); done != nil {
+			return false, done
+		}
 	}
-	_, err := os.Lstat(root)
-	return errors.Is(err, os.ErrNotExist)
+	return populated, err
+}
+
+// reportReplaced names on stderr a tree left alone because another cgroup has
+// its name; it is in no count.
+func (c *oldCgroup) reportReplaced(done error) {
+	if errors.Is(done, errCgroupReplaced) {
+		fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroup %s left alone: %v\n", c.path, done)
+	}
+}
+
+// remove removes every cgroup below the listed one, deepest first, then its
+// name, and answers in done as the method done does; while the name is still the
+// listed directory, cause is the first failure that kept something in place.
+// Each is removed only while its name is the directory that was opened. Between
+// that comparison and the rmdir a new, empty cgroup could take the name; none
+// does, as no name of these trees is used twice. ctx is looked at as in does,
+// and again before each directory below is listed, before its name is read for
+// that comparison and just before each rmdir.
+func (c *oldCgroup) remove(ctx context.Context) (done, cause error) {
+	cause = c.in(ctx, func(dirFD int) error { return removeCgroupsBelow(ctx, dirFD, c.path) })
+	if err := c.in(ctx, func(int) error { return unix.Rmdir(c.path) }); err != nil && cause == nil {
+		cause = &os.PathError{Op: "rmdir", Path: c.path, Err: err}
+	}
+	if done = c.done(ctx); done != nil {
+		return done, nil
+	}
+	return nil, cause
+}
+
+// removeCgroupsBelow removes the cgroups below the one open as dirFD, which path
+// names, and returns the first failure other than one found already gone.
+func removeCgroupsBelow(ctx context.Context, dirFD int, path string) (first error) {
+	failed := func(op, name string, err error) {
+		if first == nil && err != nil && !errors.Is(err, unix.ENOENT) {
+			first = &os.PathError{Op: op, Path: name, Err: err}
+		}
+	}
+	if err := checkManagerContext(ctx); err != nil {
+		return err
+	}
+	// A descriptor of its own, which lists the directory from its start.
+	fd, err := unix.Openat(dirFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		failed("open", path, err)
+		return first
+	}
+	directory := os.NewFile(uintptr(fd), path)
+	defer directory.Close()
+	if err := checkManagerContext(ctx); err != nil {
+		return err
+	}
+	entries, err := directory.ReadDir(-1)
+	failed("list", path, err)
+	stopped := func() bool {
+		err := checkManagerContext(ctx)
+		if first == nil {
+			first = err
+		}
+		return err != nil
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if stopped() {
+			break
+		}
+		name := filepath.Join(path, entry.Name())
+		child, err := unix.Openat(fd, entry.Name(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			failed("open", name, err)
+			continue
+		}
+		if err := removeCgroupsBelow(ctx, child, name); first == nil {
+			first = err
+		}
+		var opened, named unix.Stat_t
+		if stopped() {
+			_ = unix.Close(child)
+			break
+		}
+		if err := unix.Fstat(child, &opened); err != nil {
+			failed("fstat", name, err)
+		} else if !stopped() {
+			if err := unix.Fstatat(fd, entry.Name(), &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				failed("fstatat", name, err)
+			} else if opened.Dev == named.Dev && opened.Ino == named.Ino && !stopped() {
+				failed("rmdir", name, unix.Unlinkat(fd, entry.Name(), unix.AT_REMOVEDIR))
+			}
+		}
+		_ = unix.Close(child)
+	}
+	return first
 }
 
 // startCgroups counts what start_empty found of the cgroup trees it listed.
+// Each tree is in one count at most: emptied and gone, still holding processes,
+// or not checked. One whose name another cgroup has, and one left with no
+// process read in it, are in none: they are on stderr only. No log record
+// carries the count of those not checked: each is named on stderr, and the
+// start's summary there counts those of the supervisor subtree.
 type startCgroups struct {
 	gone             int   // the directory is no longer there
 	killed, unkilled int   // read as populated, after cgroup.kill was written or failed
+	unchecked        int   // could not be opened or read, or a directory could not be listed
 	killErr          error // the first failure among the unkilled
 }
 
-// count adds the tree at root, with gone as removeCgroupTree reported it and
-// killErr as killCgroup did. A tree that is left but not read as populated is
-// in no count: it is on stderr only.
-func (c *startCgroups) count(root string, gone bool, killErr error) {
+// take opens the cgroup at path, kills it, and removes its tree at once when no
+// process is read in it, and counts it then. It returns the tree that is still
+// to be emptied, or nil; with it, why the population could not be read or the
+// tree not removed, if that was tried.
+func (c *startCgroups) take(ctx context.Context, path string) (left *oldCgroup, cause error) {
+	fd, id, err := openOldCgroup(path)
+	if errors.Is(err, unix.ENOENT) {
+		c.count(errCgroupAbsent, false, nil)
+		return nil, nil
+	}
+	if err != nil {
+		// Without its identity it is not touched again; the check before the
+		// first Host judges what is below the supervisor subtree.
+		c.count(err, false, nil)
+		fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroup not checked: %v\n", err)
+		return nil, nil
+	}
+	_ = unix.Close(fd)
+	cgroup := &oldCgroup{path: path, id: id}
+	done := cgroup.kill(ctx)
+	if done == nil {
+		populated, err := cgroup.populated(ctx)
+		switch {
+		case isCgroupDone(err):
+			done = err
+		case err != nil:
+			cause = err
+		case !populated:
+			done, cause = cgroup.remove(ctx)
+		}
+	}
+	if done == nil {
+		return cgroup, cause
+	}
+	c.count(done, false, nil)
+	cgroup.reportReplaced(done)
+	return nil, nil
+}
+
+// count adds one tree, with err as kill, remove or populated answered it,
+// populated as read and killErr as kill left it.
+func (c *startCgroups) count(err error, populated bool, killErr error) {
 	switch {
-	case gone:
+	case errors.Is(err, errCgroupAbsent):
 		c.gone++
-	case !populated(root):
+	case errors.Is(err, errCgroupReplaced):
+	case err != nil:
+		c.unchecked++
+	case !populated:
 	case killErr == nil:
 		c.killed++
 	default:
@@ -272,7 +663,8 @@ func (c *startCgroups) count(root string, gone bool, killErr error) {
 	}
 }
 
-// records are the log records of the counts. A count of zero has none.
+// records are the log records of the counts. A count of zero has none, and
+// there is none of the trees not checked.
 func (c startCgroups) records() []diag.Record {
 	var records []diag.Record
 	if c.gone > 0 {
@@ -305,20 +697,56 @@ func (c startCgroups) emit(log *diaglog.Writer) {
 	}
 }
 
-// retryEmptyCgroups works only on the cgroups listed at start, never on the
-// supervisor subtree root.
-func retryEmptyCgroups(left []string, log *diaglog.Writer) {
-	for delay := time.Second; len(left) > 0; delay = min(2*delay, time.Minute) {
-		time.Sleep(delay)
-		var still []string
-		for _, dir := range left {
-			gone, _ := killCgroup(dir) // a failure is on stderr
-			if !gone && !removeCgroupTree(dir) {
-				still = append(still, dir)
-				fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroup tree not removed yet: %s\n", dir)
+// retryEmptyCgroups works only on the cgroups listed at start and the sandbox
+// scopes, never on the supervisor subtree root. scopes, if not nil, lists the
+// scopes, which are taken up first; what is left of them waits for no second to
+// empty and is not counted again, as the subtree's trees are by the start. It
+// ends when none of them is left, or ctx is done.
+func retryEmptyCgroups(ctx context.Context, left []*oldCgroup, scopes func(context.Context) []string, log *diaglog.Writer) {
+	if scopes != nil && ctx.Err() == nil {
+		var found startCgroups
+		for _, path := range scopes(ctx) {
+			if ctx.Err() != nil {
+				return
+			}
+			cgroup, cause := found.take(ctx, path)
+			if cause != nil && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroup tree %s not removed yet: %v\n", path, cause)
+			}
+			if cgroup != nil {
+				left = append(left, cgroup)
 			}
 		}
-		startCgroups{gone: len(left) - len(still)}.emit(log)
+		found.emit(log)
+	}
+	for delay := time.Second; len(left) > 0; delay = min(2*delay, time.Minute) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		var still []*oldCgroup
+		gone := 0
+		for _, cgroup := range left {
+			if ctx.Err() != nil {
+				return
+			}
+			// A failed kill is on stderr.
+			done, cause := cgroup.kill(ctx), error(nil)
+			if done == nil {
+				done, cause = cgroup.remove(ctx)
+			}
+			switch {
+			case errors.Is(done, errCgroupAbsent):
+				gone++
+			case done != nil:
+				cgroup.reportReplaced(done)
+			default:
+				still = append(still, cgroup)
+				fmt.Fprintf(os.Stderr, "runv8-manager start_empty: cgroup tree %s not removed yet: %v\n", cgroup.path, cause)
+			}
+		}
+		startCgroups{gone: gone}.emit(log)
 		left = still
 	}
 }
@@ -327,7 +755,8 @@ func retryEmptyCgroups(left []string, log *diaglog.Writer) {
 // group-blockers.list (every closed group and the first condition that keeps
 // it closed; once the Manager exists), rows.jsonl (one
 // {"name","record"} per line; test driver) and then rows.list (the
-// same names, sorted), all atomically in the runtime directory. stop begins no
+// same names, sorted), each replacing its file in the runtime directory by a
+// rename, so that a reader sees one dump of it whole. stop begins no
 // further dump; wait, after stop, waits for the one being written, so that
 // nothing is written once the runtime directory is given up.
 func dumpOnSignal(runtimeDir string, dump func() (map[string][]byte, []string, bool)) (stop func(), wait func(context.Context) error) {
@@ -353,10 +782,31 @@ func dumpOnSignal(runtimeDir string, dump func() (map[string][]byte, []string, b
 			return ctx.Err()
 		}
 	}
+	// The staging file is made anew. Whatever has its name is removed, never
+	// opened and truncated, and nothing is written when it cannot be removed, as
+	// when something is mounted on it. A dump that fails leaves the one before
+	// it and no staging file, and says why on standard error.
+	staged := func(name string, lines []string) error {
+		tmp := filepath.Join(runtimeDir, dumpStagingName(name))
+		if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		_, err = file.WriteString(strings.Join(lines, "\n") + "\n")
+		if err = errors.Join(err, file.Close()); err == nil {
+			err = os.Rename(tmp, filepath.Join(runtimeDir, name))
+		}
+		if err != nil {
+			err = errors.Join(err, os.Remove(tmp))
+		}
+		return err
+	}
 	write := func(name string, lines []string) {
-		tmp := filepath.Join(runtimeDir, "."+name+".tmp")
-		if os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o600) == nil {
-			_ = os.Rename(tmp, filepath.Join(runtimeDir, name))
+		if err := staged(name, lines); err != nil {
+			fmt.Fprintf(os.Stderr, "runv8-manager: dump %s: %v\n", name, err)
 		}
 	}
 	go func() {
@@ -374,7 +824,7 @@ func dumpOnSignal(runtimeDir string, dump func() (map[string][]byte, []string, b
 			}
 			records, blockers, managed := dump()
 			if managed {
-				write("group-blockers.list", blockers)
+				write(dumpBlockersName, blockers)
 			}
 			names := make([]string, 0, len(records))
 			var lines []string
@@ -388,8 +838,8 @@ func dumpOnSignal(runtimeDir string, dump func() (map[string][]byte, []string, b
 				}
 			}
 			sort.Strings(names)
-			write("rows.jsonl", lines)
-			write("rows.list", names)
+			write(dumpRowsName, lines)
+			write(dumpRowNamesName, names)
 		}
 	}()
 	return stop, wait

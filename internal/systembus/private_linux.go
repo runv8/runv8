@@ -49,6 +49,10 @@ var (
 	ErrNoDeadline = errors.New("systembus: the context has no deadline")
 )
 
+// managerInterface is the interface of systemd's manager object, and of its
+// signals.
+const managerInterface = destination + ".Manager"
+
 // Conn is one authenticated connection to PID 1's private socket, bound to the
 // context given to Open for its whole life: the context's deadline is the
 // socket's deadline, and when the context ends every blocked read, write and
@@ -63,6 +67,14 @@ type Conn struct {
 	aborted  chan struct{} // closed when the watch's function has run
 	pings    map[uint32]struct{}
 	serial   uint32
+	// While UnitJob waits, jobUnit is its unit and jobs holds the results of
+	// that unit's jobs seen removed, by job. awaited is the job's path once the
+	// answer has given it; if its result has not come by then, the others are
+	// dropped and only its result is kept from there on. All three are zero
+	// otherwise.
+	jobs    map[dbus.ObjectPath]string
+	jobUnit string
+	awaited dbus.ObjectPath
 
 	mu     sync.Mutex
 	broken error
@@ -301,6 +313,7 @@ const (
 func (c *Conn) classify(msg *dbus.Message, want uint32) (replyKind, error) {
 	switch msg.Type {
 	case dbus.TypeSignal:
+		c.noteJobRemoved(msg)
 		return replyNone, nil
 	case dbus.TypeMethodReply, dbus.TypeError:
 	default:
@@ -428,30 +441,92 @@ func (c *Conn) Call(path dbus.ObjectPath, member string, args ...interface{}) ([
 		return nil, c.wrap(err)
 	}
 	for {
-		select {
-		case r, ok := <-c.msgs:
-			if !ok {
-				return nil, c.wrap(c.failure(ErrClosed))
-			}
-			if r.err != nil {
-				return nil, c.wrap(c.failure(r.err))
-			}
-			kind, err := c.classify(r.msg, serial)
-			if err != nil {
-				c.poison(err)
-				return nil, err
-			}
-			if kind != replyCall {
-				continue
-			}
-			if r.msg.Type == dbus.TypeError {
-				return nil, errorOf(r.msg)
-			}
-			return r.msg.Body, nil
-		case <-c.ctx.Done():
-			c.poison(c.ctx.Err())
-			return nil, c.ctx.Err()
+		msg, kind, err := c.next(serial)
+		if err != nil {
+			return nil, err
 		}
+		if kind != replyCall {
+			continue
+		}
+		if msg.Type == dbus.TypeError {
+			return nil, errorOf(msg)
+		}
+		return msg.Body, nil
+	}
+}
+
+// next takes the next message and says what it answers (classify). It returns
+// with the context's end, or any failure of the connection, as the error.
+func (c *Conn) next(want uint32) (*dbus.Message, replyKind, error) {
+	select {
+	case r, ok := <-c.msgs:
+		if !ok {
+			return nil, replyNone, c.wrap(c.failure(ErrClosed))
+		}
+		if r.err != nil {
+			return nil, replyNone, c.wrap(c.failure(r.err))
+		}
+		kind, err := c.classify(r.msg, want)
+		if err != nil {
+			c.poison(err)
+			return nil, replyNone, err
+		}
+		return r.msg, kind, nil
+	case <-c.ctx.Done():
+		c.poison(c.ctx.Err())
+		return nil, replyNone, c.ctx.Err()
+	}
+}
+
+// UnitJob asks systemd's manager, by member ("StartUnit" or "StopUnit"), for a
+// job on the unit name, replacing none, and waits until the job is removed. It
+// returns the job's result, "done" for one that did what it was asked. No
+// Subscribe is sent: on such a private connection, PID 1 has been seen to send
+// the end of a job asked for on it. The context's end ends the wait, not the
+// job. name must be the unit's own name, as the signal gives it back.
+func (c *Conn) UnitJob(member, name string) (string, error) {
+	// Kept from before the call: the job can be gone before its answer is read.
+	c.jobs, c.jobUnit = map[dbus.ObjectPath]string{}, name
+	defer func() { c.jobs, c.jobUnit, c.awaited = nil, "", "" }()
+	body, err := c.Call(pingPath, managerInterface+"."+member, name, "fail")
+	if err != nil {
+		return "", err
+	}
+	var job dbus.ObjectPath
+	if err := dbus.Store(body, &job); err != nil {
+		return "", c.failure(fmt.Errorf("%w: %s answered no job: %v", ErrProtocol, member, err))
+	}
+	c.awaited = job
+	if _, ok := c.jobs[job]; !ok {
+		// What came before the answer is of other jobs of the unit.
+		clear(c.jobs)
+	}
+	for {
+		if result, ok := c.jobs[job]; ok {
+			return result, nil
+		}
+		if _, _, err := c.next(0); err != nil {
+			return "", err
+		}
+	}
+}
+
+// noteJobRemoved keeps the result that a JobRemoved signal (id, job, unit,
+// result) gives of a job UnitJob may be waiting for.
+func (c *Conn) noteJobRemoved(msg *dbus.Message) {
+	if c.jobs == nil {
+		return
+	}
+	iface, _ := msg.Headers[dbus.FieldInterface].Value().(string)
+	member, _ := msg.Headers[dbus.FieldMember].Value().(string)
+	if iface != managerInterface || member != "JobRemoved" || len(msg.Body) != 4 {
+		return
+	}
+	job, isJob := msg.Body[1].(dbus.ObjectPath)
+	unit, isUnit := msg.Body[2].(string)
+	result, isResult := msg.Body[3].(string)
+	if isJob && isUnit && unit == c.jobUnit && isResult && (c.awaited == "" || job == c.awaited) {
+		c.jobs[job] = result
 	}
 }
 

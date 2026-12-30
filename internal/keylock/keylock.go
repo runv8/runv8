@@ -28,17 +28,33 @@ func (s *Set) Lock(name string) (unlock func()) {
 
 // LockUnless is Lock that gives up when done or stop is closed: then locked is
 // false, nothing is held and there is nothing to give back. A nil channel is
-// never closed. A lock that is free as a channel closes can still be taken.
+// never closed. A lock that becomes free when a channel is already closed is
+// not taken.
 func (s *Set) LockUnless(name string, done, stop <-chan struct{}) (unlock func(), locked bool) {
 	l := s.use(name)
 	select {
 	case <-l.token:
-		return s.held(name, l), true
+		// select takes any ready case, so what was closed is looked at again.
+		unlock = s.held(name, l)
+		if closed(done) || closed(stop) {
+			unlock()
+			return nil, false
+		}
+		return unlock, true
 	case <-done:
 	case <-stop:
 	}
 	s.leave(name, l)
 	return nil, false
+}
+
+func closed(channel <-chan struct{}) bool {
+	select {
+	case <-channel:
+		return true
+	default:
+		return false
+	}
 }
 
 // use counts the caller as a user of name's lock, before it waits for it.

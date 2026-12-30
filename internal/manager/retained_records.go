@@ -7,21 +7,29 @@ import (
 )
 
 // A finalized app task leaves its tombstone and its delete request: the
-// answer to a Delete or a State that comes again for the same bundle. Nothing
-// asks once the bundle is gone, so the pair is dropped then and not before
-// the sandbox's final retirement, which drops what is left. The task's row
-// goes at finalization, and the owner's LastCreateSequence remembers that its
-// sequence was used.
+// answer to a Delete or a State that comes again for the same bundle. The pair
+// is dropped once the bundle is seen gone and not before, and the sandbox's
+// final retirement drops what is left. A bundle only moved away for a while is
+// seen gone too: on a Gateway it is the lease, not these records, that still
+// refuses a Create of a bundle whose Delete was recorded. The task's row goes
+// at finalization, and the owner's LastCreateSequence remembers that its
+// sequence was used. No pair is dropped while an older tombstone of its task ID
+// stays: the delete launcher is answered for the newest generation there is,
+// and would be given the older one's answer. Nor is a pair dropped before the
+// answer of its recorded Delete is stored, where one would be: that of the
+// latest task made from a bundle, while the bundle's claim is there. A bundle
+// which comes back is answered from there.
 
 // sweepRetainedRecords drops the tombstone and the delete request, as one
 // unit, of each finalized app task of an ordinary sandbox whose bundle is
-// gone. The bundle is read outside m.mu; a pair is dropped only when it is
-// still there afterwards.
+// gone. The bundle is read, and the answer of a recorded Delete stored,
+// outside m.mu; a pair is dropped only when it is still there afterwards.
 func (m *Manager) sweepRetainedRecords() {
 	type candidate struct {
-		key      hostproto.TaskKey
-		dir      string
-		identity bundle.Identity
+		target deleteTarget
+		// deleted: a Delete is recorded, and answer is what it is given.
+		deleted bool
+		answer  api.DeleteDeadResponse
 	}
 	m.mu.Lock()
 	if !m.ready || m.poisoned {
@@ -33,18 +41,29 @@ func (m *Manager) sweepRetainedRecords() {
 	var candidates []candidate
 	for key := range m.tombstones {
 		if m.retainedPairSweepableLocked(key, named) {
-			tomb := m.tombstones[key]
-			candidates = append(candidates, candidate{key: key, dir: tomb.BundleDir, identity: bundleIdentityOf(*tomb.BundleIdentity)})
+			c := candidate{target: deleteTargetForTombstone(m.tombstones[key])}
+			if _, c.deleted = m.deleteRequests[key]; c.deleted {
+				c.answer, _ = m.deleteAnswerLocked(key)
+			}
+			candidates = append(candidates, c)
 		}
 	}
 	m.mu.Unlock()
-	var gone []hostproto.TaskKey
+	// The pairs to drop, each with whether it has a Delete, whose answer is then
+	// confirmed.
+	drop := make(map[hostproto.TaskKey]bool)
 	for _, c := range candidates {
-		if bundle.Gone(roots, c.dir, c.identity) {
-			gone = append(gone, c.key)
+		if !bundle.Gone(roots, c.target.directory, bundleIdentityOf(*c.target.identity)) {
+			continue
 		}
+		if c.deleted {
+			if _, unrecorded, err := m.confirmDeleteAnswer(c.target, c.answer); err != nil || unrecorded {
+				continue // the next pass tries again
+			}
+		}
+		drop[c.target.key] = c.deleted
 	}
-	if len(gone) == 0 {
+	if len(drop) == 0 {
 		return
 	}
 	m.mu.Lock()
@@ -53,11 +72,34 @@ func (m *Manager) sweepRetainedRecords() {
 		return
 	}
 	named = m.hostExitNamesLocked()
-	for _, key := range gone {
-		if m.retainedPairSweepableLocked(key, named) {
-			delete(m.tombstones, key)
-			delete(m.deleteRequests, key)
+	for key, confirmed := range drop {
+		// A Delete recorded since the pass looked has its answer still to be
+		// confirmed.
+		if _, deleted := m.deleteRequests[key]; deleted && !confirmed || !m.retainedPairSweepableLocked(key, named) {
+			delete(drop, key)
 		}
+	}
+	// The lowest sequence which stays, for each task ID of a sandbox under an
+	// owner session: the generations currentDeleteTargetLocked compares.
+	type generations struct{ sandbox, task, session string }
+	of := func(key hostproto.TaskKey) generations {
+		return generations{m.tombstones[key].SandboxID, key.TaskID, key.Generation.OwnerSession}
+	}
+	stays := make(map[generations]uint64)
+	for key := range m.tombstones {
+		if _, dropped := drop[key]; !dropped {
+			id := of(key)
+			if lowest, ok := stays[id]; !ok || key.Generation.CreateSequence < lowest {
+				stays[id] = key.Generation.CreateSequence
+			}
+		}
+	}
+	for key := range drop {
+		if lowest, ok := stays[of(key)]; ok && lowest < key.Generation.CreateSequence {
+			continue
+		}
+		delete(m.tombstones, key)
+		delete(m.deleteRequests, key)
 	}
 }
 

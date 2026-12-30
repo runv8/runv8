@@ -144,21 +144,22 @@ func New(cfg Config) *Writer {
 // Debug reports whether DEBUG records are written.
 func (w *Writer) Debug() bool { return w != nil && w.debug }
 
-// Emit validates r, then admits and queues it or counts it as dropped. It
-// never waits and takes only the writer's own mutex, so it may be called under
-// a product lock.
-func (w *Writer) Emit(r diag.Record) {
+// Emit validates r, then admits and queues it or counts it as dropped, and
+// reports whether it was queued: a caller that owes a record tries again on
+// false. It never waits and takes only the writer's own mutex, so it may be
+// called under a product lock.
+func (w *Writer) Emit(r diag.Record) (queued bool) {
 	if w == nil {
-		return
+		return false
 	}
 	if r.Level == diag.LevelDebug && !w.debug {
-		return
+		return false
 	}
 	r.Sanitize()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
-		return
+		return false
 	}
 	now := time.Now()
 	w.stats.Emitted[r.Level]++
@@ -172,7 +173,7 @@ func (w *Writer) Emit(r diag.Record) {
 	}
 	if w.queued >= limit {
 		w.drop(func(d *diag.Dropped) { d.Queue++ })
-		return
+		return false
 	}
 	ok := false
 	switch {
@@ -189,7 +190,7 @@ func (w *Writer) Emit(r diag.Record) {
 	}
 	if !ok {
 		w.drop(func(d *diag.Dropped) { d.Rate++ })
-		return
+		return false
 	}
 	r.Stamp(now)
 	w.queued++
@@ -197,6 +198,7 @@ func (w *Writer) Emit(r diag.Record) {
 		w.stats.QueueHighWater = w.queued
 	}
 	w.queue <- r // cannot block: queued < QueueCap is kept under w.mu
+	return true
 }
 
 func (w *Writer) drop(count func(*diag.Dropped)) {

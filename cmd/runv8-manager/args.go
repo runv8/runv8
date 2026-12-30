@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/runv8/runv8/internal/api"
-	"github.com/runv8/runv8/internal/crioexits"
+	"github.com/runv8/runv8/internal/criruntime"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/hostpool"
 	"github.com/runv8/runv8/internal/manager"
@@ -55,8 +55,14 @@ type managerOptions struct {
 	// creates (--stdio-roots, comma-separated), such as CRI-O's runtime root.
 	stdioRoots  []string
 	rootfsRoots []string
+	// placementDir is the directory of a Gateway's placement Manager
+	// (RUNV8_GATEWAY_PLACEMENT_DIR, checked), "" for another Manager.
+	placementDir string
 	// crioExitsDir is CRI-O's exits directory (--crio-exits-dir), "" elsewhere.
-	crioExitsDir          string
+	crioExitsDir string
+	// keptNames are the names, besides the Manager's own, that a start keeps
+	// in the runtime directory for what the container runtime needs.
+	keptNames             []string
 	deadDeleteTimeout     time.Duration
 	abandonedSandboxAfter time.Duration
 	hostStartupBudget     time.Duration
@@ -76,6 +82,21 @@ type managerOptions struct {
 // errNoLongerSupported marks an option or policy value the Manager refuses
 // because the mode it selected was removed.
 var errNoLongerSupported = errors.New("is no longer supported")
+
+// errRuntimeDirTooLong marks a --runtime-dir under which the task service
+// socket of a sandbox with a 64-character ID does not fit; the start failure
+// then gives maxRuntimeDirBytes as the limit.
+var errRuntimeDirTooLong = errors.New("too long for the task service socket of a 64-character ID")
+
+// errReservedName marks a configured path at a name that is written over.
+var errReservedName = errors.New("a name runv8 itself uses")
+
+// maxRuntimeDirBytes is the longest --runtime-dir under which the task service
+// socket of a sandbox whose ID has 64 characters fits in a socket address. The
+// runtimes runv8 supports, containerd and CRI-O, make sandbox IDs of that
+// length, so under a longer directory not one sandbox could be created: the
+// start is refused.
+var maxRuntimeDirBytes = api.TaskServiceSocketPathMaxBytes - len(api.TaskServiceSocketPath("/", strings.Repeat("a", 64)))
 
 // The caller retains the parser error. Startup diagnostics encode only the
 // option, through the diagnostic schema's closed vocabulary.
@@ -284,16 +305,16 @@ func parseArgs(args []string) (managerOptions, error) {
 	}
 	if value, ok := values["bundle-roots"]; ok {
 		for _, root := range strings.Split(value, ",") {
-			if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root || strings.IndexByte(root, 0) >= 0 {
-				return refusedManagerOption("--bundle-roots", errors.New("--bundle-roots must be comma-separated clean absolute paths"))
+			if root == "" || root == "/" || !filepath.IsAbs(root) || filepath.Clean(root) != root || strings.IndexByte(root, 0) >= 0 {
+				return refusedManagerOption("--bundle-roots", errors.New("--bundle-roots must be comma-separated clean absolute paths other than /"))
 			}
 			options.bundleRoots = append(options.bundleRoots, root)
 		}
 	}
 	if value, ok := values["stdio-roots"]; ok {
 		for _, root := range strings.Split(value, ",") {
-			if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root || strings.ContainsAny(root, "\x00:") {
-				return refusedManagerOption("--stdio-roots", errors.New("--stdio-roots must be comma-separated clean absolute paths"))
+			if root == "" || root == "/" || !filepath.IsAbs(root) || filepath.Clean(root) != root || strings.ContainsAny(root, "\x00:") {
+				return refusedManagerOption("--stdio-roots", errors.New("--stdio-roots must be comma-separated clean absolute paths other than /"))
 			}
 			options.stdioRoots = append(options.stdioRoots, root)
 		}
@@ -307,10 +328,11 @@ func parseArgs(args []string) (managerOptions, error) {
 		}
 	}
 	if value, ok := values["crio-exits-dir"]; ok {
-		if err := crioexits.CheckDir(value); err != nil {
+		if err := criruntime.CheckExitsDir(value); err != nil {
 			return refusedManagerOption("--crio-exits-dir", fmt.Errorf("--crio-exits-dir: %w", err))
 		}
 		options.crioExitsDir = value
+		options.keptNames = append(options.keptNames, criruntime.MarkerDirectory)
 	}
 	for name := range values {
 		switch name {
@@ -333,11 +355,19 @@ func parseArgs(args []string) (managerOptions, error) {
 	if !validManagerOptionPath(options.runtimeDir) {
 		return refusedManagerOption("--runtime-dir", errors.New("--runtime-dir must be a clean absolute path"))
 	}
+	// Task service sockets are made under --runtime-dir, and a Gateway's under the
+	// placement Manager's, which judges that one.
+	if !options.gateway && len(options.runtimeDir) > maxRuntimeDirBytes {
+		return refusedManagerOption("--runtime-dir", fmt.Errorf("%w: --runtime-dir must be at most %d bytes", errRuntimeDirTooLong, maxRuntimeDirBytes))
+	}
 	if options.gateway && (options.runtimeDir == defaultRuntimeDir || pathWithin(options.runtimeDir, defaultRuntimeDir) || pathWithin(defaultRuntimeDir, options.runtimeDir)) {
 		return refusedManagerOption("--runtime-dir", errors.New("gateway runtime must not overlap the shared runtime"))
 	}
-	if options.gateway && options.logPath != "" && pathWithin(options.runtimeDir, options.logPath) {
-		return refusedManagerOption("--log", errors.New("gateway log must be outside the runtime directory"))
+	// In the runtime directory it would be one of the files the start clears
+	// away; a placement Manager clears none. The open judges the directory
+	// under its other names too (checkLogPlace).
+	if options.logPath != "" && !options.placement && pathWithin(options.runtimeDir, options.logPath) {
+		return refusedManagerOption("--log", fmt.Errorf("%w: --log must be outside --runtime-dir", errLogOptionRefused))
 	}
 	if options.managerSocket == "" {
 		options.managerSocket = filepath.Join(options.runtimeDir, "manager.sock")
@@ -364,6 +394,23 @@ func parseArgs(args []string) (managerOptions, error) {
 		}
 		return refusedManagerOption(outside, errors.New("manager socket and policy must be under --runtime-dir"))
 	}
+	for _, name := range []string{"manager-socket", "policy-file"} {
+		path, ok := paths[name]
+		if !ok {
+			continue
+		}
+		relative, err := filepath.Rel(options.runtimeDir, path)
+		top, _, _ := strings.Cut(relative, "/")
+		if err != nil || options.reserves(top) {
+			return refusedManagerOption("--"+name, fmt.Errorf("--%s must not use %s in --runtime-dir, %w", name, top, errReservedName))
+		}
+		if prestartReplaces(path, name == "policy-file") {
+			return refusedManagerOption("--"+name, fmt.Errorf("--%s must not be %s, %w: a unit's prestart replaces it", name, path, errReservedName))
+		}
+	}
+	if policy, socket := options.policyFile, options.managerSocket; policy == socket || pathWithin(policy, socket) || pathWithin(socket, policy) {
+		return refusedManagerOption("--policy-file", fmt.Errorf("--policy-file and --manager-socket must be different files, neither below the other: each is %w", errReservedName))
+	}
 	if err := podcgroup.ValidateConfig(options.cgroupDriver, options.cgroupRoot); err != nil {
 		option := "--cgroup-root"
 		if options.cgroupDriver != "systemd" && options.cgroupDriver != "cgroupfs" {
@@ -374,6 +421,15 @@ func parseArgs(args []string) (managerOptions, error) {
 	if options.dedicated && options.cgroupDriver != "systemd" {
 		// A dedicated Host is a transient systemd unit in the Pod's cgroup.
 		return refusedManagerOption("--cgroup-driver", errors.New("--dedicated requires the systemd cgroup driver"))
+	}
+	// Judged here, before the log is opened: the --log path is judged against
+	// this directory too.
+	if options.gateway {
+		root := os.Getenv(gatewayPlacementDirEnv)
+		if err := checkGatewayPlacementRoot(options, root); err != nil {
+			return managerOptions{}, err
+		}
+		options.placementDir = root
 	}
 	return options, nil
 }
@@ -617,14 +673,11 @@ func cleanAbsolutePath(path string) bool {
 	return path != "" && filepath.IsAbs(path) && filepath.Clean(path) == path && strings.IndexByte(path, 0) < 0
 }
 
-// checkGatewayPlacementRoot checks RUNV8_GATEWAY_PLACEMENT_DIR (root). A Gateway needs it, a distinct
-// absolute sibling of its runtime directory: the placement Manager records each Pod it hands over
-// there, and a Gateway that could start without it could take Pods on its own. Any other role
+// checkGatewayPlacementRoot checks a Gateway's RUNV8_GATEWAY_PLACEMENT_DIR (root). It needs one, a
+// distinct absolute sibling of its runtime directory: the placement Manager records each Pod it hands
+// over there, and a Gateway that could start without it could take Pods on its own. Any other role
 // ignores the variable.
 func checkGatewayPlacementRoot(options managerOptions, root string) error {
-	if !options.gateway {
-		return nil
-	}
 	if root == "" {
 		return errors.New("gateway requires RUNV8_GATEWAY_PLACEMENT_DIR, the directory of the placement Manager's hand-overs")
 	}

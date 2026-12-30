@@ -134,7 +134,7 @@ type managerControlSocketOwner struct {
 
 func newPlacementControlSocketOwner(lock *managerRuntimeWriterLock, runtimeDir, socketPath, managerBootID string) (*managerControlSocketOwner, error) {
 	name := filepath.Base(socketPath)
-	if filepath.Dir(socketPath) != runtimeDir || name == ".placement-sock" || name == placementSocketPinName || strings.HasPrefix(name, placementSocketPinName+".tmp-") {
+	if filepath.Dir(socketPath) != runtimeDir || reservedRuntimeName(name, layoutPlacement) {
 		return nil, errors.New("placement socket must be in the locked runtime directory and use an unreserved name")
 	}
 	owner, err := newManagerControlSocketOwner(lock, runtimeDir, socketPath, managerBootID)
@@ -372,13 +372,9 @@ func (owner *managerControlSocketOwner) Listen(ctx context.Context, socketPath s
 	if err := checkManagerContext(ctx); err != nil {
 		return nil, managerControlSocketIdentity{}, err
 	}
-	const placementStage = ".placement-sock"
 	bindName, bindPath := owner.socketName, owner.socketPath
 	if owner.placement {
-		if owner.socketName == placementStage {
-			return nil, managerControlSocketIdentity{}, errors.New("placement socket path conflicts with staging name")
-		}
-		bindName = placementStage
+		bindName = placementSocketStageName
 		bindPath = fmt.Sprintf("/proc/self/fd/%d/%s", owner.socketParentFD, bindName)
 	}
 	config := net.ListenConfig{Control: privateManagerSocketControl}
@@ -723,6 +719,9 @@ func readCurrentManagerStartTimeTicks() (uint64, error) {
 	return startTicks, nil
 }
 
+// checkManagerContext fails once ctx has ended or its deadline has passed. It is
+// asked before a step that changes something is begun; a step that was begun in
+// time is allowed to end.
 func checkManagerContext(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("manager operation context is nil")

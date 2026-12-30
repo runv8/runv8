@@ -53,7 +53,7 @@ Without `--cri-o`, `install.sh` needs `/usr/local/bin/k3s` and installs nothing 
 
 `--cri-o` is for a node whose kubelet already uses CRI-O; it does not switch a node from containerd to CRI-O. It needs CRI-O 1.36.8 or later (1.37.3 or later for 1.37). With an older CRI-O a restart of a runv8 service leaves Pods that cannot be deleted, and CRI-O crashes at its next start; `install.sh` refuses one, or one whose version it cannot read, before it changes anything.
 
-**Directories.** `install.sh` does not read CRI-O's configuration, so it assumes CRI-O's defaults. If you changed the storage directories (`runroot`, `root`) or `container_exits_dir` (default `/var/run/crio/exits`; runv8 needs it in `/run`, outside its own directories), say so before you install, in a `70-local.conf` in each of `/etc/systemd/system/runv8-manager.service.d/`, `runv8-dedicated.service.d/` and `runv8-gw@.service.d/`, with the lines for what you changed:
+**Directories.** `install.sh` does not read CRI-O's configuration, so it assumes CRI-O's defaults. If you changed the storage directories (`runroot`, `root`) or `container_exits_dir` (default `/var/run/crio/exits`; runv8 needs it in `/run`, outside its own directories), say so before you install, in a `70-local.conf` in the drop-in directory of each unit your layout installs (`/etc/systemd/system/runv8-manager.service.d/` and, without `--single-manager`, also `runv8-dedicated.service.d/` and `runv8-gw@.service.d/`), with the lines for what you changed:
 
 ```ini
 [Service]
@@ -78,7 +78,15 @@ On a node without `/usr/local/bin/k3s`, `install.sh` does not touch the cluster:
 kubectl apply -f deploy/runtimeclass.yaml
 ```
 
-CRI-O learns that a container ended from the answer to one call on its connection to the Pod's task service, and it does not open that connection again. So runv8 also tells it as `conmon` does for other containers, with an empty file named after the container in the exits directory: the Manager or Gateway makes it when a task ends, and when a runv8 service itself ends (stopped, restarted or killed), `runv8-manager --leave-crio-exits`, which its unit runs in `ExecStopPost=`, makes it for the containers whose task socket no process holds any more.
+CRI-O learns that a container ended from the answer to one call on its connection to the Pod's task service, and it does not open that connection again. So runv8 also tells it as `conmon` does for other containers, with an empty file named after the container in the exits directory: the Manager or Gateway makes it when a task ends, and when a runv8 service itself ends (stopped, restarted or killed), `runv8-manager --leave-crio-exits`, which its unit runs in `ExecStopPost=`, makes it for the containers whose Manager or Gateway no longer runs. Every installed runv8 unit must name CRI-O's own `container_exits_dir`.
+
+CRI-O starts to watch its exits directory after it has restored its containers, and can miss files made before that. While an exit file is there, runv8 therefore exchanges it with a second file, which makes another event.
+
+The first retry is due after 5 seconds, and each successful exchange doubles the wait for the next. For the containers of a Gateway which has ended, the placement Manager retries in its periodic sweep, which normally starts 30 seconds after the previous one finished, so those retries can come later.
+
+CRI-O can process one exit more than once: `PostStop` hooks and NRI plugins must tolerate repeated calls for one container. After five successful exchanges for one container, runv8 records `task.exit_file_repeated`, once for each run of a Manager or Gateway whose exits it retries. Restarting the process that retries resets the count and the warning.
+
+For tasks created from CRI-O bundles, the task service returns exit code 255 in `State` until it confirms the exit. If CRI-O cannot retrieve the final status, it can keep 255 even after a successful exit, and a Job or a Pod with `restartPolicy: OnFailure` can then repeat completed work.
 
 What `--cri-o` installs besides the executables, the units and the policy of the tables above:
 
@@ -189,7 +197,7 @@ Leave room for replacing Pods. During a rolling update, a Deployment can have up
 
 ## Stopping and restarting the Manager (the `--single-manager` layout)
 
-In the default (Gateway) layout, stop them with `systemctl stop runv8-manager`, `systemctl stop runv8-dedicated` and `systemctl stop 'runv8-gw@*.service'` (the Gateways). On a reinstall, `install.sh` stops all of them before it replaces them. The rest of this section describes the `--single-manager` layout.
+In the default (Gateway) layout, stop them with `systemctl stop runv8-manager`, `systemctl stop runv8-dedicated` and `systemctl stop 'runv8-gw@*.service'` (the Gateways). On a reinstall, `install.sh` stops all of them before it replaces them. While a runv8 service runs, do not replace `/run/runv8` with another directory: a lock on it keeps a single Manager and Gateways apart. The rest of this section describes the `--single-manager` layout.
 
 - `systemctl stop runv8-manager`: the stop signal reaches only the Manager (the unit's `KillMode=mixed`). The Manager and the TaskService and Front that run in it stop. systemd then ends the Hosts that are still in the unit.
 - `systemctl start runv8-manager` (or `restart`): the Manager does not take over the previous state and starts empty. With the default restart policy, kubelet recreates the containers of the runv8 Pods.

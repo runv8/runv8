@@ -46,7 +46,7 @@ func apiExit(exit Exit) api.Exit {
 func apiSnapshot(snapshot Snapshot) api.Snapshot {
 	out := api.Snapshot{
 		Key: apiTaskKey(snapshot.Key), State: api.State(snapshot.State), TaskKind: api.TaskKind(snapshot.TaskKind),
-		BundleDir: snapshot.BundleDir, Stdout: snapshot.Stdout, Stderr: snapshot.Stderr, Terminal: snapshot.Terminal,
+		BundleDir: snapshot.BundleDir, AnnotationFamily: snapshot.AnnotationFamily, Stdout: snapshot.Stdout, Stderr: snapshot.Stderr, Terminal: snapshot.Terminal,
 		TaskPID: snapshot.TaskPID, HostID: snapshot.HostID, HostPID: snapshot.HostPID, WorkerID: snapshot.WorkerID,
 	}
 	if snapshot.Exit != nil {

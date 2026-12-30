@@ -509,8 +509,7 @@ func (c *rpcConn) dispatch(message JSONMessage) (any, error) {
 			return *answer, nil
 		}
 		c.acceptedDelete = call
-		response, err := call.await(ctx)
-		return response, err
+		return call.await(ctx)
 	case api.MethodBootstrapEnsureTaskService:
 		if c.peer.UID != uint32(os.Geteuid()) {
 			return nil, ErrInvalidOwner

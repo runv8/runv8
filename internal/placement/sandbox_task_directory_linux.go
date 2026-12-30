@@ -91,7 +91,7 @@ func storeTaskPinRecord(dir int, name, prefix string, data []byte) error {
 	}
 	err = unix.Renameat2(dir, tmp, dir, name, unix.RENAME_NOREPLACE)
 	if err == unix.EEXIST {
-		fd, err = unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		fd, err = openRecord(dir, name, unix.O_RDONLY)
 		if err != nil {
 			return err
 		}
@@ -216,7 +216,7 @@ func sandboxTaskDirectoryReservation(path, runtimeDir string, lockFD int, assign
 
 func readTaskDirectoryReservation(dir int, name string) (SandboxTaskDirectoryReservation, error) {
 	var r SandboxTaskDirectoryReservation
-	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	fd, err := openRecord(dir, name, unix.O_RDONLY)
 	if err != nil {
 		return r, err
 	}

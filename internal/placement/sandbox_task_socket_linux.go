@@ -220,7 +220,7 @@ func verifyTaskSocketFD(directory, socketFD int) (fsguard.Pin, error) {
 
 func readTaskSocketPin(dir int, name string) (taskSocketPin, error) {
 	var record taskSocketPin
-	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	fd, err := openRecord(dir, name, unix.O_RDONLY)
 	if err != nil {
 		return record, err
 	}

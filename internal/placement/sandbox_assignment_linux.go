@@ -144,7 +144,7 @@ func RemoveSandboxAssignment(path, root string, lockFD int, want SandboxAssignme
 
 func loadSandboxAssignment(dir int, sandboxID string, stat *unix.Stat_t, heldFile **os.File) (SandboxAssignment, error) {
 	var r SandboxAssignment
-	fd, err := unix.Openat(dir, sandboxID+".assignment", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	fd, err := openRecord(dir, sandboxID+".assignment", unix.O_RDONLY)
 	if err != nil {
 		return r, err
 	}

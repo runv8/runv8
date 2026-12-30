@@ -13,6 +13,8 @@ RuntimeDirectory=runv8-gw-%i
 RuntimeDirectoryMode=0700
 KillMode=control-group
 Environment=RUNV8_GATEWAY_PLACEMENT_DIR=/run/runv8
+# --runtime-dir, for the commands a drop-in adds (deploy/runv8-cri-o.conf).
+Environment=RUNV8_RUNTIME_DIR=/run/runv8-gw-%i
 # The directories of the container runtime that the Gateway trusts: k3s's containerd here. On a
 # CRI-O node a drop-in replaces them (deploy/runv8-cri-o.conf). The prestart reads them too.
 Environment=RUNV8_BUNDLE_ROOTS=/run/k3s/containerd/io.containerd.runtime.v2.task

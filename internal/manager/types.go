@@ -1,6 +1,8 @@
 package manager
 
 import (
+	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/criruntime"
 	"github.com/runv8/runv8/internal/diaglog"
 	"github.com/runv8/runv8/internal/fsguard"
 	"github.com/runv8/runv8/internal/podcgroup"
@@ -140,18 +142,19 @@ type StopRequest struct {
 }
 
 type Snapshot struct {
-	Key       hostproto.TaskKey `json:"key"`
-	State     State             `json:"state"`
-	TaskKind  TaskKind          `json:"task_kind"`
-	BundleDir string            `json:"bundle_dir"`
-	Stdout    string            `json:"stdout,omitempty"`
-	Stderr    string            `json:"stderr,omitempty"`
-	Terminal  bool              `json:"terminal"`
-	TaskPID   int               `json:"task_pid"`
-	HostID    string            `json:"host_id,omitempty"`
-	HostPID   int               `json:"host_pid,omitempty"`
-	WorkerID  uint16            `json:"worker_id,omitempty"`
-	Exit      *Exit             `json:"exit,omitempty"`
+	Key              hostproto.TaskKey `json:"key"`
+	State            State             `json:"state"`
+	TaskKind         TaskKind          `json:"task_kind"`
+	BundleDir        string            `json:"bundle_dir"`
+	AnnotationFamily string            `json:"annotation_family,omitempty"`
+	Stdout           string            `json:"stdout,omitempty"`
+	Stderr           string            `json:"stderr,omitempty"`
+	Terminal         bool              `json:"terminal"`
+	TaskPID          int               `json:"task_pid"`
+	HostID           string            `json:"host_id,omitempty"`
+	HostPID          int               `json:"host_pid,omitempty"`
+	WorkerID         uint16            `json:"worker_id,omitempty"`
+	Exit             *Exit             `json:"exit,omitempty"`
 }
 
 type HostPool interface {
@@ -236,8 +239,9 @@ type Config struct {
 	// BundleRoots are trusted roots of startup bundles besides RuntimeDir, such
 	// as a container runtime's storage (bundleUnderTrustedRoot).
 	BundleRoots []string
-	// CrioExitsDir is CRI-O's exits directory; "" leaves no file there.
-	CrioExitsDir          string
+	// ExitNotices tells the container runtime of the exits it would not learn
+	// of; nil when it needs none.
+	ExitNotices           criruntime.ExitNotices
 	HostMemoryMaxBytes    uint64
 	Limits                BudgetLimits
 	RuntimeDir            string
@@ -290,14 +294,27 @@ type Dependencies struct {
 	ReleaseGatewayAssignment func(ctx context.Context, sandboxID string) error
 	// ConfirmGatewayDelete fixes the answer of a task's confirmed Delete in the
 	// Gateway's records and returns the answer that stands: the first one
-	// written for the task, else answer. Nil for a Manager without a Gateway.
-	ConfirmGatewayDelete func(sandboxID, taskID, bundleDir string, identity api.BundleIdentity, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, error)
+	// written for the task, else answer. ownerSession and sequence are those of
+	// the task's Create; nothing is written unless the task is the latest one
+	// the assignment made from the bundle. The bool reports an answer that a
+	// delete launcher may still ask for and which no record there can hold. Nil
+	// for a Manager without a Gateway.
+	ConfirmGatewayDelete func(sandboxID, taskID, bundleDir string, identity api.BundleIdentity, ownerSession string, sequence uint64, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, bool, error)
 }
 
-// GatewayAssignments checks the current slot locally and promptly. It must not
+// GatewayAssignments checks the current slot, and keeps for its assignment what
+// has happened to the sandbox's task bundles, locally and promptly. It must not
 // call back into the manager or acquire a manager lock.
 type GatewayAssignments interface {
 	Matches(sandboxID, assignmentID, gatewayGeneration string) bool
+	// NoteTaskCreate notes that the owner session's Create of sequence made a
+	// task from the bundle, and NoteTaskDelete that a Delete of an app task
+	// made from it is recorded.
+	NoteTaskCreate(sandboxID, taskID, bundleDir string, identity bundle.Identity, ownerSession string, sequence uint64)
+	NoteTaskDelete(sandboxID, taskID, bundleDir string, identity bundle.Identity)
+	// TaskBundleClosed reports that the assignment takes no further Create of
+	// the bundle.
+	TaskBundleClosed(sandboxID, taskID, bundleDir string, identity bundle.Identity) bool
 }
 
 // TaskServiceStarter starts one sandbox's TaskService inside the Manager. It

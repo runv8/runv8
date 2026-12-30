@@ -112,6 +112,12 @@ func (m *Manager) recordDeleteRequestLocked(target deleteTarget, source deleteSo
 		}
 	}
 	m.deleteRequests[target.key] = row
+	// The infra task's ID is the sandbox's (checkRequest).
+	if target.key.TaskID == target.sandbox {
+		m.noteInfraGoneLocked(target.sandbox, target.incarnation)
+	} else if assignments := m.deps.GatewayAssignments; assignments != nil {
+		assignments.NoteTaskDelete(target.sandbox, target.key.TaskID, target.directory, bundleIdentityOf(*target.identity))
+	}
 	return row, nil
 }
 
@@ -162,7 +168,7 @@ func (l deadDeleteLock) release() {
 	l.server.mu.Unlock()
 }
 
-// beginDeleteDead decides containerd's delete. Both holds verify the current
+// beginDeleteDead decides the Delete of a delete launcher. Both holds verify the current
 // Gateway assignment before deciding anything about the sandbox.
 // A non-nil answer is final and takes no reply lease.
 func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadRequest, lock deadDeleteLock) (*deleteCall, *api.DeleteDeadResponse, error) {
@@ -206,7 +212,7 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 		lock.release()
 		return nil, nil, err
 	}
-	if *target.identity != request.BundleIdentity {
+	if !madeFrom(target, request) {
 		lock.release()
 		return nil, nil, ErrFailedPrecondition
 	}
@@ -224,7 +230,7 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 	roots := m.bundleRoots()
 	lock.release()
 	// The Manager owns the configured roots and the original recorded pathname.
-	// Recheck it without inventing another caller-controlled protocol field.
+	// The bundle is read again there, never at a pathname of the request's.
 	loaded, err := validateStartupBundlePolicy(ctx, request.SandboxID, roots, target.directory, dedicated)
 	if err != nil {
 		return nil, nil, err
@@ -259,7 +265,7 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 		}
 		return nil, nil, err
 	}
-	if current.key != target.key || *current.identity != request.BundleIdentity {
+	if current.key != target.key || !madeFrom(current, request) {
 		return nil, nil, ErrFailedPrecondition
 	}
 	if m.owners[target.key.Generation.OwnerSession] != owner {
@@ -315,6 +321,13 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 	m.signalSandboxLocked(lifetime)
 	m.scheduleSandboxDeletionLocked(request.SandboxID, lifetime)
 	return &deleteCall{manager: m, lifetime: lifetime, key: target.key}, nil, nil
+}
+
+// madeFrom reports whether target was made from the bundle that request names.
+// The same directory and config under another name are another bundle: its
+// records are under another key. Launchers of 0.1.1 send a Gateway no name.
+func madeFrom(target deleteTarget, request api.DeleteDeadRequest) bool {
+	return *target.identity == request.BundleIdentity && (request.BundleDir == "" || request.BundleDir == target.directory)
 }
 
 func (m *Manager) deleteDeadAssignmentMatches(request api.DeleteDeadRequest) bool {
@@ -394,7 +407,8 @@ func (call *deleteCall) await(ctx context.Context) (api.DeleteDeadResponse, erro
 			}
 			result := api.DeleteDeadResponse{Exit: apiExit(*row.Exit), SandboxPID: row.SandboxPID}
 			m.mu.Unlock()
-			return m.confirmDeleteAnswer(target, result)
+			answer, _, err := m.confirmDeleteAnswer(target, result)
+			return answer, err
 		}
 		changed := call.lifetime.changed
 		if task := m.tasks[call.key]; task != nil && task.changed != nil {
@@ -413,18 +427,23 @@ func (call *deleteCall) await(ctx context.Context) (api.DeleteDeadResponse, erro
 }
 
 // confirmDeleteAnswer is the one place a Gateway's answer to a task's Delete is
-// fixed, for containerd's delete launcher and for the task service's Delete
-// alike. An I/O failure leaves the Delete unanswered, to be retried.
-func (m *Manager) confirmDeleteAnswer(target deleteTarget, answer api.DeleteDeadResponse) (api.DeleteDeadResponse, error) {
+// fixed, for a delete launcher, for the task service's Delete and for the sweep
+// that drops the task's records alike. It stores answer unless one stands
+// already, and returns the one that stands; there is nothing to store without a
+// Gateway or a confirmed exit. unrecorded reports an answer a delete launcher
+// may still ask for and which could not be made a record. An I/O failure leaves
+// the Delete unanswered, to be retried. It is called without m.mu.
+func (m *Manager) confirmDeleteAnswer(target deleteTarget, answer api.DeleteDeadResponse) (_ api.DeleteDeadResponse, unrecorded bool, _ error) {
 	confirm := m.deps.ConfirmGatewayDelete
 	if confirm == nil || target.identity == nil || !answer.Exit.Confirmed || answer.Exit.Code < 0 || answer.SandboxPID < 0 {
-		return answer, nil
+		return answer, false, nil
 	}
-	confirmed, err := confirm(target.sandbox, target.key.TaskID, target.directory, *target.identity, answer)
+	confirmed, unrecorded, err := confirm(target.sandbox, target.key.TaskID, target.directory, *target.identity, target.key.Generation.OwnerSession, target.key.Generation.CreateSequence, answer)
 	if err != nil {
-		return api.DeleteDeadResponse{}, ErrManagerNotReady
+		m.warnAnswerUnstored(target, err)
+		return api.DeleteDeadResponse{}, false, ErrManagerNotReady
 	}
-	return confirmed, nil
+	return confirmed, unrecorded, nil
 }
 
 // deleteAnswerLocked reads the confirmed answer of a task without recording
@@ -442,15 +461,22 @@ func (m *Manager) deleteAnswerLocked(key hostproto.TaskKey) (api.DeleteDeadRespo
 	return api.DeleteDeadResponse{}, false
 }
 
-// Runtime Delete succeeded before this marker. The task service may disappear
-// immediately after its reply; no Shutdown or Finalize RPC is needed afterward.
+// Once the task service's Delete is recorded, the sandbox's deletion worker
+// completes it whether or not the request is still there; no Shutdown or
+// Finalize RPC is needed afterward.
 // The target is already authorized and remains bound to its original generation.
+// With neither task nor tombstone left of it (the task was finalized and the
+// retention sweep took its records while m.mu was released) nothing is recorded
+// and the task is unknown: a record alone would be of a task no pass can finish.
 func (m *Manager) recordTaskServiceDeleteLocked(target deleteTarget) error {
 	if m.poisoned || !m.ready {
 		return ErrManagerNotReady
 	}
 	lifetime := m.sandboxLifetimes[target.sandbox]
 	if lifetime == nil || lifetime.row.Incarnation != target.incarnation || lifetime.row.Retiring {
+		return ErrUnknownTask
+	}
+	if _, ok := m.tombstones[target.key]; !ok && m.tasks[target.key] == nil {
 		return ErrUnknownTask
 	}
 	if _, err := m.recordDeleteRequestLocked(target, deleteSourceTaskService, false); err != nil {

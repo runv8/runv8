@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/runv8/runv8/internal/criruntime"
 	"github.com/runv8/runv8/internal/jsontext"
 )
 
@@ -23,16 +24,6 @@ type runtimeConfig struct {
 	sandboxID        string
 	podLimits        PodLimits
 	dedicatedLimits  *DedicatedLimits
-}
-
-// containerdDefaultSysctls are the sysctls that containerd's CRI, with its
-// default settings (enable_unprivileged_ports and enable_unprivileged_icmp),
-// writes into a sandbox with its own network namespace. They concern the Pod's network
-// namespace, which the CRI owns, so runv8 accepts them with exactly these
-// values without applying them.
-var containerdDefaultSysctls = map[string]string{
-	"net.ipv4.ip_unprivileged_port_start": "0",
-	"net.ipv4.ping_group_range":           "0 2147483647",
 }
 
 func parseRuntimeConfig(data []byte) (runtimeConfig, error) {
@@ -192,7 +183,7 @@ func parseRuntimeConfigPolicy(data []byte, dedicated bool) (runtimeConfig, error
 				return config, fmt.Errorf("%w: invalid linux.sysctl", ErrInvalidBundle)
 			}
 			for key, value := range values {
-				if expected, ok := containerdDefaultSysctls[key]; !ok || expected != value {
+				if !criruntime.DefaultSysctl(key, value) {
 					return config, resourceRefusal("linux.sysctl " + key)
 				}
 			}
@@ -208,10 +199,10 @@ func parseRuntimeConfigPolicy(data []byte, dedicated bool) (runtimeConfig, error
 		}
 	}
 
-	family := validatedAnnotations.family
+	pod := validatedAnnotations.runtime.Pod(annotations)
 	config.containerType = validatedAnnotations.ContainerType
 	if config.containerType == ContainerTypeSandbox {
-		config.podLimits = family.podLimits(annotations)
+		config.podLimits = podLimits(validatedAnnotations.runtime.Limits(annotations))
 	} else {
 		if len(processEnv) != 0 {
 			config.env = make(map[string]string, len(processEnv))
@@ -227,18 +218,16 @@ func parseRuntimeConfigPolicy(data []byte, dedicated bool) (runtimeConfig, error
 			config.dedicatedLimits = &DedicatedLimits{}
 		}
 	}
-	config.annotationFamily = family.name
+	config.annotationFamily = validatedAnnotations.runtime.Name()
 	config.sandboxID = validatedAnnotations.SandboxID
-	config.namespace = annotations[family.namespace]
+	config.namespace = pod.Namespace
 	config.hostGroup = annotations[AnnotationHostGroup]
-	if family.cgroupParent != "" {
-		config.cgroupParent = annotations[family.cgroupParent]
-	}
+	config.cgroupParent = pod.CgroupParent
 	return config, nil
 }
 
 type RuntimeAnnotations struct {
-	family        annotationFamily
+	runtime       criruntime.Runtime
 	ContainerType string
 	SandboxID     string
 }
@@ -250,9 +239,9 @@ func validateAnnotations(annotations map[string]string) (RuntimeAnnotations, err
 			return validated, resourceRefusal("annotations." + name)
 		}
 	}
-	// CRI-O and containerd name the container type and the sandbox ID
+	// The container runtimes name the container type and the sandbox ID
 	// differently.
-	family, containerType, sandboxID, err := criIdentity(annotations)
+	runtime, containerType, sandboxID, err := criruntime.Identify(annotations)
 	if err != nil {
 		return validated, err
 	}
@@ -262,22 +251,22 @@ func validateAnnotations(annotations map[string]string) (RuntimeAnnotations, err
 	if err := ValidateID(sandboxID); err != nil {
 		return validated, fmt.Errorf("%w: sandbox ID: %v", ErrInvalidAnnotations, err)
 	}
-	// CRI-O does not set the runv8 image digest; when it is present it must be
-	// a lowercase sha256 digest. The module digest checks the code that is run.
+	// A container runtime need not set the runv8 image digest; when it is present
+	// it must be a lowercase sha256 digest. The module digest checks the code that is run.
 	if imageDigest, ok := annotations[AnnotationImageDigest]; ok && !validImageDigest(imageDigest) {
 		return validated, fmt.Errorf("%w: image digest must be lowercase sha256", ErrInvalidAnnotations)
 	}
 
 	stopSignal := "SIGTERM"
 	imageSignal, hasImageSignal := annotations[AnnotationStopSignal]
-	crioSignal, hasCRIOSignal := annotations[annotationCRIStopSignal]
-	if hasImageSignal && hasCRIOSignal && imageSignal != crioSignal {
+	runtimeSignal, hasRuntimeSignal := criruntime.StopSignal(annotations)
+	if hasImageSignal && hasRuntimeSignal && imageSignal != runtimeSignal {
 		return validated, fmt.Errorf("%w: conflicting stop signal annotations", ErrUnsupportedStopSignal)
 	}
 	if hasImageSignal {
 		stopSignal = imageSignal
-	} else if hasCRIOSignal {
-		stopSignal = crioSignal
+	} else if hasRuntimeSignal {
+		stopSignal = runtimeSignal
 	}
 	switch stopSignal {
 	case "SIGTERM", "15", "SIGKILL", "9":
@@ -285,7 +274,7 @@ func validateAnnotations(annotations map[string]string) (RuntimeAnnotations, err
 		return validated, fmt.Errorf("%w: %q", ErrUnsupportedStopSignal, stopSignal)
 	}
 
-	validated.family = family
+	validated.runtime = runtime
 	validated.ContainerType = containerType
 	validated.SandboxID = sandboxID
 	return validated, nil

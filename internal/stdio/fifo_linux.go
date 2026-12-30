@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/runv8/runv8/internal/api"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -342,20 +343,32 @@ func openWriter(destination *fifoDestination) (int, error) {
 	return fd, nil
 }
 
+// verifyPinnedName judges the name without opening it, so that a process out of
+// descriptors still writes its lines.
 func verifyPinnedName(destination *fifoDestination) error {
-	fd, err := syscall.Openat(destination.parentFD, destination.basename, linuxOPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
+	var stat unix.Stat_t
+	if err := unix.Fstatat(destination.parentFD, destination.basename, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
-	defer syscall.Close(fd)
-	var stat syscall.Stat_t
-	if err := syscall.Fstat(fd, &stat); err != nil {
-		return err
-	}
-	if stat.Mode&syscall.S_IFMT != syscall.S_IFIFO || uint64(stat.Dev) != destination.device || stat.Ino != destination.inode {
+	if stat.Mode&unix.S_IFMT != unix.S_IFIFO || uint64(stat.Dev) != destination.device || stat.Ino != destination.inode {
 		return ErrInvalidPaths
 	}
 	return nil
+}
+
+// nameGone reports whether verifyPinnedName showed that the name is no longer
+// the pinned FIFO. Any other failure says nothing about the name.
+func nameGone(err error) bool {
+	return errors.Is(err, ErrInvalidPaths) || errors.Is(err, syscall.ENOENT)
+}
+
+// classifyNameError is the result of a line whose destination's name was not
+// verified: only a gone name cuts the destination off.
+func classifyNameError(err error) eventResult {
+	if nameGone(err) {
+		return eventUnavailable
+	}
+	return eventWriteFailed
 }
 
 func closeDestinations(destinations []*fifoDestination) {
@@ -562,13 +575,18 @@ func (s *linuxSink) awaitRead() {
 	if limit := time.Now().Add(readWait); limit.Before(deadline) {
 		deadline = limit
 	}
-	for wait := time.Millisecond; s.ctx.Err() == nil && s.holdsUnread() && time.Now().Before(deadline); wait = min(2*wait, pollInterval) {
-		time.Sleep(wait)
+	for wait := time.Millisecond; time.Now().Before(deadline) && s.holdsUnread(); wait = min(2*wait, pollInterval) {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(min(wait, time.Until(deadline))):
+		}
 	}
 }
 
-// holdsUnread reports bytes not yet read in a FIFO the sink still writes to.
-// Only the writer goroutine, which calls it, changes writerFD.
+// holdsUnread reports bytes not yet read in a FIFO the sink still writes to; a
+// FIFO that cannot be asked counts as holding some. Only the writer goroutine,
+// which calls it, changes writerFD.
 func (s *linuxSink) holdsUnread() bool {
 	for _, destination := range s.destinations {
 		if destination.writerFD < 0 {
@@ -576,7 +594,7 @@ func (s *linuxSink) holdsUnread() bool {
 		}
 		var unread int32
 		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(destination.writerFD), syscall.TIOCINQ, uintptr(unsafe.Pointer(&unread)))
-		if errno == 0 && unread > 0 {
+		if errno != 0 || unread > 0 {
 			return true
 		}
 	}
@@ -625,8 +643,10 @@ func (s *linuxSink) reportFinalDrops() {
 		if limit := time.Now().Add(fifoWriteBudget); limit.Before(budget) {
 			budget = limit
 		}
-		if verifyPinnedName(destination) != nil {
-			s.cutOff(destination)
+		if err := verifyPinnedName(destination); err != nil {
+			if nameGone(err) {
+				s.cutOff(destination)
+			}
 			continue
 		}
 		if writeAllNonblocking(s.ctx, writerFD, dropMarker(lost), budget) == nil {
@@ -729,7 +749,7 @@ func (s *linuxSink) deliver(event *queuedEvent, lost uint64) (eventResult, bool)
 			content = append(marker, content...)
 		} else {
 			if err := verifyPinnedName(destination); err != nil {
-				return eventUnavailable, false
+				return classifyNameError(err), false
 			}
 			if err := writeAllNonblocking(s.ctx, writerFD, marker, deadline); err != nil {
 				return classifyWriteError(err), false
@@ -741,7 +761,7 @@ func (s *linuxSink) deliver(event *queuedEvent, lost uint64) (eventResult, bool)
 		return eventCanceled, reported
 	}
 	if err := verifyPinnedName(destination); err != nil {
-		return eventUnavailable, reported
+		return classifyNameError(err), reported
 	}
 	if err := writeAllNonblocking(s.ctx, writerFD, content, deadline); err != nil {
 		return classifyWriteError(err), reported

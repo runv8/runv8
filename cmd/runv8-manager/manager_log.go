@@ -4,10 +4,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
-	"strings"
 
-	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/diaglog"
 	"github.com/runv8/runv8/internal/manager"
@@ -33,11 +32,7 @@ func (l *managerLog) open(options managerOptions) error {
 	dest := "stderr"
 	var fallback error
 	if options.logPath != "" {
-		open := openLogFile
-		if options.gateway {
-			open = openGatewayLogFile
-		}
-		file, err := open(options.logPath)
+		file, err := openLogFile(options)
 		switch {
 		case err == nil:
 			l.file, dest = file, "file"
@@ -69,20 +64,6 @@ func (l *managerLog) open(options managerOptions) error {
 	return nil
 }
 
-// socketPathWarning is the warning of a runtime directory too long for the task
-// service socket of a sandbox whose ID has 64 bytes, as containerd's do. It
-// refuses nothing: a shorter ID fits.
-func socketPathWarning(runtimeDir string) (diag.Record, bool) {
-	if len(api.TaskServiceSocketPath(runtimeDir, strings.Repeat("a", 64))) <= api.TaskServiceSocketPathMaxBytes {
-		return diag.Record{}, false
-	}
-	r := diag.New(diag.LevelWarn, diag.EventManagerSocketPathTooLong)
-	r.Op, r.Result, r.Scope, r.Next = "start", diag.ResultOK, diag.ScopeProcess, diag.NextOperator
-	r.Str(diag.FieldOption, "--runtime-dir").Str(diag.FieldResource, "task_service_socket").
-		Int(diag.FieldLimit, api.TaskServiceSocketPathMaxBytes)
-	return r, true
-}
-
 func (l *managerLog) stopEnd() {
 	r := diag.New(diag.LevelInfo, diag.EventManagerStopEnd)
 	r.Op, r.Result = "stop", diag.ResultOK
@@ -95,6 +76,13 @@ func (l *managerLog) ready() {
 	r.Op, r.Result = "ready", diag.ResultOK
 	r.Str(diag.FieldMode, "service")
 	l.writer.Emit(r)
+}
+
+// commonRuntimeDirRefused fails the start on the lock of the common runtime directory. The start-failure
+// record carries no error text, so what to do is also written to stderr.
+func commonRuntimeDirRefused(err error) error {
+	fmt.Fprintf(os.Stderr, "runv8-manager: %v\n", err)
+	return err
 }
 
 // Early startup failures and the final exit share the same stderr writer.
@@ -118,6 +106,9 @@ func (l *managerLog) startupFailed(err error) {
 	} else if l.stage == "log_open" && errors.Is(err, errLogOptionRefused) {
 		r.Str(diag.FieldOption, "--log")
 	}
+	if errors.Is(err, errRuntimeDirTooLong) {
+		r.Int(diag.FieldLimit, int64(maxRuntimeDirBytes))
+	}
 	if l.stage == "supervisor_init" && errors.Is(err, supervisor.ErrCgroupProbeCreate) {
 		r.Str(diag.FieldStage, "write").Str(diag.FieldResource, "runtime_cgroup")
 	}
@@ -135,6 +126,8 @@ var managerSentinels = []diag.Sentinel{
 	{Err: supervisor.ErrExitUnproven, Class: diag.ClassExitUnproven},
 	{Err: errLogOptionRefused, Class: diag.ClassInvalidConfig},
 	{Err: errNoLongerSupported, Class: diag.ClassUnsupported},
+	{Err: errRuntimeDirTooLong, Class: diag.ClassInvalidConfig},
+	{Err: errReservedName, Class: diag.ClassInvalidConfig},
 	{Err: errInvalidPolicy, Class: diag.ClassInvalidConfig},
 	{Err: manager.ErrInvalidConfig, Class: diag.ClassInvalidConfig},
 }

@@ -27,12 +27,14 @@ const (
 )
 
 // deleteDead answers a delete launcher that came to manager.sock: to the
-// placement Manager the task has no Gateway to ask. It has two answers. The task
-// is known to be dead, which is 255 "exited now" and nothing stored, or it is
-// not (yet) shown to be, which is not-ready and the launcher asks again. The
-// owner of the task is the assignment its claim names, else the sandbox's
-// current assignment, else nobody. It reclaims nothing: it only asks the sweep
-// to pass soon.
+// placement Manager the task has no Gateway to ask. It has two answers: 255
+// "exited now" with nothing stored, or not-ready, on which the launcher asks
+// again. The owner of the task is the assignment its claim names, else the
+// sandbox's current assignment, else nobody: the tasks of an earlier assignment
+// have ended before another is made, and a claim which is not a record names
+// none. 255 is the answer when the owner's Gateway is shown to have stopped, and
+// also when there is nobody, which shows nothing of the task itself. It reclaims
+// nothing: it only asks the sweep to pass soon.
 func (h *placementHandler) deleteDead(message api.Message) (any, error) {
 	var request api.DeleteDeadRequest
 	if err := api.DecodeServerPayload(message.Payload, &request); err != nil {
@@ -55,29 +57,36 @@ func (h *placementHandler) deleteDead(message api.Message) (any, error) {
 	switch {
 	case err == nil:
 		owner = claim.Assignment
-	case errors.Is(err, unix.ENOENT):
+	case placement.NotTaskRecord(err):
 		owner, err = placement.LoadSandboxAssignment(h.assignmentsDir, h.runtimeDir, request.SandboxID)
 		if errors.Is(err, unix.ENOENT) {
-			return exitedNow(), nil
+			return exitedNow()
 		}
 		if err != nil {
 			return nil, api.ErrManagerNotReady
 		}
 	default:
-		// A claim that cannot be read says nothing about whose task it is.
+		// The claim cannot be read now.
 		return nil, api.ErrManagerNotReady
 	}
-	observer := &unitObserver{ctx: ctx}
-	defer observer.close()
-	if err := h.gatewayStopped(ctx, owner, observer); err != nil {
+	if err := h.gatewayStopped(ctx, owner); err != nil {
 		return nil, api.ErrManagerNotReady
 	}
 	h.signalSweep()
-	return exitedNow(), nil
+	return exitedNow()
 }
 
-func exitedNow() api.DeleteDeadResponse {
-	return api.DeleteDeadResponse{Exit: api.Exit{Code: 255, ExitedAt: time.Now(), Confirmed: true}}
+// exitedNow is the answer 255 "exited now" of a Delete.
+func exitedNow() (any, error) {
+	return api.DeleteDeadResponse{Exit: api.Exit{Code: 255, ExitedAt: time.Now(), Confirmed: true}}, nil
+}
+
+// sweepExits tells the container runtime of the exits left by runs that have
+// ended.
+func (h *placementHandler) sweepExits(ctx context.Context) {
+	if h.endedRuns != nil {
+		h.endedRuns.Pass(ctx, h.exitsDir)
+	}
 }
 
 func (h *placementHandler) signalSweep() {
@@ -104,14 +113,17 @@ func (h *placementHandler) sweepLoop(ctx context.Context) {
 	}
 }
 
-// sweep is one pass of two independent loops. The first looks at every
+// sweep is one pass of three independent loops. The first looks at every
 // sandbox's assignment and lock file and gives up what has no owner (see
 // reclaimAssignment). The second looks at every task's claim and result and
-// removes those of a task whose bundle is gone. Whatever it cannot tell it
-// leaves for the next pass. Every lock is only tried.
+// removes those of a task whose bundle is gone. The third tells CRI-O of the
+// exits that runs which have ended left (criruntime.EndedRuns). Whatever it
+// cannot tell it leaves for the next pass. Every sandbox's and every run's lock
+// is only tried.
 func (h *placementHandler) sweep(ctx context.Context) {
 	h.sweepAssignments(ctx)
 	h.sweepTaskRecords(ctx)
+	h.sweepExits(ctx)
 }
 
 func (h *placementHandler) sweepAssignments(ctx context.Context) {
@@ -119,8 +131,6 @@ func (h *placementHandler) sweepAssignments(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	observer := &unitObserver{ctx: ctx}
-	defer observer.close()
 	for _, id := range ids {
 		if ctx.Err() != nil {
 			return
@@ -128,17 +138,17 @@ func (h *placementHandler) sweepAssignments(ctx context.Context) {
 		func() {
 			step, cancel := context.WithTimeout(ctx, sweepStepTimeout)
 			defer cancel()
-			h.sweepAssignment(step, id, observer)
+			h.sweepAssignment(step, id)
 		}()
 	}
 }
 
-func (h *placementHandler) sweepAssignment(ctx context.Context, id string, observer *unitObserver) {
+func (h *placementHandler) sweepAssignment(ctx context.Context, id string) {
 	var lockFD int
 	route, err := placement.LoadSandboxAssignment(h.assignmentsDir, h.runtimeDir, id)
 	switch {
 	case err == nil:
-		lockFD, err = h.reclaimAssignment(ctx, route, observer)
+		lockFD, err = h.reclaimAssignment(ctx, route)
 	case errors.Is(err, unix.ENOENT):
 		// A lock file with no assignment: nobody holds it, or its holder is
 		// still placing the sandbox and the lock is not obtained.
@@ -147,7 +157,10 @@ func (h *placementHandler) sweepAssignment(ctx context.Context, id string, obser
 	if err != nil || lockFD < 0 {
 		return
 	}
-	_ = placement.ReleaseUnassignedSandboxLock(h.assignmentsDir, h.runtimeDir, id, lockFD)
+	// A step whose time has ended removes nothing more; a later pass does.
+	if checkManagerContext(ctx) == nil {
+		_ = placement.ReleaseUnassignedSandboxLock(h.assignmentsDir, h.runtimeDir, id, lockFD)
+	}
 	_ = unix.Close(lockFD)
 }
 
@@ -165,7 +178,8 @@ func (h *placementHandler) sweepTaskRecords(ctx context.Context) {
 			continue
 		}
 		done[record.Key] = true
-		if h.bundleGone(record.Key) {
+		// The look at the bundle can outlast ctx.
+		if h.bundleGone(record.Key) && ctx.Err() == nil {
 			_ = placement.RemoveTaskRecords(h.assignmentsDir, h.runtimeDir, record.Key)
 		}
 	}
