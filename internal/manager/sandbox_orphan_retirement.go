@@ -91,7 +91,10 @@ func (s *IPCServer) beginOrphanSandboxRetirement(sandbox string) bool {
 		if owner != nil && !owner.expired && owner.manager == m && owner.session == state.ownerSession && owner.sandbox == sandbox &&
 			owner.bootID == m.bootID && owner.process == state.identity && owner.lease != nil && owner.lease == state.ownerLease &&
 			!leaseDone(owner.lease) && m.taskServices[sandbox] == state.identity && m.taskServiceSockets[sandbox] == state.record &&
-			!owner.createDeadline.IsZero() && !time.Now().Before(owner.createDeadline) {
+			owner.createWaitOverLocked() &&
+			// An unanswered request puts this off, for at most a sweep interval:
+			// retiring the sandbox could cut off its reply.
+			(time.Since(owner.createDeadline) >= orphanSweepInterval || !m.taskServiceReplyPendingLocked(owner)) {
 			deadlineOwner = owner
 		}
 	}
@@ -134,6 +137,12 @@ func (s *IPCServer) beginOrphanSandboxRetirement(sandbox string) bool {
 	}
 	m.scheduleFinalSandboxRetirementLocked(sandbox)
 	return true
+}
+
+// createWaitOverLocked reports that the owner's wait for its sandbox's first
+// Create has ended. Called with Manager.mu held.
+func (o *ownerCapability) createWaitOverLocked() bool {
+	return !o.createDeadline.IsZero() && !time.Now().Before(o.createDeadline)
 }
 
 // Old inline Create callers can have task history without ever allocating a

@@ -332,7 +332,7 @@ func (c *createCall) admitApp() error {
 		} else if rowOwner := m.ownerRows[owner.session]; rowOwner == nil || request.CreateSequence <= rowOwner.LastCreateSequence {
 			m.unlockRPC()
 			return ErrStaleGeneration
-		} else if m.infraGoneLocked(owner.sandbox) {
+		} else if m.infraGoneLocked(owner.sandbox) || m.idKeptLocked(owner.sandbox, request.TaskID) {
 			// Before the task ID and the room are looked at: neither changes it.
 			m.unlockRPC()
 			return ErrFailedPrecondition
@@ -427,7 +427,7 @@ func (c *createCall) admitLocked() (hostproto.Generation, bool, error) {
 		m.unlockRPC()
 		return hostproto.Generation{}, true, ErrStaleGeneration
 	}
-	if m.infraGoneLocked(owner.sandbox) {
+	if m.infraGoneLocked(owner.sandbox) || m.idKeptLocked(owner.sandbox, request.TaskID) {
 		m.unlockRPC()
 		return hostproto.Generation{}, true, ErrFailedPrecondition
 	}

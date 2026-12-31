@@ -37,6 +37,7 @@ type placementHandler struct {
 	stopped                    bool
 	connections                map[*launchsvc.Conn]struct{}
 	unitLocks                  keylock.Set // one lock per Gateway instance
+	stopWaits                  stopWaits   // who waits for a stop to be recorded
 	sweepNow                   chan struct{}
 	ctx                        context.Context
 	roots, bundleRoots         []string
@@ -89,8 +90,11 @@ type gatewayLock func()
 
 func (l gatewayLock) unlock() { l() }
 
-func (h *placementHandler) lockGateway(ctx context.Context, id string) (gatewayLock, error) {
-	unlock, locked := h.unitLocks.LockUnless(id, ctx.Done(), nil)
+// lockGateway waits for the lock of one Gateway instance until ctx ends. A
+// closed stop ends the wait too, with neither a lock nor an error while ctx has
+// not ended; a nil stop is never closed.
+func (h *placementHandler) lockGateway(ctx context.Context, id string, stop <-chan struct{}) (gatewayLock, error) {
+	unlock, locked := h.unitLocks.LockUnless(id, ctx.Done(), stop)
 	if !locked {
 		return nil, ctx.Err()
 	}
@@ -100,6 +104,63 @@ func (h *placementHandler) lockGateway(ctx context.Context, id string) (gatewayL
 		return nil, err
 	}
 	return unlock, nil
+}
+
+// stopWaits is who waits for a gateway stop to be recorded, by what the record
+// is of. The zero value is ready to use, and nothing is kept for a record nobody
+// waits for.
+type stopWaits struct {
+	mu    sync.Mutex // a leaf: held only for a map update, never while waiting
+	named map[stopKey]*stopWait
+}
+
+// stopKey is one invocation of a gateway instance. Its stop has a record of its
+// own.
+type stopKey struct {
+	instance   string
+	invocation [16]byte
+}
+
+// stopWait is shared by those waiting for one record.
+type stopWait struct {
+	woken chan struct{} // closed once the record may stand
+	users int           // under stopWaits.mu
+}
+
+// join lists the caller as waiting for the record of key; it leaves once.
+func (s *stopWaits) join(key stopKey) *stopWait {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.named[key]
+	if w == nil {
+		w = &stopWait{woken: make(chan struct{})}
+		if s.named == nil {
+			s.named = make(map[stopKey]*stopWait)
+		}
+		s.named[key] = w
+	}
+	w.users++
+	return w
+}
+
+// leave ends one join; the last user removes what no wake has removed.
+func (s *stopWaits) leave(key stopKey, w *stopWait) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w.users--
+	if w.users == 0 && s.named[key] == w {
+		delete(s.named, key)
+	}
+}
+
+// wake wakes those waiting for the record of key, to look for it again.
+func (s *stopWaits) wake(key stopKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if w := s.named[key]; w != nil {
+		close(w.woken)
+		delete(s.named, key)
+	}
 }
 
 // gatewayUnits is what selecting a Gateway asks of systemd.
@@ -267,11 +328,14 @@ func (h *placementHandler) stopUnrecorded(ctx context.Context, units gatewayUnit
 
 // confirmGatewayStopped is the one place a gateway invocation's end is proven.
 // The recorded proof of invocation old stands when there is one; without it the
-// unit as observed now must be stopped, and then the proof is recorded. ready is
-// the last recorded running invocation, zero with no record; a stopped unit that
-// systemd has cleared of its invocation ID stands for it. The caller holds
-// lockGateway of the instance, so that nothing starts it between the observation
-// and the record. The record is not begun once ctx's time has passed.
+// unit as observed now must be stopped, and then the proof is recorded. Those
+// waiting for it (lockUnlessRecorded) are woken unless storing it failed and no
+// record is found: a record can stand although storing it failed, and with none
+// they keep their places for lockGateway. ready is the last recorded running
+// invocation, zero with no record; a stopped unit that systemd has cleared of its
+// invocation ID stands for it. The caller holds lockGateway of the instance, so
+// that nothing starts it between the observation and the record. The record is
+// not begun once ctx's time has passed.
 func (h *placementHandler) confirmGatewayStopped(ctx context.Context, instance string, old, ready [16]byte, observation placement.GatewayUnitObservation) error {
 	err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old)
 	if !errors.Is(err, unix.ENOENT) {
@@ -288,7 +352,11 @@ func (h *placementHandler) confirmGatewayStopped(ctx context.Context, instance s
 	if err := checkManagerContext(ctx); err != nil {
 		return err
 	}
-	return placement.StoreGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old, observation)
+	err = placement.StoreGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old, observation)
+	if err == nil || !errors.Is(placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old), unix.ENOENT) {
+		h.stopWaits.wake(stopKey{instance, old})
+	}
+	return err
 }
 
 // gatewayStopped shows that the gateway invocation behind route has ended.
@@ -300,17 +368,36 @@ func (h *placementHandler) gatewayStopped(ctx context.Context, route placement.S
 	return h.invocationStopped(ctx, instance, old)
 }
 
-// invocationStopped shows that the invocation old of a gateway instance has
-// ended. A recorded proof is read without any lock; only without one are the
-// instance's lockGateway taken and the unit observed, and an invocation that
-// was given no sandbox is stopped where it hides old's end (stopUnrecorded). The
-// stop is waited for within ctx, under that lock.
-func (h *placementHandler) invocationStopped(ctx context.Context, instance string, old [16]byte) error {
-	if err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old); !errors.Is(err, unix.ENOENT) {
-		return err
+// lockUnlessRecorded waits, within ctx, for lockGateway of instance or for the
+// recorded proof that invocation old has ended, whichever comes first; a nil
+// lock with no error is the proof. It joins stopWaits before each look for the
+// record, so that one stored after the look wakes it.
+func (h *placementHandler) lockUnlessRecorded(ctx context.Context, instance string, old [16]byte) (gatewayLock, error) {
+	key := stopKey{instance, old}
+	for {
+		wait := h.stopWaits.join(key)
+		err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old)
+		if !errors.Is(err, unix.ENOENT) {
+			h.stopWaits.leave(key, wait)
+			return nil, err
+		}
+		hold, err := h.lockGateway(ctx, instance, wait.woken)
+		h.stopWaits.leave(key, wait)
+		if hold != nil || err != nil {
+			return hold, err
+		}
 	}
-	hold, err := h.lockGateway(ctx, instance)
-	if err != nil {
+}
+
+// invocationStopped shows that the invocation old of a gateway instance has
+// ended. A recorded proof is read without any lock, also one recorded while
+// lockGateway of the instance is waited for. Only without one is that lock taken
+// and the unit observed, and an invocation that was given no sandbox is stopped
+// where it hides old's end (stopUnrecorded). The stop is waited for within ctx,
+// under that lock.
+func (h *placementHandler) invocationStopped(ctx context.Context, instance string, old [16]byte) error {
+	hold, err := h.lockUnlessRecorded(ctx, instance, old)
+	if err != nil || hold == nil {
 		return err
 	}
 	defer hold.unlock()
@@ -521,7 +608,7 @@ func (c *placementCall) ensureTaskService(message api.Message) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	unlockGateway, err := h.lockGateway(ctx, gatewayID)
+	unlockGateway, err := h.lockGateway(ctx, gatewayID, nil)
 	if err != nil {
 		return nil, api.ErrManagerNotReady
 	}
@@ -620,12 +707,16 @@ func runPlacement(ctx, startup context.Context, options managerOptions, policy m
 		}
 	}
 	cleanup.cleanupOwnedSocket = server.CleanupOwnedSocket
+	// What a single Manager recorded of its dedicated Hosts stays below this
+	// runtime directory when the node is switched to this layout.
+	otherLayout := recoverOtherLayout(cleanup, options, lock, id, nil, nil)
 	logs.stage = "serve"
 	if err := ready(); err != nil {
 		stopSweep()
 		close(swept)
 		return err
 	}
+	otherLayout.Start()
 	go func() { defer close(swept); h.sweepLoop(sweepCtx) }()
 	done := make(chan struct{})
 	go func() {

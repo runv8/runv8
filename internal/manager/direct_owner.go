@@ -103,10 +103,11 @@ type directCallResult[Result any] struct {
 
 // RegisterDirectOwner registers the in-process task service of sandboxID as the
 // sandbox's owner. The endpoint is tracked, and revocable by the server,
-// before registration begins; a failed registration closes it.
-func (s *IPCServer) RegisterDirectOwner(ctx context.Context, sandboxID string, run rolerun.Identity) (*DirectOwner, api.OwnerRegistration, error) {
+// before registration begins; a failed registration closes it. heldAll is
+// TaskServiceIdentity.HeldAll.
+func (s *IPCServer) RegisterDirectOwner(ctx context.Context, sandboxID string, run rolerun.Identity, heldAll func([]api.TaskKey) bool) (*DirectOwner, api.OwnerRegistration, error) {
 	return registerDirect(ctx, s, sandboxID, api.MethodRegisterOwner, func(h *DirectOwner) (api.OwnerRegistration, error) {
-		owner, err := s.registerOwner(h.ctx, h.peer, h.lease, sandboxID, run)
+		owner, err := s.registerOwner(h.ctx, h.peer, h.lease, sandboxID, run, heldAll)
 		if err != nil {
 			return api.OwnerRegistration{}, err
 		}
@@ -413,7 +414,7 @@ func directCallRetained[Result any](h *DirectOwner, ctx context.Context, method 
 		// The session's end has cancelled the call's context.
 		end = net.ErrClosed
 	}
-	if method == api.MethodWait && !bounded {
+	if kind == api.CallWait && !bounded {
 		// A Wait without a deadline is a task service's watch. It gets what the
 		// Manager returns: while the owner's authorization is valid, an exit
 		// confirmed before the cancellation reached the Manager is not lost (a
@@ -684,6 +685,14 @@ func (h *DirectOwner) Wait(ctx context.Context, key api.TaskKey) (api.Exit, erro
 	return r.value, r.err
 }
 
+// AwaitTaskGone waits until the Manager has ended the task's record; see
+// Manager.AwaitTaskGone.
+func (h *DirectOwner) AwaitTaskGone(ctx context.Context, key api.TaskKey) error {
+	return directCall(h, ctx, api.MethodAwaitTaskGone, func(ctx context.Context, owner ownerEndpoint) (api.EmptyResult, error) {
+		return h.server.ownerAwaitTaskGone(ctx, owner, api.TaskKeyRequest{Key: key})
+	}).err
+}
+
 func (h *DirectOwner) Delete(ctx context.Context, key api.TaskKey) error {
 	return directCall(h, ctx, api.MethodDelete, func(ctx context.Context, owner ownerEndpoint) (api.EmptyResult, error) {
 		return h.server.ownerDelete(ctx, owner, api.TaskKeyRequest{Key: key})
@@ -755,7 +764,8 @@ func (h *DirectOwner) BeginTaskServiceSocketRetirement(ctx context.Context) (api
 
 // BeginTaskServiceSocketRetirementRetained delivers the Manager's actual
 // answer even if the initiating caller stops waiting after dispatch.
-func (h *DirectOwner) BeginTaskServiceSocketRetirementRetained(ctx context.Context) <-chan api.TaskServiceRetirementOutcome {
+// sandboxEnding says that the runtime is shutting the sandbox's own ID down.
+func (h *DirectOwner) BeginTaskServiceSocketRetirementRetained(ctx context.Context, sandboxEnding bool) <-chan api.TaskServiceRetirementOutcome {
 	out := make(chan api.TaskServiceRetirementOutcome, 1)
 	if ctx == nil {
 		out <- api.TaskServiceRetirementOutcome{Err: api.ErrFailedPrecondition, Definitive: true}
@@ -766,7 +776,7 @@ func (h *DirectOwner) BeginTaskServiceSocketRetirementRetained(ctx context.Conte
 		out <- api.TaskServiceRetirementOutcome{Err: api.ErrFailedPrecondition, Definitive: true}
 		return out
 	}
-	payload := api.BeginTaskServiceSocketRetirementRequest{DeadlineUnixNanos: deadline.UnixNano()}
+	payload := api.BeginTaskServiceSocketRetirementRequest{DeadlineUnixNanos: deadline.UnixNano(), SandboxEnding: sandboxEnding}
 	go directCallRetained(h, ctx, api.MethodBeginTaskServiceSocketRetirement, func(callCtx context.Context, owner ownerEndpoint) (api.TaskServiceSocketRecord, error) {
 		return h.server.ownerBeginTaskServiceSocketRetirement(callCtx, owner, payload)
 	}, func(record api.TaskServiceSocketRecord, err error, definitive bool) {

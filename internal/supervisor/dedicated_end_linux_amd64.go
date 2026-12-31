@@ -56,6 +56,25 @@ func (k leafKiller) Kill(ctx context.Context, r dedicatedjournal.Record) error {
 	return k.s.killRecordedLeaf(&r.Attestation.Leaf)
 }
 
+// MountKiller is DedicatedKiller for a caller that keeps no Supervisor: it opens
+// the cgroup mount for each kill.
+type MountKiller struct{}
+
+// Kill kills the leaf the generation's attestation recorded.
+func (MountKiller) Kill(ctx context.Context, r dedicatedjournal.Record) error {
+	mount, err := openAbsoluteDirectory("/sys/fs/cgroup")
+	if err != nil {
+		return err
+	}
+	var stat unix.Stat_t
+	if err = unix.Fstat(int(mount.Fd()), &stat); err == nil {
+		s := &Supervisor{state: &supervisorState{mount: mount, mountDevice: uint64(stat.Dev), handleKernel: realCgroupHandleKernel{}}}
+		err = leafKiller{s}.Kill(ctx, r)
+	}
+	_ = mount.Close()
+	return err
+}
+
 // killLeaf writes cgroup.kill to the leaf cgroup leaf is open on. A leaf that
 // vanishes under the write (or is already gone) is what the kill wants, so
 // ENOENT, ENODEV and ESTALE are success. It is the one place a dedicated Host's

@@ -127,15 +127,15 @@ func (p *Pool) deleteHostSocketPin(identity supervisor.ProcessIdentity, cleanup 
 	return nil
 }
 
-// CleanupUnusedExitedHostSockets cleans the endpoints of a recovered Host that
-// no task was assigned to, after its exact exit proof was acknowledged, as an
-// assigned Host's are: through its pin; without a pin, through its directory's
-// allocation note (the directory and the endpoints in it are checked against
-// the note and the Host's exited writers before the endpoints are unlinked and
-// the directory removed); with
-// neither, only when the identity-derived endpoint names are already absent
-// (fail-closed).
-func (p *Pool) CleanupUnusedExitedHostSockets(identity supervisor.ProcessIdentity, proof supervisor.ProcessExitProof) error {
+// CleanupExitedHostSockets cleans the endpoints of an exited Host after the
+// Supervisor has acknowledged this exact exit proof. It goes by the identity
+// alone, not by any pool entry: through the Host's pin; without a pin, through
+// its directory's allocation note (the directory and the endpoints in it are
+// checked against the note and the Host's exited writers before the endpoints
+// are unlinked and the directory removed); with neither, only when the
+// identity-derived endpoint names are already absent (fail-closed). It never
+// changes task ownership or reservation accounting.
+func (p *Pool) CleanupExitedHostSockets(identity supervisor.ProcessIdentity, proof supervisor.ProcessExitProof) error {
 	if p == nil || identity.Role != supervisor.RoleHost || identity.Validate() != nil || !proof.Matches(identity) {
 		return api.ErrFailedPrecondition
 	}

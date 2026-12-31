@@ -137,7 +137,7 @@ func (s *IPCServer) decisionLocked(sandbox string, decide func() (Decision, erro
 
 func (s *IPCServer) ensureTaskService(ctx context.Context, request BootstrapEnsureTaskServiceRequest, placed *Decision, matches func() bool, validate func(bundle.Bundle) error, commit func()) (BootstrapEnsureTaskServiceResponse, error) {
 	// The role decides which handlers it takes, here and nowhere else.
-	dedicated, err := s.manager.cfg.Handlers.Admit(request.RuntimeHandler)
+	dedicated, err := s.manager.handlers().Admit(request.RuntimeHandler)
 	if err != nil {
 		return BootstrapEnsureTaskServiceResponse{}, err
 	}
@@ -286,15 +286,7 @@ func (s *IPCServer) ensureTaskService(ctx context.Context, request BootstrapEnsu
 		}
 		return response, nil
 	}
-	// The wait for another sandbox's retirement in the group belongs to the call that takes a
-	// new reservation: a retransmit of a reserved sandbox is answered above, whatever the
-	// group's other sandboxes are doing.
 	s.manager.mu.Lock()
-	if s.manager.taskServiceRetirementPendingInGroupLocked(group) {
-		s.manager.mu.Unlock()
-		s.mu.Unlock()
-		return BootstrapEnsureTaskServiceResponse{}, ErrResourceExhausted
-	}
 	if matches != nil {
 		retiring = s.manager.sandboxRetirements[request.SandboxID].SandboxID != ""
 		if lifetime := s.manager.sandboxLifetimes[request.SandboxID]; lifetime != nil {
@@ -788,7 +780,7 @@ func (s *IPCServer) runningSandboxTaskService(ctx context.Context, state *taskSe
 
 // registerOwner registers the TaskService run identity, which the runner is
 // running for sandboxID, as the sandbox's owner.
-func (s *IPCServer) registerOwner(ctx context.Context, peer launchsvc.PeerIdentity, lease *rpcLease, sandboxID string, identity rolerun.Identity) (Owner, error) {
+func (s *IPCServer) registerOwner(ctx context.Context, peer launchsvc.PeerIdentity, lease *rpcLease, sandboxID string, identity rolerun.Identity, heldAll func([]api.TaskKey) bool) (Owner, error) {
 	state := s.bootstrapState(sandboxID)
 	if state == nil || lease == nil {
 		return Owner{}, ErrInvalidOwner
@@ -802,7 +794,7 @@ func (s *IPCServer) registerOwner(ctx context.Context, peer launchsvc.PeerIdenti
 	if state.uncertain != nil || state.registered || state.identity != (rolerun.Identity{}) && state.identity != identity {
 		return Owner{}, ErrInvalidOwner
 	}
-	owner, err := s.manager.registerOwner(ctx, sandboxID, TaskServiceIdentity{Peer: peer, Lease: lease, Process: identity}, state.pod, state.group, state.byImage, state.dedicated, state.limits, state.netns, state.netnsID)
+	owner, err := s.manager.registerOwner(ctx, sandboxID, TaskServiceIdentity{Peer: peer, Lease: lease, Process: identity, HeldAll: heldAll}, state.pod, state.group, state.byImage, state.dedicated, state.limits, state.netns, state.netnsID)
 	if err != nil {
 		return Owner{}, err
 	}

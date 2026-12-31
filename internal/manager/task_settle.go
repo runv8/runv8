@@ -324,6 +324,11 @@ func (m *Manager) wantTaskEndLocked(task *taskRecord, cause string, want taskEnd
 	if want <= end.want {
 		return
 	}
+	// A delete launcher's Delete does not wait for a term under way: it asks
+	// row 6's kill early. The deadline is the one that row 6 would set.
+	if cause == endCauseDeleted && end.want == endTerm && task.settle == settleEnding && end.receipt == nil {
+		end.endBy = end.endBy.Add(taskEndBound)
+	}
 	raiseTaskEnd(end, want)
 	m.logTaskEnd(task, "asked", cause)
 	m.signalTaskLocked(task)
@@ -1295,21 +1300,21 @@ func (m *Manager) awaitTaskLocked(ctx context.Context, task *taskRecord, done fu
 	return nil
 }
 
-// awaitTaskFinalizedLocked asks for task's finalization and waits for it
-// within ctx; a wait that ends first is a refusal (taskEndRefusalLocked).
-// It enters and returns with m.mu held.
-func (m *Manager) awaitTaskFinalizedLocked(ctx context.Context, task *taskRecord, op, by string) error {
+// awaitTaskFinalizedLocked is a FinalizeTask request's: it asks for task's
+// finalization and waits for it within ctx; a wait that ends first is a refusal
+// (taskEndRefusalLocked). It enters and returns with m.mu held.
+func (m *Manager) awaitTaskFinalizedLocked(ctx context.Context, task *taskRecord) error {
 	if task.Finalized {
 		return nil
 	}
 	task.finalizeErr = nil
-	m.requestTaskFinalizeLocked(task, by)
+	m.requestTaskFinalizeLocked(task, finalizeByShutdown)
 	if err := m.awaitTaskLocked(ctx, task, func(task *taskRecord) bool {
 		return task.Finalized || task.finalizeErr != nil || m.tasks[task.Key] != task
 	}); errors.Is(err, ErrManagerNotReady) {
 		return err
 	} else if err != nil {
-		return m.taskEndRefusalLocked(ctx, task, op)
+		return m.taskEndRefusalLocked(ctx, task, api.MethodFinalizeTask)
 	}
 	return task.finalizeErr
 }

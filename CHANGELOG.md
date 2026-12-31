@@ -34,6 +34,18 @@ upgrade notes of such a version say what is known to have changed.
 
 ### Fixed
 
+- In the single-Manager layout, a Manager that cannot open the journal of dedicated Hosts when it
+  starts now tries again about every 30 seconds. Once it succeeds, it takes dedicated Pods and
+  tries to end the dedicated Hosts of the previous start, without a restart. Before, it did not try
+  again until it was restarted.
+- After a switch between the default layout and the single-Manager layout, the new layout now cleans
+  up the records of dedicated Hosts that the old one left: its Manager tries to end any of those
+  Hosts that still runs, and removes the records of those it confirms have ended. Before, the
+  records, and after a switch without `install.sh` such a Host too, could stay until the old layout
+  was used again or the node restarted.
+- A Manager or Gateway that has no free file descriptor when a request to start a Pod arrives now
+  keeps running and tries again to take the request. Before, it exited, which ended all the Pods
+  it served.
 - In the default layout, when the placement Manager stops a Gateway it now stops only the run of it
   that it has checked. Before, a Gateway that had been started anew between the check and the stop
   could be stopped, with the Pods it then served.
@@ -49,11 +61,46 @@ upgrade notes of such a version say what is known to have changed.
   records of Hosts it has confirmed have ended. If it cannot check every record, it continues on
   the next pass. Before, running out of time during these checks prevented any records from being
   removed in that pass.
+- When a `runv8-dedicated` Host fails to start and is known to have left no process, but its socket
+  directory cannot be removed at once, the Manager now tries again for as long as it runs. Before,
+  the directory, or the Manager's note of it, stayed until the Manager was restarted.
 - In the single-Manager layout, a start now removes the task directories that Gateways left before
   the records by which the default layout cleans them up. Before, if such a start ended part way
   and the node was then switched back to the default layout, a task directory could stay that the
   default layout does not clean up, and the same Pod sandbox could not be placed again. Partial
   assignment records could also prevent the same sandbox from being placed again.
+- A deleted Pod whose socket is all that is left to clean up no longer keeps other `runv8-shared`
+  Pods from being created. Before, Pods that would share a Host with it, by default all those of the
+  node, were refused until the socket was gone, however long that took, and a Host that was starting
+  for them could be stopped.
+- A Host that has ended but whose sockets or directory cannot be removed no longer keeps new
+  containers that would share a Host with it from being created. The Manager keeps trying to remove
+  them, waiting at most 30 seconds between tries. Before, those containers were refused until the
+  removal succeeded. The Manager's own records of a Pod that had a container running on that Host
+  when it ended stay until the removal has succeeded.
+- With containerd, when containerd cleans up after one container of a Pod because its connection to
+  that container closed or could not be made, runv8 can now end that container alone. It does so if
+  the Pod's task service is healthy and containerd still waits, on an open connection, for the Pod
+  sandbox and for every other container of the Pod whose deletion or cancelled creation runv8 has
+  not recorded. Another container that has not been started yet, or that has exited and is not
+  deleted yet, can therefore prevent it. Otherwise, if no deletion of the container had been
+  requested yet, every container of the Pod is ended, as before; this can happen while containerd
+  restarts. If containerd had already asked the task service to delete the container while it was
+  stopping gracefully, the other containers do not matter: if the task service is healthy and
+  containerd still waits for the Pod sandbox, runv8 requests a forced stop without waiting for the
+  graceful stop to finish. A container with a new ID can then be created in the same sandbox; the ID
+  of a container that runv8 ended so cannot be used again there.
+- When containerd cleans up after a container that runv8 refused to create, a container being
+  created at that moment in the same running Pod sandbox is no longer refused because of it.
+- The Manager now answers up to 256 start requests of the runtime at a time and lets further ones
+  wait for their turn. A cleanup request does not need one of these slots. Before, once 256 start
+  and cleanup requests were under way, the Manager closed further connections without an answer.
+  containerd does not retry a failed cleanup invocation, so a cleanup request lost in this way
+  could leave the container's resources behind.
+- With containerd, when the first create in a Pod is refused before runv8 has recorded it, what
+  runv8 had set up for the Pod, such as its task service socket, is now cleaned up right after
+  containerd shuts the Pod down. Before, these stayed behind, for 1 hour by default, and
+  containerd's own cleanup failed; in the default layout it could wait 4.5 seconds first.
 
 ### Improved
 

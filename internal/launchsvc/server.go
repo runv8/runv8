@@ -17,9 +17,13 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"syscall"
 )
 
 const (
+	// rpcMaxConnections is the size of each of a server's two caps: connections
+	// whose request is not read yet, and starts being answered. Other requests
+	// take no seat once read.
 	rpcMaxConnections = 256
 	// rpcRequestReadTimeout bounds the read of a connection's one request
 	// frame, so that a peer that sends nothing, or stops part way, gives its
@@ -30,6 +34,11 @@ const (
 	// the request takes to answer.
 	rpcRequestReadTimeout   = 10 * time.Second
 	rpcResponseWriteTimeout = time.Second
+	// acceptRetryDelay is the wait after an accept that found no free file
+	// descriptor, and acceptReportInterval the least time between two lines
+	// that say so.
+	acceptRetryDelay     = 100 * time.Millisecond
+	acceptReportInterval = time.Minute
 )
 
 // SocketIdentity records the exact manager socket pathname and bound inode.
@@ -184,18 +193,25 @@ type Call interface {
 
 // Server is the launcher socket's transport: the socket's bind and
 // guarded cleanup (its own or an external owner's), the accept loop with its
-// connection cap, and per connection the peer credentials, one framed request
-// and its reply. Whether the server has stopped is the handler's state: the
-// accept loop reads it through stopped with the handler's lock (gate) held, and
-// starts an admitted connection's worker under that same hold.
+// caps, and per connection the peer credentials, one framed request and its
+// reply. Whether the server has stopped is the handler's state: the server
+// reads it through stopped with the handler's lock (gate) held, and the accept
+// loop starts an admitted connection's worker under that same hold.
 type Server struct {
-	handler     Handler
-	gate        sync.Locker
-	stopped     func() bool
-	Listener    *net.UnixListener
-	socketInfo  os.FileInfo
+	handler    Handler
+	gate       sync.Locker
+	stopped    func() bool
+	Listener   *net.UnixListener
+	socketInfo os.FileInfo
+	// connections holds the seats of the connections whose request is not read
+	// yet, starts those of the start requests being answered.
 	connections chan struct{}
+	starts      chan struct{}
 	wg          sync.WaitGroup
+	// closing is closed as the listener is: an accept loop or a start that
+	// waits for a seat waits for it too.
+	closing   chan struct{}
+	closeOnce sync.Once
 	// requestReadTimeout is rpcRequestReadTimeout, set by NewServer.
 	requestReadTimeout time.Duration
 
@@ -209,7 +225,7 @@ type Server struct {
 // NewServer serves listener for handler. gate is the handler's lock and
 // stopped reports, with gate held, whether the handler has stopped.
 func NewServer(handler Handler, gate sync.Locker, stopped func() bool, listener *net.UnixListener, info os.FileInfo) *Server {
-	return &Server{handler: handler, gate: gate, stopped: stopped, Listener: listener, socketInfo: info, connections: make(chan struct{}, rpcMaxConnections), requestReadTimeout: rpcRequestReadTimeout}
+	return &Server{handler: handler, gate: gate, stopped: stopped, Listener: listener, socketInfo: info, connections: make(chan struct{}, rpcMaxConnections), starts: make(chan struct{}, rpcMaxConnections), closing: make(chan struct{}), requestReadTimeout: rpcRequestReadTimeout}
 }
 
 // Listen creates the private runtime and socket directories and
@@ -319,6 +335,7 @@ func (l *Server) RemoveBoundSocket() error {
 
 func (l *Server) CloseListener() error {
 	if l != nil && l.Listener != nil {
+		l.closeOnce.Do(func() { close(l.closing) })
 		if err := l.Listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			return err
 		}
@@ -333,15 +350,29 @@ func (l *Server) Wait() {
 	}
 }
 
-// Serve accepts connections until the listener is closed; beyond the cap a
-// connection is closed unanswered. It does not watch ctx: the caller stops it
-// by closing the listener (CloseListener). Only after an accept error does it
-// look at ctx and at the handler's stopped state, and then returns nil if
-// either says the server is ending, else the accept error.
+// Serve accepts connections until the listener is closed. While every seat for
+// an unread request is taken it accepts none, and the others stay queued: a
+// delete launcher closed unanswered would not ask again. A connection gives that
+// seat back once its request is read; a start then waits for a start seat
+// (answer). Serve does not watch ctx: the caller stops it by closing the
+// listener (CloseListener). It looks at ctx only after an accept error, and then
+// returns nil if ctx has ended or the handler has stopped, else the accept
+// error. The handler's stopped state is also looked at for each accepted
+// connection: once stopped, the connection is closed and Serve returns nil. An
+// accept that fails for want of a file descriptor is no end: the connection
+// stays queued and is tried again, since the Pods of the process would end with
+// it.
 func (l *Server) Serve(ctx context.Context) error {
+	var reported time.Time
 	for {
+		select {
+		case l.connections <- struct{}{}:
+		case <-l.closing:
+			return nil
+		}
 		conn, err := l.Listener.AcceptUnix()
 		if err != nil {
+			<-l.connections
 			closed := l.isStopped()
 			if closed || ctx.Err() != nil {
 				return nil
@@ -349,23 +380,25 @@ func (l *Server) Serve(ctx context.Context) error {
 			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
+			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+				if reported.IsZero() || time.Since(reported) >= acceptReportInterval {
+					reported = time.Now()
+					fmt.Fprintf(os.Stderr, "runv8-manager: cannot accept a connection, trying again: %v\n", err)
+				}
+				time.Sleep(acceptRetryDelay)
+				continue
+			}
 			return fmt.Errorf("accept manager connection: %w", err)
 		}
-		select {
-		case l.connections <- struct{}{}:
-			if !l.admit() {
-				<-l.connections
-				_ = conn.Close()
-				return nil
-			}
-			go func() {
-				defer l.wg.Done()
-				defer func() { <-l.connections }()
-				l.serveConn(conn)
-			}()
-		default:
+		if !l.admit() {
+			<-l.connections
 			_ = conn.Close()
+			return nil
 		}
+		go func() {
+			defer l.wg.Done()
+			l.serveConn(conn)
+		}()
 	}
 }
 
@@ -389,36 +422,69 @@ func (l *Server) admit() bool {
 }
 
 func (l *Server) serveConn(conn *net.UnixConn) {
-	peer, err := unixPeerIdentity(conn)
-	if err != nil {
-		_ = conn.Close()
-		return
-	}
-	c := &Conn{conn: conn, Peer: peer}
-	call, ok := l.handler.Open(c)
-	if !ok {
+	c, call, message, read := l.receive(conn)
+	if call == nil {
 		return
 	}
 	// Close takes the handler's locks: it runs only after a normal return, so a
 	// panic of the request ends the process with the locks where it was.
-	l.serveCall(conn, c, call)
+	if read {
+		l.answer(conn, c, call, message)
+	}
 	call.Close()
 }
 
-func (l *Server) serveCall(conn *net.UnixConn, c *Conn, call Call) {
+// receive opens the connection's call and reads its request. It gives back, as
+// it returns, the seat the accept loop took for the connection. call is nil if
+// the connection was refused, and read is false if no request could be read.
+func (l *Server) receive(conn *net.UnixConn) (c *Conn, call Call, message api.Message, read bool) {
+	defer func() { <-l.connections }()
+	peer, err := unixPeerIdentity(conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, message, false
+	}
+	c = &Conn{conn: conn, Peer: peer}
+	call, ok := l.handler.Open(c)
+	if !ok {
+		return nil, nil, message, false
+	}
+	message, err = l.readRequest(conn)
+	return c, call, message, err == nil
+}
+
+func (l *Server) readRequest(conn *net.UnixConn) (api.Message, error) {
 	if err := conn.SetReadDeadline(time.Now().Add(l.requestReadTimeout)); err != nil {
-		return
+		return api.Message{}, err
 	}
 	body, err := api.ReadRequestFrame(conn)
 	if err != nil {
-		return
+		return api.Message{}, err
 	}
 	// Nothing reads the connection again. A connection stopped meanwhile
 	// refuses this call, and its request goes on as it did before.
 	_ = conn.SetReadDeadline(time.Time{})
-	message, err := api.DecodeServerMessage(body)
-	if err != nil {
-		return
+	return api.DecodeServerMessage(body)
+}
+
+// answer answers a connection's request. A start holds a start seat through its
+// reply. Once it has the seat it looks, that one time, at whether the server has
+// stopped and whether the launcher's end of the connection is closed, and is not
+// answered if either is so; a launcher that closes later does not stop it.
+func (l *Server) answer(conn *net.UnixConn, c *Conn, call Call, message api.Message) {
+	if message.Method == api.MethodBootstrapEnsureTaskService {
+		select {
+		case l.starts <- struct{}{}:
+		case <-l.closing:
+			return
+		}
+		defer func() { <-l.starts }()
+		if l.isStopped() {
+			return
+		}
+		if !peerConnected(conn) {
+			return
+		}
 	}
 	result, callErr := call.Answer(message)
 	call.Answered(message, callErr)

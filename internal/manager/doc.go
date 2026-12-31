@@ -11,8 +11,8 @@
 //     when a refused Create reports what blocks its group (GroupHostHeld);
 //     an RSS sample takes it by polling TryLock (lockHostPoolUntil), with
 //     Manager.mu not held: Create and the observer read the sample first and
-//     take Manager.mu after it. The Host-exit slot is also taken before the
-//     pool's socketPinMu and Manager.rssMu.
+//     take Manager.mu after it. The Host-exit slot is also taken before
+//     Manager.rssMu.
 //   - IPCServer.mu, then a taskServiceBootstrapState's mu, then Manager.mu.
 //     IPCServer.mu is also held directly across Manager.mu (registerOwnerConn,
 //     a DeleteDead's decisions: lockDeadDelete) and across an rpcConn's mu
@@ -22,6 +22,10 @@
 //     connection's worker, with nothing taken under it; a launcher
 //     connection's mu (launchsvc.Conn) is held alone. The transport calls the
 //     server (its handler) with neither held.
+//   - A task service's lock of its list of client Waits is taken last: under
+//     Manager.mu when a delete launcher's Delete is decided
+//     (TaskServiceIdentity.HeldAll), and alone by the task service, with
+//     nothing taken under it.
 //   - A DirectOwner's mu is taken last, with nothing taken under it.
 //     IPCServer.mu is held across it (quiesceSandboxIPC).
 //   - A console record queue's lock (logbuf.Buffer: the Host client's, a

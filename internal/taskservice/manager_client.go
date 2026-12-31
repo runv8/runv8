@@ -33,6 +33,9 @@ type ManagerClient interface {
 	AbortCreate(context.Context, string, uint64, string) error
 	State(context.Context, api.TaskKey) (api.Snapshot, error)
 	Wait(context.Context, api.TaskKey) (api.Exit, error)
+	// AwaitTaskGone waits until the Manager has ended the task's record. It
+	// asks nothing of the task.
+	AwaitTaskGone(context.Context, api.TaskKey) error
 	Delete(context.Context, api.TaskKey) error
 	FinalizeTask(context.Context, api.TaskKey) error
 	LookupTask(context.Context, string) (api.Snapshot, error)
@@ -40,7 +43,7 @@ type ManagerClient interface {
 	Logs() *logbuf.Buffer[api.TaskKey]
 	PublishTaskServiceSocket(context.Context, string, uint64, uint64) error
 	BeginTaskServiceSocketRetirement(context.Context) (api.TaskServiceSocketRecord, error)
-	BeginTaskServiceSocketRetirementRetained(context.Context) <-chan api.TaskServiceRetirementOutcome
+	BeginTaskServiceSocketRetirementRetained(ctx context.Context, sandboxEnding bool) <-chan api.TaskServiceRetirementOutcome
 	ClearTaskServiceSocket(context.Context, api.TaskServiceSocketRecord) error
 	TaskServiceContact(context.Context, api.TaskServiceContactRequest) error
 	Done() <-chan struct{}

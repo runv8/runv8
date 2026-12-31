@@ -31,6 +31,9 @@ cmd/runv8-manager/log_file.go	runv8-manager.checkAbsentLogPlace	"defer unix.Clos
 cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManager	"defer cancelLifetime()"
 cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManager	"defer cancelStartup()"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).Open	"defer h.mu.Unlock()"
+cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*stopWaits).join	"defer s.mu.Unlock()"	stopWaits.mu is a leaf, never held while anything is waited for
+cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*stopWaits).leave	"defer s.mu.Unlock()"	stopWaits.mu is a leaf, never held while anything is waited for
+cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*stopWaits).wake	"defer s.mu.Unlock()"	stopWaits.mu is a leaf, never held while anything is waited for
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).invocationStopped	"defer hold.unlock()"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).sandboxDirectoryAbsent	"defer unix.Close(root)"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).sandboxDirectoryAbsent	"defer unix.Close(parent)"
@@ -132,8 +135,6 @@ internal/hostpool/event_pump.go	hostpool.(*EventPumps).Start#2	"defer e.wg.Done(
 internal/hostpool/event_pump.go	hostpool.(*EventPumps).Start	"defer func() { cancel(); close(worker.done) }()"
 internal/hostpool/event_pump.go	hostpool.forwardLogs	"defer sweep.Stop()"
 internal/hostpool/event_pump.go	hostpool.(*EventPumps).Forget	"defer e.mu.Unlock()"
-internal/hostpool/failed_start.go	hostpool.(*Pool).FailedStart	"defer p.mu.Unlock()"
-internal/hostpool/failed_start.go	hostpool.(*Pool).RetireFailedStart	"defer p.mu.Unlock()"
 internal/hostpool/failed_start.go	hostpool.(*Pool).retireFailedHostDirectory	"defer cancel()"
 internal/hostpool/failed_start.go	hostpool.(*Pool).retireFailedHostDirectory#2	"defer cancel()"
 internal/hostpool/pool.go	hostpool.(*Pool).startGroup	"defer cancel()"
@@ -161,9 +162,10 @@ internal/keylock/keylock.go	keylock.(*Set).use	"defer s.mu.Unlock()"
 internal/keylock/keylock.go	keylock.(*Set).leave	"defer s.mu.Unlock()"
 internal/launchsvc/server.go	launchsvc.(*Server).CleanupOwnedSocket	"defer l.cleanupMu.Unlock()"
 internal/launchsvc/server.go	launchsvc.(*Server).Serve	"defer l.wg.Done()"
-internal/launchsvc/server.go	launchsvc.(*Server).Serve	"defer func() { <-l.connections }()"	receives the connection permit this goroutine's parent sent into l.connections before it started it, so it is there
 internal/launchsvc/server.go	launchsvc.(*Server).isStopped	"defer l.gate.Unlock()"
 internal/launchsvc/server.go	launchsvc.(*Server).admit	"defer l.gate.Unlock()"
+internal/launchsvc/server.go	launchsvc.(*Server).receive	"defer func() { <-l.connections }()"	receives the connection permit the accept loop sent into l.connections before it started this goroutine, so it is there
+internal/launchsvc/server.go	launchsvc.(*Server).answer	"defer func() { <-l.starts }()"	receives the start permit this function sent into l.starts before the defer, so it is there
 internal/logbuf/buffer.go	logbuf.(*Buffer[K]).Next	"defer b.mu.Unlock()"
 internal/logbuf/buffer.go	logbuf.(*Buffer[K]).Take	"defer b.mu.Unlock()"
 internal/logbuf/buffer.go	logbuf.(*Buffer[K]).Retain	"defer b.mu.Unlock()"
@@ -545,10 +547,14 @@ internal/systembus/private_linux.go	systembus.(*Conn).read	"defer close(c.readDo
 internal/systembus/private_linux.go	systembus.(*Conn).read	"defer close(c.msgs)"
 internal/systembus/private_linux.go	systembus.(*Conn).barrier	"defer timer.Stop()"
 internal/systembus/private_linux.go	systembus.(*Conn).UnitJob	"defer func() { c.jobs, c.jobUnit, c.awaited = nil, \"\", \"\" }()"
+internal/taskservice/client_waits.go	taskservice.(*clientWaits).add	"defer w.mu.Unlock()"	unlocks the list's lock, which the function itself takes
+internal/taskservice/client_waits.go	taskservice.(*clientWaits).heldAll	"defer w.mu.Unlock()"	unlocks the list's lock, which the function itself takes; nothing under it takes a lock of the module
+internal/taskservice/client_waits.go	taskservice.(*clientWaits).remove	"defer w.mu.Unlock()"	unlocks the list's lock, which the function itself takes
 internal/taskservice/diag.go	taskservice.nextTaskServiceDiagConnection	"defer taskServiceDiagConnections.Unlock()"
 internal/taskservice/diag.go	taskservice.(*Service).emitTaskServiceSummary	"defer d.mu.Unlock()"
 internal/taskservice/diag_fifo.go	taskservice.(*logFIFOSink).Write	"defer s.mu.Unlock()"
 internal/taskservice/diag_fifo.go	taskservice.(*logFIFOSink).Close	"defer s.mu.Unlock()"
+internal/taskservice/exit_watch.go	taskservice.(*Service).waitExit	"defer s.waits.add(key, conn)()"	the deferred call takes the list's lock alone; waitExit never holds it, and its holders take no other lock of the module
 internal/taskservice/gateway_socket.go	taskservice.(*Service).bindGatewayTaskSocket	"defer transport.Close()"
 internal/taskservice/gateway_socket.go	taskservice.(*Service).bindGatewayTaskSocket	"defer func() {\n\tif result != nil {\n\t\tif listener != nil {\n\t\t\tresult = errors.Join(result, listener.Close())\n\t\t\tlistener = nil\n\t\t}\n\t\tif handle != nil {\n\t\t\tresult = errors.Join(result, handle.Close())\n\t\t}\n\t\tif err := remove(firstStat); err != nil {\n\t\t\tresult = errors.Join(result, fmt.Errorf(\"remove bound task socket: %w\", errors.Join(api.ErrUncertainCleanup, err)))\n\t\t}\n\t}\n}()"	calls remove, which unlinks the bound socket by file operations
 internal/taskservice/log_drops.go	taskservice.(*Service).startLogDropReporter	"defer close(d.done)"

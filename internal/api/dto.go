@@ -245,9 +245,11 @@ type ClearTaskServiceSocketRequest struct {
 
 // BeginTaskServiceSocketRetirementRequest carries the absolute time at which the
 // caller stops waiting for this Begin. It only bounds the call: the Manager
-// decides the retirement deadline and returns it in the record.
+// decides the retirement deadline and returns it in the record. SandboxEnding
+// says that the runtime is shutting the sandbox's own ID down.
 type BeginTaskServiceSocketRetirementRequest struct {
 	DeadlineUnixNanos int64 `json:"deadline_unix_nanos"`
+	SandboxEnding     bool  `json:"sandbox_ending,omitempty"`
 }
 
 // TaskServiceSocketRecord is the result of BeginTaskServiceSocketRetirement.

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/runv8/runv8/internal/fsguard"
@@ -113,6 +115,13 @@ type Journal struct {
 	owner             Owner
 	boot              string
 	closed            bool
+	// runtimeDirectory gives a Journal of New the directory it opens below, and
+	// refused is why Open last could not. Both are guarded by mu.
+	runtimeDirectory func() (*os.File, error)
+	refused          string
+	// opened is set, once, when the fields a Journal reads its directory
+	// through are there.
+	opened atomic.Bool
 }
 type Reservation struct {
 	journal *Journal
@@ -190,11 +199,12 @@ func fileIdentity(fd int, kind, mode uint32) (LockIdentity, error) {
 	return LockIdentity{uint64(st.Dev), st.Ino}, nil
 }
 
-// OpenAt pins a private journal below a caller-owned runtime directory. It
-// only pins (mkdir, open, fstat): every operation that reads the entries scans
-// them under the index lock. Malformed and unknown entries are left intact and
-// close the operation that meets them.
-func OpenAt(runtime *os.File, owner Owner) (_ *Journal, err error) {
+// OpenAt pins a private journal below a caller-owned runtime directory; create
+// makes its directory where there is none. It only pins (mkdir, open, fstat):
+// every operation that reads the entries scans them under the index lock.
+// Malformed and unknown entries are left intact and close the operation that
+// meets them.
+func OpenAt(runtime *os.File, owner Owner, create bool) (_ *Journal, err error) {
 	if runtime == nil || !ownerValid(owner) {
 		return nil, ErrUnavailable
 	}
@@ -234,13 +244,15 @@ func OpenAt(runtime *os.File, owner Owner) (_ *Journal, err error) {
 			runtimeFile.Close()
 		}
 	}()
-	err = unix.Mkdirat(runtimeFD, Directory, 0700)
-	if err != nil && !errors.Is(err, unix.EEXIST) {
-		return nil, err
-	}
-	if err == nil {
-		if err = unix.Fsync(runtimeFD); err != nil {
+	if create {
+		err = unix.Mkdirat(runtimeFD, Directory, 0700)
+		if err != nil && !errors.Is(err, unix.EEXIST) {
 			return nil, err
+		}
+		if err == nil {
+			if err = unix.Fsync(runtimeFD); err != nil {
+				return nil, err
+			}
 		}
 	}
 	fd, err := unix.Openat(runtimeFD, Directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -258,9 +270,72 @@ func OpenAt(runtime *os.File, owner Owner) (_ *Journal, err error) {
 		return nil, err
 	}
 	keep = true
-	return &Journal{runtime: runtimeFile, root: root, runtimePath: runtimePath, runtimeID: runtimeID, rootID: id, owner: owner, boot: boot,
-		live: make(map[string]struct{})}, nil
+	j := &Journal{runtime: runtimeFile, root: root, runtimePath: runtimePath, runtimeID: runtimeID, rootID: id, owner: owner, boot: boot,
+		live: make(map[string]struct{})}
+	j.opened.Store(true)
+	return j, nil
 }
+
+// New makes a Journal that is not open yet: Open opens it with OpenAt below
+// the directory runtimeDirectory gives, which it closes again. Until then every
+// operation that reads the entries answers ErrUnavailable.
+func New(runtimeDirectory func() (*os.File, error), owner Owner) *Journal {
+	return &Journal{runtimeDirectory: runtimeDirectory, owner: owner, live: make(map[string]struct{})}
+}
+
+// Open opens the Journal if it is not open yet, unless it was closed, and
+// reports whether it has been opened. It writes to log why it could not, when
+// the reason is not the one it wrote last, and that it opened after a failure.
+func (j *Journal) Open(log io.Writer) bool {
+	line := ""
+	j.mu.Lock()
+	if !j.opened.Load() && !j.closed {
+		if err := j.openPins(); err != nil {
+			if reason := err.Error(); reason != j.refused {
+				j.refused = reason
+				line = "runv8-manager: dedicated journal unavailable: " + reason
+			}
+		} else if j.refused != "" {
+			line = "runv8-manager: dedicated journal opened"
+		}
+	}
+	j.mu.Unlock()
+	if line != "" && log != nil {
+		fmt.Fprintln(log, line)
+	}
+	return j.opened.Load()
+}
+
+// openPins takes over the pins of an OpenAt. j.mu is held.
+func (j *Journal) openPins() error {
+	directory, err := j.runtimeDirectory()
+	if err != nil {
+		return err
+	}
+	pinned, err := OpenAt(directory, j.owner, true)
+	_ = directory.Close()
+	if err != nil {
+		return err
+	}
+	j.runtime, j.root, j.runtimePath = pinned.runtime, pinned.root, pinned.runtimePath
+	j.runtimeID, j.rootID, j.boot = pinned.runtimeID, pinned.rootID, pinned.boot
+	j.opened.Store(true)
+	return nil
+}
+
+// Opened reports whether the Journal has been opened. It waits for nothing.
+func (j *Journal) Opened() bool { return j.opened.Load() }
+
+// Holds reports whether the Journal is still the one of the directory with this
+// device and inode: it is open, that was its directory when it was opened, and
+// its pathnames still lead to what it pinned.
+func (j *Journal) Holds(device, inode uint64) bool {
+	j.mu.Lock()
+	holds := j.verifyRoot() == nil && j.rootID == LockIdentity{device, inode}
+	j.mu.Unlock()
+	return holds
+}
+
 func (j *Journal) Close() error {
 	if j == nil {
 		return nil
@@ -271,10 +346,13 @@ func (j *Journal) Close() error {
 		return nil
 	}
 	j.closed = true
+	if !j.opened.Load() {
+		return nil
+	}
 	return errors.Join(j.root.Close(), j.runtime.Close())
 }
 func (j *Journal) verifyRoot() error {
-	if j.closed {
+	if j.closed || !j.opened.Load() {
 		return ErrUnavailable
 	}
 	runtimeID, err := fileIdentity(int(j.runtime.Fd()), unix.S_IFDIR, 0700)

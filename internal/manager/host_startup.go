@@ -165,7 +165,10 @@ func (m *Manager) joinHostStartupLocked(ctx context.Context, group string, host 
 			m.hostStartups = make(map[string]*groupHostStartup)
 		}
 		m.hostStartups[group] = start
-		ticket.start(func() { m.runGroupHostStartup(group, host, start) })
+		ticket.start(func() {
+			m.runGroupHostStartup(group, host, start)
+			m.deps.Hosts.CleanupLeftDirectories(m.lifecycleContext())
+		})
 	}
 	waiter := &hostStartupWaiter{startup: start}
 	start.waiters[waiter] = ctx

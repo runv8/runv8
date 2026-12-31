@@ -638,7 +638,7 @@ func (m *Manager) groupBlockerLocked(group string, pool interface{ GroupHostHeld
 }
 
 // admissionBlockerLocked adds what admission checks besides the rule: a
-// sandbox fence or a task service retirement in the group (groupFencingLocked).
+// sandbox fence in the group (groupFencingLocked).
 func (m *Manager) admissionBlockerLocked(group string, pool interface{ GroupHostHeld(string) bool }) groupBlocker {
 	b := m.groupBlockerLocked(group, pool)
 	if b.blocker == "" && m.groupFencingLocked(group) {

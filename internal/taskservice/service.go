@@ -171,6 +171,7 @@ type Service struct {
 	creates            map[string]*createFlight
 	taskLocks          map[string]*taskTransition
 	exitWatches        map[api.TaskKey]*exitWatch
+	waits              *clientWaits // the clients' Waits under way; its own lock
 	retire             chan struct{}
 	retireOnce         sync.Once
 	retiring           bool
@@ -248,6 +249,7 @@ func newManagedService(cfg TaskServiceConfig, run rolerun.Identity) (*Service, e
 		outputs:             make(map[api.TaskKey]*taskOutput),
 		creates:             make(map[string]*createFlight),
 		taskLocks:           make(map[string]*taskTransition),
+		waits:               newClientWaits(),
 		retire:              make(chan struct{}, 1),
 		retirementBeginGate: make(chan struct{}, 1),
 		createChange:        make(chan struct{}, 1),
@@ -263,7 +265,7 @@ func newManagedService(cfg TaskServiceConfig, run rolerun.Identity) (*Service, e
 	var observed ManagerClient
 	observed, service.owner, err = registerManaged(lifetime, registrar, managerRPCDiagnostics{
 		writer: diagWriter, sandbox: sandboxID, summary: &service.managerSummary,
-	}, sandboxID, run)
+	}, sandboxID, run, service.waits.heldAll)
 	if err != nil {
 		closeLog()
 		cancel()
@@ -657,7 +659,16 @@ func (s *Service) shutdownHeld(ctx context.Context, taskID string) error {
 	s.noteTaskEnd(taskID)
 	snapshot, err := s.lookupHeld(ctx, taskID)
 	if taskGone(err) {
-		if retireErr := s.reconcileOwnSocketRetirement(ctx); retireErr != nil {
+		// An app which is gone while the sandbox's task is registered begins no
+		// retirement: a retirement refuses every Create, of other IDs too, until
+		// the Manager has answered it.
+		s.mu.Lock()
+		beside := taskID != s.sandboxID && s.tasks[s.sandboxID] != nil
+		s.mu.Unlock()
+		if beside {
+			return nil
+		}
+		if retireErr := s.reconcileOwnSocketRetirement(ctx, taskID == s.sandboxID); retireErr != nil {
 			if errors.Is(retireErr, api.ErrFailedPrecondition) || errors.Is(retireErr, api.ErrUnknownTask) {
 				return nil
 			}
@@ -688,7 +699,7 @@ func (s *Service) shutdownHeld(ctx context.Context, taskID string) error {
 	if snapshot.TaskKind != api.TaskInfra {
 		return nil
 	}
-	if err := s.reconcileOwnSocketRetirement(ctx); err != nil {
+	if err := s.reconcileOwnSocketRetirement(ctx, false); err != nil {
 		return serviceError(err)
 	}
 	return nil
@@ -760,7 +771,10 @@ func (s *Service) retirementSettledLocked() bool {
 	}
 }
 
-func (s *Service) reconcileOwnSocketRetirement(ctx context.Context) error {
+// sandboxEnding says that the sandbox's own ID is being shut down and its task
+// is not registered. A call which joins an unanswered Begin shares what that
+// Begin said.
+func (s *Service) reconcileOwnSocketRetirement(ctx context.Context, sandboxEnding bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -803,7 +817,7 @@ func (s *Service) reconcileOwnSocketRetirement(ctx context.Context) error {
 	s.mu.Lock()
 	s.retirementAttempt = attempt
 	s.mu.Unlock()
-	retained := s.manager.BeginTaskServiceSocketRetirementRetained(callCtx)
+	retained := s.manager.BeginTaskServiceSocketRetirementRetained(callCtx, sandboxEnding)
 	go s.observeRetirementBegin(attempt, retained, cancel)
 	hold.unlock()
 	return s.waitRetirementBegin(waitCtx, attempt)
@@ -1031,8 +1045,12 @@ func taskGone(err error) bool {
 	return errors.Is(err, api.ErrUnknownTask) || errors.Is(err, api.ErrTaskFinalized)
 }
 
-// lookupHeld is lookup under the task's transition. A registered task that the
-// Manager no longer knows is forgotten: no Create registered another since.
+// lookupHeld is lookup under the task's transition, for a Delete or a Shutdown.
+// A registered task that the Manager no longer knows is forgotten: no Create
+// registered another since. Of an ID the Manager no longer knows the answer
+// comes after its outputs have ended: the service can have forgotten the task on
+// its own while its output was still ending. A wait that ctx ends first is the
+// error instead.
 func (s *Service) lookupHeld(ctx context.Context, taskID string) (api.Snapshot, error) {
 	snapshot, err := s.lookup(ctx, taskID)
 	if taskGone(err) {
@@ -1041,6 +1059,9 @@ func (s *Service) lookupHeld(ctx context.Context, taskID string) (api.Snapshot, 
 		s.mu.Unlock()
 		if entry != nil {
 			s.closeTaskSink(ctx, entry.key, nil)
+		}
+		if waitErr := s.awaitEarlierOutputs(ctx, taskID); waitErr != nil {
+			return snapshot, waitErr
 		}
 	}
 	return snapshot, err
@@ -1422,6 +1443,11 @@ func (s *Service) createTask(ctx context.Context, taskID string, transition *tas
 				// What ends this task is still to come from the runtime.
 				s.shutdownOwed = false
 			}
+			// An app is followed from here to the end of its record: the
+			// runtime need not call anything for it again.
+			if kind == api.TaskApp {
+				s.watchLocked(ctx, key).followed = true
+			}
 			delete(s.creates, taskID)
 			flight.entry, flight.err, flight.uncertain = entry, nil, false
 			s.mu.Unlock()
@@ -1673,12 +1699,8 @@ func (s *Service) closeTaskSink(ctx context.Context, key api.TaskKey, exit *api.
 	case <-ctx.Done():
 	}
 	s.mu.Lock()
-	if s.entryLocked(key) != nil {
-		s.unregisterLocked(key.TaskID)
-	}
-	out := s.outputs[key]
+	s.forgetLocked(key)
 	s.mu.Unlock()
-	s.releaseOutput(key, out)
 }
 
 // awaitForwardedEvents sends one barrier to forwardEvents and waits for its

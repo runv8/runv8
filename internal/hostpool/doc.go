@@ -9,8 +9,7 @@
 // A lock may be held while a lock after it is taken, never the reverse:
 //
 //   - The Manager's Host-exit slot, then Manager.mu, then the pool's mu, then
-//     its socketPinMu. The Host-exit slot is also taken directly before
-//     socketPinMu.
+//     its socketPinMu.
 //   - The event pumps' mu (EventPumps), then Manager.mu, then the pool's mu:
 //     the pumps run the callbacks they are given (the current-task check,
 //     quiescence, forgetting a retired Host) with their mu held, and those

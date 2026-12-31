@@ -17,15 +17,17 @@ import (
 
 // ManagerRegistrar registers a task service running inside the Manager with it, as the
 // sandbox's owner. The client it returns calls the Manager directly; its
-// errors are the Manager's, unwrapped.
+// errors are the Manager's, unwrapped. heldAll is what the Manager asks the
+// task service: that each task of keys has a client's Wait under way on a
+// connection that has not been hung up. The Manager calls it under its lock.
 type ManagerRegistrar interface {
-	RegisterOwner(ctx context.Context, sandboxID string, run rolerun.Identity) (ManagerClient, api.OwnerRegistration, error)
+	RegisterOwner(ctx context.Context, sandboxID string, run rolerun.Identity, heldAll func(keys []api.TaskKey) bool) (ManagerClient, api.OwnerRegistration, error)
 }
 
 // registerManaged registers the Service's sandbox through registrar and
 // returns the client wrapped for the task service's diagnostics. The sandbox
 // identifier is checked first, as a dial checks it.
-func registerManaged(ctx context.Context, registrar ManagerRegistrar, diagnostics managerRPCDiagnostics, sandboxID string, run rolerun.Identity) (ManagerClient, api.OwnerRegistration, error) {
+func registerManaged(ctx context.Context, registrar ManagerRegistrar, diagnostics managerRPCDiagnostics, sandboxID string, run rolerun.Identity, heldAll func([]api.TaskKey) bool) (ManagerClient, api.OwnerRegistration, error) {
 	if err := validateSandboxID(sandboxID); err != nil {
 		return nil, api.OwnerRegistration{}, err
 	}
@@ -41,7 +43,7 @@ func registerManaged(ctx context.Context, registrar ManagerRegistrar, diagnostic
 	}
 	client := &observedManagerClient{diag: diagnostics, nonce: hex.EncodeToString(nonce[:])}
 	call := client.begin(ctx, api.MethodRegisterOwner, nil)
-	inner, owner, err := registrar.RegisterOwner(ctx, sandboxID, run)
+	inner, owner, err := registrar.RegisterOwner(ctx, sandboxID, run, heldAll)
 	client.end(ctx, call, err, false)
 	if err != nil {
 		return nil, api.OwnerRegistration{}, err
@@ -285,6 +287,10 @@ func (c *observedManagerClient) Wait(ctx context.Context, key api.TaskKey) (api.
 	return exit, err
 }
 
+func (c *observedManagerClient) AwaitTaskGone(ctx context.Context, key api.TaskKey) error {
+	return observe(c, ctx, api.MethodAwaitTaskGone, nil, func() error { return c.ManagerClient.AwaitTaskGone(ctx, key) })
+}
+
 func (c *observedManagerClient) Delete(ctx context.Context, key api.TaskKey) error {
 	return observe(c, ctx, api.MethodDelete, nil, func() error { return c.ManagerClient.Delete(ctx, key) })
 }
@@ -318,9 +324,9 @@ func (c *observedManagerClient) BeginTaskServiceSocketRetirement(ctx context.Con
 	return record, err
 }
 
-func (c *observedManagerClient) BeginTaskServiceSocketRetirementRetained(ctx context.Context) <-chan api.TaskServiceRetirementOutcome {
+func (c *observedManagerClient) BeginTaskServiceSocketRetirementRetained(ctx context.Context, sandboxEnding bool) <-chan api.TaskServiceRetirementOutcome {
 	call := c.begin(ctx, api.MethodBeginTaskServiceSocketRetirement, nil)
-	retained := c.ManagerClient.BeginTaskServiceSocketRetirementRetained(ctx)
+	retained := c.ManagerClient.BeginTaskServiceSocketRetirementRetained(ctx, sandboxEnding)
 	out := make(chan api.TaskServiceRetirementOutcome, 1)
 	go func() {
 		result := <-retained

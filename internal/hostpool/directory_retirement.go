@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"time"
 
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/diag"
@@ -62,6 +63,61 @@ func (p *Pool) cleanupDedicatedStartupFailure(hostID string) error {
 		return supervisor.ErrNotFound
 	}
 	return p.cleanupHostDirectory(ctx, row, true)
+}
+
+// How long after a failed cleanup of a dedicated Host's directory the next
+// attempt is made: the wait doubles from the first to the longest.
+const (
+	leftDirectoryRetryFirst = time.Second
+	leftDirectoryRetryMax   = 30 * time.Second
+)
+
+// CleanupLeftDirectories removes the directories of dedicated Hosts that failed
+// to start and for which cleanupDedicatedStartupFailure failed too. It tries
+// again until none is left or ctx, the Manager's life, ends. The worker of a
+// start calls it once the start's result is published: the Pod's next start
+// does not wait for it, and the Manager's Close does. It returns at once when
+// nothing is left, or another worker is at it.
+func (p *Pool) CleanupLeftDirectories(ctx context.Context) {
+	p.mu.Lock()
+	begin := len(p.leftDirectories) > 0 && !p.cleaningLeft
+	if begin {
+		p.cleaningLeft = true // for good when ctx ends: no start comes after that
+	}
+	p.mu.Unlock()
+	if !begin {
+		return
+	}
+	for delay := leftDirectoryRetryFirst; ; delay = min(2*delay, leftDirectoryRetryMax) {
+		select {
+		case <-ctx.Done():
+			return // the next start of the Manager removes what is left
+		case <-time.After(delay):
+		}
+		p.mu.RLock()
+		left := p.leftDirectories
+		p.mu.RUnlock()
+		var kept []string
+		for _, hostID := range left {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := p.cleanupDedicatedStartupFailure(hostID); err != nil && !errors.Is(err, supervisor.ErrNotFound) {
+				kept = append(kept, hostID)
+			}
+		}
+		// Those behind the ones tried were added meanwhile. That none is left is
+		// decided in one hold with the end of this call's turn, so that whoever
+		// adds one after it takes the next.
+		p.mu.Lock()
+		p.leftDirectories = append(kept, p.leftDirectories[len(left):]...)
+		more := len(p.leftDirectories) > 0
+		p.cleaningLeft = more
+		p.mu.Unlock()
+		if !more {
+			return
+		}
+	}
 }
 
 func validHostDirectoryRecord(row hostDirectoryRow) bool {

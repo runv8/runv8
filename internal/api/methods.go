@@ -18,6 +18,8 @@ const (
 	MethodFinalizeTask = "FinalizeTask"
 	// MethodStats reads what an app task's isolate uses (AppStats).
 	MethodStats = "Stats"
+	// MethodAwaitTaskGone waits until a task's record is ended (finalized).
+	MethodAwaitTaskGone = "AwaitTaskGone"
 )
 
 // Adapter methods: Pod and task service concepts the runtime serves for the launcher
@@ -39,7 +41,7 @@ func CallKindForMethod(method string) CallKind {
 	switch method {
 	case MethodCreate, MethodStart:
 		return CallWork
-	case MethodWait:
+	case MethodWait, MethodAwaitTaskGone:
 		return CallWait
 	case MethodStop, MethodAbortCreate, MethodDelete, MethodFinalizeTask, MethodBootstrapEnsureTaskService, MethodRegisterOwner,
 		MethodPublishTaskServiceSocket, MethodBeginTaskServiceSocketRetirement, MethodClearTaskServiceSocket, MethodDeleteDead:

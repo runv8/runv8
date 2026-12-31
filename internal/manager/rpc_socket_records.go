@@ -169,7 +169,10 @@ func markBootstrapSocketPublished(state *taskServiceBootstrapState, value TaskSe
 	state.mu.Unlock()
 }
 
-func (s *IPCServer) beginTaskServiceSocketRetirement(ctx context.Context) (_ TaskServiceSocketRecord, resultErr error) {
+// A refusal which finds the caller's wait for its first Create over names the
+// sandbox in createWaitOver: it may get no further contact reply to begin its
+// orphan retirement, so the caller asks for that once this has returned.
+func (s *IPCServer) beginTaskServiceSocketRetirement(ctx context.Context, sandboxEnding bool, createWaitOver *string) (_ TaskServiceSocketRecord, resultErr error) {
 	if ctx == nil {
 		return TaskServiceSocketRecord{}, ErrInvalidOwner
 	}
@@ -229,6 +232,19 @@ func (s *IPCServer) beginTaskServiceSocketRetirement(ctx context.Context) (_ Tas
 			}
 		}
 		if !m.hasFinalizedInfraEvidenceLocked(sandbox) {
+			if sandboxEnding {
+				// A sandbox which ends without any history gets no first Create:
+				// the wait for it ends now, and the orphan retirement takes over.
+				if owner, err := m.authorizeLocked(ctx); err == nil {
+					if !owner.createDeadline.IsZero() && !owner.createWaitOverLocked() &&
+						m.orphanSandboxHistoryAbsentLocked(sandbox) && callerEnded(ctx) == nil {
+						owner.createDeadline = time.Now()
+					}
+					if owner.createWaitOverLocked() {
+						*createWaitOver = sandbox
+					}
+				}
+			}
 			return TaskServiceSocketRecord{}, ErrFailedPrecondition
 		}
 	}
@@ -281,7 +297,6 @@ func (s *IPCServer) beginTaskServiceSocketRetirement(ctx context.Context) (_ Tas
 		s.manager.taskServiceRetirements = make(map[string]*taskServiceRetirementState)
 	}
 	if s.manager.taskServiceRetirements[sandbox] == nil {
-		s.manager.abandonSandboxHostStartupsLocked(sandbox)
 		s.manager.taskServiceRetirements[sandbox] = &taskServiceRetirementState{identity: identity, deadline: deadline}
 	}
 	for owner, resolved := range updates {

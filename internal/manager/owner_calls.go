@@ -129,6 +129,15 @@ func (s *IPCServer) ownerWait(ctx context.Context, owner ownerEndpoint, payload 
 	return apiExit(exit), err
 }
 
+func (s *IPCServer) ownerAwaitTaskGone(ctx context.Context, owner ownerEndpoint, payload api.TaskKeyRequest) (api.EmptyResult, error) {
+	ctx, err := owner.capability(ctx)
+	if err == nil {
+		err = s.manager.AwaitTaskGone(ctx, taskKeyFromAPI(payload.Key))
+	}
+	s.recordOwnerCall(ctx, api.MethodAwaitTaskGone, &err)
+	return api.EmptyResult{}, err
+}
+
 func (s *IPCServer) ownerDelete(ctx context.Context, owner ownerEndpoint, payload api.TaskKeyRequest) (_ api.EmptyResult, err error) {
 	defer s.recordOwnerCall(ctx, api.MethodDelete, &err)
 	if ctx, err = owner.capability(ctx); err != nil {
@@ -177,7 +186,11 @@ func (s *IPCServer) ownerBeginTaskServiceSocketRetirement(ctx context.Context, o
 	}
 	beginCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	record, err := s.beginTaskServiceSocketRetirement(beginCtx)
+	createWaitOver := ""
+	record, err := s.beginTaskServiceSocketRetirement(beginCtx, request.SandboxEnding, &createWaitOver)
+	if createWaitOver != "" {
+		s.beginOrphanSandboxRetirement(createWaitOver)
+	}
 	return apiTaskServiceSocketRecord(record), err
 }
 
