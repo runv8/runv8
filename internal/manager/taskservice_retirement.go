@@ -91,8 +91,8 @@ func (m *Manager) noInfraDeleteToComeLocked(sandbox string) bool {
 }
 
 // finishTaskServiceSocketRetirement waits for the TaskService run to end on its own,
-// then takes its exact ended evidence. It retains both the socket record and
-// the admission barrier on every uncertain path.
+// then takes its exact ended evidence. It retains the records of the socket and
+// of its retirement on every uncertain path.
 func (m *Manager) finishTaskServiceSocketRetirement(ctx context.Context, server retirementServer, sandbox string, socket TaskServiceSocketRecord, bootstrap *taskServiceBootstrapState, deadline time.Time) {
 	// The step that takes m.mu on an uncertain end runs after a normal return,
 	// not in a defer: a panic in the worker, which may hold m.mu, ends the

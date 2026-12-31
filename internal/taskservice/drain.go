@@ -24,8 +24,8 @@ const drainInterval = 10 * time.Millisecond
 // told to shut down is gone.
 //
 // Shutdown reports a listener's close error only from a call that drains, and
-// only the first call finds the listeners. The one listener served here is a
-// taskServiceListener, whose Close reports none, so no call has one to lose.
+// only the first call finds the listeners. The listeners served here are
+// taskServiceListeners, whose Close reports none, so no call has one to lose.
 func drainServer(ctx context.Context, server *ttrpc.Server) error {
 	for {
 		look, cancel := context.WithTimeout(ctx, drainInterval)

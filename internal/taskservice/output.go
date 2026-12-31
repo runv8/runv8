@@ -172,6 +172,11 @@ func (s *Service) releaseOutput(key api.TaskKey, out *taskOutput) {
 		return
 	}
 	defer s.mu.Unlock()
+	s.releaseOutputLocked(key, out)
+}
+
+// releaseOutputLocked is releaseOutput of a registered output.
+func (s *Service) releaseOutputLocked(key api.TaskKey, out *taskOutput) {
 	out.gone = true
 	s.endOutputLocked(key, out, nil)
 	s.dropOutputLocked(key, out)

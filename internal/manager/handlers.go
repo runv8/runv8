@@ -18,6 +18,15 @@ const (
 	HandlersBoth
 )
 
+// handlers is what the Manager takes now: what its role takes, without the
+// dedicated handler while the record of dedicated Hosts is not open.
+func (m *Manager) handlers() Handlers {
+	if m.cfg.Handlers == HandlersBoth && m.cfg.DedicatedOpen != nil && !m.cfg.DedicatedOpen() {
+		return HandlersShared
+	}
+	return m.cfg.Handlers
+}
+
 // Admit says whether the role takes a Pod of runtimeHandler, and whether that
 // Pod is a dedicated one. A refusal is the named reason ReasonHandlerNotServed:
 // a handler that is neither of the two is refused by every role, not guessed

@@ -61,6 +61,7 @@ type ownerCapability struct {
 	sandbox        string
 	process        rolerun.Identity
 	lease          OwnerLease
+	heldAll        func([]api.TaskKey) bool // TaskServiceIdentity.HeldAll; may be nil
 	pod            *podcgroup.Target
 	dedicated      bool
 	// limits are the Pod's declared limits (its sandbox's annotations); a
@@ -174,6 +175,9 @@ type taskRecord struct {
 	finalizeErr    error
 	// waitsReported: the request/wait pairs a refusal recorded (task.end_waiting)
 	waitsReported map[string]bool
+	// finalizeWatched: the deletion worker waits for the finalization, and what
+	// it waits for is being recorded (watchFinalizationLocked).
+	finalizeWatched bool
 }
 
 type taskRow struct {
@@ -603,7 +607,7 @@ func (m *Manager) registerOwner(ctx context.Context, sandboxID string, taskServi
 			_ = ownerNetNS.Close()
 		}
 	}()
-	capability := &ownerCapability{manager: m, session: session, bootID: m.bootID, sandbox: sandboxID, process: taskServiceIdentity.Process, lease: taskServiceIdentity.Lease, pod: pod, dedicated: dedicated, limits: limits, netns: ownerNetNS}
+	capability := &ownerCapability{manager: m, session: session, bootID: m.bootID, sandbox: sandboxID, process: taskServiceIdentity.Process, lease: taskServiceIdentity.Lease, heldAll: taskServiceIdentity.HeldAll, pod: pod, dedicated: dedicated, limits: limits, netns: ownerNetNS}
 	row := &ownerRow{
 		SchemaVersion: diag.RecordSchema, Session: session, BootID: m.bootID, SandboxID: sandboxID,
 		PeerUID: taskServiceIdentity.Peer.UID, PeerPID: taskServiceIdentity.Peer.PID, PeerStartTimeTicks: taskServiceIdentity.Peer.StartTimeTicks,
@@ -621,10 +625,6 @@ func (m *Manager) registerOwner(ctx context.Context, sandboxID string, taskServi
 	if lifetime := m.sandboxLifetimes[sandboxID]; m.sandboxRetirements[sandboxID].SandboxID != "" || lifetime != nil && (lifetime.row.Retiring || lifetime.row.OwnerSession != "") {
 		m.mu.Unlock()
 		return Owner{}, ErrUnknownTask
-	}
-	if m.taskServiceRetirementPendingInGroupLocked(group) {
-		m.mu.Unlock()
-		return Owner{}, ErrResourceExhausted
 	}
 	if existing := m.activeOwnerLocked(sandboxID); existing != nil {
 		m.mu.Unlock()
@@ -1418,6 +1418,37 @@ func (m *Manager) Wait(ctx context.Context, key hostproto.TaskKey) (Exit, error)
 	}
 }
 
+// AwaitTaskGone waits until the record of key is finalized, or is no longer
+// known. It only reads: nothing is asked of the task or of its record. It
+// returns an error when it cannot tell: the caller ends, its authorization
+// does, or the Manager takes no more work.
+func (m *Manager) AwaitTaskGone(ctx context.Context, key hostproto.TaskKey) error {
+	if ctx == nil {
+		return ErrInvalidOwner
+	}
+	for {
+		m.mu.Lock()
+		task, _, err := m.authorizeKeyLocked(ctx, key)
+		if err != nil {
+			m.mu.Unlock()
+			if errors.Is(err, ErrTaskFinalized) || errors.Is(err, ErrUnknownTask) {
+				return nil
+			}
+			return err
+		}
+		changed := task.changed
+		err = ctx.Err()
+		m.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
+	}
+}
+
 // Delete deletes a task. The sandbox transition deleteTask takes is released
 // here, after deleteTask has returned, and not by a deferred call: its release
 // takes m.mu, which a panic can leave held by the manual regions of deleteTask
@@ -1696,26 +1727,21 @@ func (m *Manager) finalizeTask(ctx context.Context, key hostproto.TaskKey, held 
 		m.unlockRPC()
 		return ErrFailedPrecondition
 	}
-	return m.finalizeTaskResourcesLocked(ctx, task, finalizeByShutdown)
+	return m.finalizeTaskResourcesLocked(ctx, task)
 }
 
 // finalizeTaskResourcesLocked enters with m.mu held. For infra, the caller
 // also owns its sandbox transition. It releases m.mu on every return. An app
-// task is finalized by its worker, once its Host released it: this waits for
-// that within ctx (awaitTaskFinalizedLocked); by says who asks.
-func (m *Manager) finalizeTaskResourcesLocked(ctx context.Context, task *taskRecord, by string) error {
+// task, which FinalizeTask alone brings here, is finalized by its list once its
+// Host released it: this waits for that within ctx (awaitTaskFinalizedLocked).
+func (m *Manager) finalizeTaskResourcesLocked(ctx context.Context, task *taskRecord) error {
 	sandbox, kind := task.SandboxID, task.Kind
 	if kind == TaskInfra && task.frontEnsurePending {
 		m.unlockRPC()
 		return ErrUncertainCleanup
 	}
 	if kind == TaskApp {
-		// The deletion worker's own wait is not a FinalizeTask request.
-		op := api.MethodFinalizeTask
-		if by == finalizeByCLI {
-			op = "delete"
-		}
-		err := m.awaitTaskFinalizedLocked(ctx, task, op, by)
+		err := m.awaitTaskFinalizedLocked(ctx, task)
 		m.unlockRPC()
 		return err
 	}

@@ -23,7 +23,9 @@ func (m *Manager) scheduleSandboxDeletionLocked(sandbox string, lifetime *sandbo
 }
 
 // The caller's reply deadline never owns this worker. Each retry has a bounded
-// cleanup context inside the Manager lifetime; shutdown joins every child.
+// cleanup context inside the Manager lifetime; shutdown joins every child. It
+// does not wait for an app task's finalization: the loss of the whole Task
+// service can be recorded meanwhile, and its reclamation starts from here.
 func (m *Manager) runSandboxDeletion(sandbox string, lifetime *sandboxLifetime) {
 	lifecycle := m.lifecycleContext()
 	released := false
@@ -205,52 +207,94 @@ func (m *Manager) finishRequestedTasks(ctx context.Context, sandbox string, life
 				return false, err
 			}
 		}
-		err := m.finishRequestedTask(ctx, key, lifetime)
+		done, err := m.finishRequestedTask(ctx, key, lifetime)
 		if release != nil {
 			release()
 		}
 		if err != nil {
-			complete = false
 			return false, err
 		}
+		complete = complete && done
 	}
 	return complete, nil
 }
 
-func (m *Manager) finishRequestedTask(ctx context.Context, key hostproto.TaskKey, lifetime *sandboxLifetime) error {
+// finishRequestedTask does what a recorded Delete still needs of a task whose
+// exit is confirmed. It is not done while the finalization asked of an app
+// task has not run.
+func (m *Manager) finishRequestedTask(ctx context.Context, key hostproto.TaskKey, lifetime *sandboxLifetime) (done bool, _ error) {
 	m.mu.Lock()
 	task := m.tasks[key]
 	if task == nil {
 		m.mu.Unlock()
-		return nil
+		return true, nil
 	}
 	intent, ok := m.deleteRequests[key]
 	if !ok || task.SandboxIncarnation != lifetime.row.Incarnation || task.BundleIdentity == nil || intent.BundleIdentity != *task.BundleIdentity {
 		m.mu.Unlock()
-		return ErrFailedPrecondition
+		return false, ErrFailedPrecondition
 	}
 	if task.Finalized {
 		err := m.finalizeTaskLocked(task)
 		m.mu.Unlock()
-		return err
+		return true, err
 	}
 	if unsettledDeleteCreate(task) || !taskExitConfirmed(task) || task.Kind == TaskInfra && m.hasUnsettledChildrenLocked(task.SandboxID, key) {
 		m.mu.Unlock()
-		return ErrFailedPrecondition
+		return false, ErrFailedPrecondition
 	}
 	if err := m.deleteTaskLocked(ctx, task); errors.Is(err, errTaskGone) {
-		return nil
+		return true, nil
 	} else if err != nil {
-		return err
+		return false, err
 	}
 	m.mu.Lock()
 	if m.tasks[key] != task || task.Finalized {
 		m.mu.Unlock()
-		return nil
+		return true, nil
 	}
 	if task.State != StateDeleted && task.State != StateStopped {
 		m.mu.Unlock()
-		return ErrFailedPrecondition
+		return false, ErrFailedPrecondition
 	}
-	return m.finalizeTaskResourcesLocked(ctx, task, finalizeByCLI)
+	if task.Kind == TaskApp {
+		err := m.askRequestedFinalizationLocked(task)
+		done = task.Finalized
+		m.mu.Unlock()
+		return done, err
+	}
+	return true, m.finalizeTaskResourcesLocked(ctx, task)
+}
+
+// askRequestedFinalizationLocked asks for the app task's finalization, which
+// the task's list runs once the task is settled, and does not wait for it: the
+// task's signal wakes the deletion worker. Asking signals, so it asks only when
+// nobody has: a worker that asked at each pass would wake itself for ever. A
+// finalization that failed has left the task marked as finalized, and the
+// worker's next pass repeats what failed (finishRequestedTask).
+func (m *Manager) askRequestedFinalizationLocked(task *taskRecord) error {
+	if task.finalizeWanted == "" {
+		m.requestTaskFinalizeLocked(task, finalizeByCLI)
+	}
+	if !task.Finalized && !task.finalizeWatched {
+		task.finalizeWatched = true
+		m.watchFinalizationLocked(task)
+	}
+	return task.finalizeErr
+}
+
+// watchFinalizationLocked records what a finalization the deletion worker waits
+// for is waiting for, after each supervisor.MaxCleanupTimeout in which it has
+// not run: once for each thing waited for (taskEndRefusalLocked).
+func (m *Manager) watchFinalizationLocked(task *taskRecord) {
+	time.AfterFunc(supervisor.MaxCleanupTimeout, func() {
+		m.mu.Lock()
+		lifecycle := m.lifecycleContext()
+		if !m.poisoned && lifecycle.Err() == nil && m.tasks[task.Key] == task && !task.Finalized {
+			// The worker's wait is no request: only the record is wanted.
+			_ = m.taskEndRefusalLocked(lifecycle, task, "delete")
+			m.watchFinalizationLocked(task)
+		}
+		m.mu.Unlock()
+	})
 }

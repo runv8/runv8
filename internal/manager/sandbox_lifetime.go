@@ -44,6 +44,24 @@ type sandboxLifetime struct {
 	// container runtime makes a failed sandbox again under a new ID. It is never
 	// cleared.
 	infraGone bool
+	// keptIDs: the IDs of the apps that a delete launcher's Delete ended alone.
+	// containerd's work for the connection it gave up can still come after a new
+	// task of such an ID, and knows the ID alone, so the lifetime takes no
+	// further Create of it. It is never cleared.
+	keptIDs map[string]bool
+}
+
+func (lifetime *sandboxLifetime) keepID(taskID string) {
+	if lifetime.keptIDs == nil {
+		lifetime.keptIDs = make(map[string]bool)
+	}
+	lifetime.keptIDs[taskID] = true
+}
+
+// idKeptLocked reports that the sandbox's current lifetime keeps taskID.
+func (m *Manager) idKeptLocked(sandbox, taskID string) bool {
+	lifetime := m.sandboxLifetimes[sandbox]
+	return lifetime != nil && lifetime.keptIDs[taskID]
 }
 
 // noteInfraGoneLocked sets infraGone on the sandbox's lifetime, if that is still

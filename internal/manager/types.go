@@ -98,6 +98,10 @@ type TaskServiceIdentity struct {
 	Peer    launchsvc.PeerIdentity
 	Lease   OwnerLease
 	Process rolerun.Identity
+	// HeldAll reports that each task of keys has a client's Wait under way at
+	// the task service on a connection that has not been hung up. It is called
+	// with Manager.mu held. Nil: the task service cannot tell.
+	HeldAll func(keys []api.TaskKey) bool
 }
 
 // Owner is both registration metadata and an opaque in-process capability.
@@ -169,17 +173,20 @@ type HostPool interface {
 	GroupHostHeld(group string) bool
 	WithGroupsHeld(f func(held func(group string) bool))
 	DumpRecords(put func(kind, id string, value any), inner func())
-	CleanupExitedHostSockets(identity supervisor.ProcessIdentity, proof supervisor.ProcessExitProof) error
-	CleanupUnusedExitedHostSockets(identity supervisor.ProcessIdentity, proof supervisor.ProcessExitProof) error
 	// HostIncarnation, GroupIncarnation and ReleaseIncarnation find and drop
 	// the pool entry of one Host incarnation (host_end.go).
 	HostIncarnation(spawnID string) (group string, identity supervisor.ProcessIdentity, backend hostpool.Backend, ok bool)
 	GroupIncarnation(group string) (identity supervisor.ProcessIdentity, hostID string, backend hostpool.Backend, ok bool)
 	ReleaseIncarnation(group, spawnID, hostID string)
-	// FailedStart and RetireFailedStart give and settle a group's retained
-	// failed start that left no process.
-	FailedStart(group string) (identity supervisor.ProcessIdentity, hostID string, ok bool)
-	RetireFailedStart(ctx context.Context, group, hostID string) error
+	// CleanupExitedHostSockets and RetireFailedStart remove what an ended Host
+	// left, after its pool entry was released: the endpoints of one whose
+	// process exit is proven and acknowledged, and the directory and records of
+	// a failed start that left no process.
+	CleanupExitedHostSockets(identity supervisor.ProcessIdentity, proof supervisor.ProcessExitProof) error
+	RetireFailedStart(ctx context.Context, hostID string) error
+	// CleanupLeftDirectories removes what failed dedicated starts left, for
+	// which the pool holds no entry any more.
+	CleanupLeftDirectories(ctx context.Context)
 	// HostEvents receives the events of the Hosts the pool started.
 	HostEvents() *hostpool.EventPumps
 }
@@ -255,6 +262,10 @@ type Config struct {
 	// Handlers says which runtime handlers' Pods this Manager takes at
 	// bootstrap; the zero value is the shared handler alone.
 	Handlers Handlers
+	// DedicatedOpen, if set, says whether the record of dedicated Hosts is
+	// open. Until it is, a Manager of HandlersBoth takes the shared handler
+	// alone. It is asked at every bootstrap and must not wait.
+	DedicatedOpen func() bool
 	// Diag is the process's log writer (production observability); nil
 	// records nothing.
 	Diag *diaglog.Writer

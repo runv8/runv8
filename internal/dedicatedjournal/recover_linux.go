@@ -189,7 +189,7 @@ func (j *Journal) resolveOne(ctx context.Context, spawnID string, o Observer, k 
 	if !lowerHex(spawnID, 32) {
 		return false, ErrAuthority
 	}
-	report, err := j.recover(ctx, o, k, spawnID, mode)
+	report, err := j.recover(ctx, o, k, spawnID, mode, nil)
 	return err == nil && report.Kept == 0 && report.Live == 0, errors.Join(append([]error{err}, report.Failures...)...)
 }
 
@@ -225,7 +225,16 @@ func (j *Journal) resolveOne(ctx context.Context, spawnID string, o Observer, k 
 // held. So the cost is two scans however many generations there are, and
 // evidence gathered before the lock is never applied to a changed generation.
 func (j *Journal) Recover(ctx context.Context, o Observer, k Killer) (RecoverReport, error) {
-	return j.recover(ctx, o, k, "", settlePass)
+	return j.recover(ctx, o, k, "", settlePass, nil)
+}
+
+// RecoverOnceEnded is Recover for records that another Manager wrote, which may
+// still run: ended is asked once, after the records have been read and before
+// any of them is examined, and its error ends the pass with none of them
+// examined. Only the records read before it was asked are examined, so what a
+// Manager that starts later records is not touched.
+func (j *Journal) RecoverOnceEnded(ctx context.Context, o Observer, k Killer, ended func() error) (RecoverReport, error) {
+	return j.recover(ctx, o, k, "", settlePass, ended)
 }
 
 const (
@@ -338,8 +347,8 @@ func (j *Journal) settleOne(ctx context.Context, r Record, o Observer, k Killer,
 }
 
 // recover is Recover for every generation of the scope, or, when only is a
-// SpawnID, for that generation alone.
-func (j *Journal) recover(ctx context.Context, o Observer, k Killer, only string, mode settleMode) (RecoverReport, error) {
+// SpawnID, for that generation alone. ended, when given, is RecoverOnceEnded's.
+func (j *Journal) recover(ctx context.Context, o Observer, k Killer, only string, mode settleMode, ended func() error) (RecoverReport, error) {
 	var report RecoverReport
 	if j == nil || ctx == nil || o == nil {
 		return report, ErrUnavailable
@@ -363,6 +372,11 @@ func (j *Journal) recover(ctx context.Context, o Observer, k Killer, only string
 		ours = append(ours, r)
 	}
 	report.Unexamined = len(ours)
+	if ended != nil && len(ours) > 0 {
+		if err := ended(); err != nil {
+			return report, err
+		}
+	}
 	// until is when a pass over every generation stops observing; it stays zero
 	// for one generation, and without a deadline.
 	var until time.Time

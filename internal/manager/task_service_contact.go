@@ -72,7 +72,17 @@ func (m *Manager) retainTaskServiceContactReply(ctx context.Context) func() {
 	}
 	lifetime := m.sandboxLifetimes[sandbox]
 	if lifetime == nil {
-		return func() {}
+		// Without a lifetime, a sandbox whose wait for its first Create is over
+		// is retired as an orphan, once its requests have been answered.
+		return func() {
+			m.mu.Lock()
+			server := m.retirementIPC
+			due := m.sandboxLifetimes[sandbox] == nil && owner.createWaitOverLocked()
+			m.mu.Unlock()
+			if due && server != nil {
+				server.beginOrphanSandboxRetirement(sandbox)
+			}
+		}
 	}
 	lifetime.accepted++
 	return sync.OnceFunc(func() {
@@ -176,6 +186,17 @@ func (m *Manager) bindTaskServiceContactsLocked(sandbox string, lifetime *sandbo
 			contact.incarnation = lifetime.row.Incarnation
 		}
 	}
+}
+
+// taskServiceReplyPendingLocked reports a request of the owner's task service
+// which has not been answered, on any of its connections.
+func (m *Manager) taskServiceReplyPendingLocked(owner *ownerCapability) bool {
+	for _, contact := range m.taskServiceContacts {
+		if contact.owner == owner && len(contact.pending) != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) taskServiceActivityLocked(sandbox string, lifetime *sandboxLifetime) (pending uint64) {

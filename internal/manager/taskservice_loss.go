@@ -74,7 +74,6 @@ func (m *Manager) fenceSandboxAfterTaskServiceLossOnce(ctx context.Context, sand
 		return ErrManagerNotReady
 	}
 	m.markSandboxTaskServiceLostLocked(sandboxID, time.Now())
-	m.fenceSandboxLocked(sandboxID)
 	for _, owner := range m.owners {
 		if owner.sandbox != sandboxID || owner.expired {
 			continue
@@ -100,11 +99,17 @@ func (m *Manager) fenceSandboxAfterTaskServiceLossOnce(ctx context.Context, sand
 			infras = append(infras, key)
 		}
 	}
+	// With every task settled there is nothing to wait for, and the group's
+	// other sandboxes are left alone: a fence also abandons a Host that starts
+	// for them.
+	if len(apps)+len(infras) != 0 {
+		m.fenceSandboxLocked(sandboxID)
+	}
 	// Every app's end is asked in this hold, before any wait: a wait for one
 	// task's settlement never delays another's end.
 	for _, key := range apps {
 		if task := m.tasks[key]; task != nil {
-			m.askAppEndAfterTaskServiceLossLocked(task)
+			m.askAppKillLocked(task, endCauseOwnerLost)
 		}
 	}
 	m.mu.Unlock()
@@ -191,10 +196,9 @@ func (m *Manager) addTaskServiceLossTombstone(key hostproto.TaskKey) error {
 	return err
 }
 
-// askAppEndAfterTaskServiceLossLocked asks the app task's record for its
-// end (owner lost, kill) and reads its list. Its public state shows the stop
-// (STOPPING, SIGKILL).
-func (m *Manager) askAppEndAfterTaskServiceLossLocked(task *taskRecord) {
+// askAppKillLocked asks the app task's record for its end (cause, kill) and
+// reads its list. Its public state shows the stop (STOPPING, SIGKILL).
+func (m *Manager) askAppKillLocked(task *taskRecord, cause string) {
 	if task.Kind != TaskApp || appSettled(task) {
 		return
 	}
@@ -206,7 +210,7 @@ func (m *Manager) askAppEndAfterTaskServiceLossLocked(task *taskRecord) {
 			m.setStopIntentLocked(task, uint32(syscall.SIGKILL))
 		}
 	}
-	m.requestTaskEndLocked(task, endCauseOwnerLost, endKill)
+	m.requestTaskEndLocked(task, cause, endKill)
 	m.taskChangedLocked(task)
 }
 
@@ -330,21 +334,11 @@ func (m *Manager) sandboxSettledLocked(sandboxID string) bool {
 
 // groupFencingLocked reports whether a sandbox admitted in the group
 // (sandboxInGroupLocked: now or by a task it ran there earlier) is waiting for
-// task-service-loss terminal evidence, or its Task service retirement is
-// pending.
+// task-service-loss terminal evidence. A Task service that only has its own
+// socket left to retire holds no other sandbox up: its tasks have ended and
+// their Host holds nothing of them.
 func (m *Manager) groupFencingLocked(group string) bool {
 	for sandbox := range m.fencingSandboxes {
-		if m.sandboxInGroupLocked(sandbox, group) {
-			return true
-		}
-	}
-	return m.taskServiceRetirementPendingInGroupLocked(group)
-}
-
-// taskServiceRetirementPendingInGroupLocked reports whether the Manager has
-// taken over the Task service retirement of a sandbox admitted in the group.
-func (m *Manager) taskServiceRetirementPendingInGroupLocked(group string) bool {
-	for sandbox := range m.taskServiceRetirements {
 		if m.sandboxInGroupLocked(sandbox, group) {
 			return true
 		}

@@ -32,11 +32,18 @@ import (
 //     incarnation, and starts its worker.
 //   - gone: only the worker, under hostExit then m.mu, once the exit is
 //     proven, the tasks bound to the Host settled by it, the exit
-//     acknowledged, the sockets cleaned and the pool entry released. The
-//     groups closed for it then reopen by the reopen rule.
+//     acknowledged and the pool entry released. The groups closed for it then
+//     reopen by the reopen rule.
 //   - dropped: dropHostLifeIfUnnamedLocked, called by whoever removes a name,
-//     once no task, exit batch, RSS observer registration, pool
-//     entry or pending receipt names it.
+//     once it is cleaned (below) and no task, exit batch, RSS observer
+//     registration, pool entry or pending receipt names it.
+//
+// After gone the worker removes what the Host left of its sockets and its
+// directory, holding neither hostExit nor m.mu: what cannot be removed keeps
+// no group closed and no other Host's end waiting. The record is cleaned
+// (hostCleanedLocked) once that is done. Until then it stays, a sandbox
+// retirement that waits for the Host goes on waiting, and whether the unused
+// receipt is to be forgotten is not decided.
 //
 // The worker keeps its checkpoints in the record, so a failed step is retried
 // from where it stopped, from 1 s doubling to 30 s, with host.exit_failed
@@ -67,9 +74,9 @@ const (
 	hostStepExitProven
 	hostStepBatchDecided
 	hostStepAcked
-	hostStepSocketsCleaned
 	hostStepReleased
 	hostStepGone
+	hostStepSocketsCleaned
 	hostStepReceiptForgotten
 )
 
@@ -78,8 +85,8 @@ const (
 // end needed no exit batch.
 var hostEndStepNames = map[hostEndStep]string{
 	hostStepFenceSent: "fence_sent", hostStepExitProven: "exit_proven", hostStepBatchDecided: "batch_decided",
-	hostStepAcked: "acked", hostStepSocketsCleaned: "sockets_cleaned", hostStepReleased: "released",
-	hostStepGone: "gone", hostStepReceiptForgotten: "receipt_forgotten",
+	hostStepAcked: "acked", hostStepReleased: "released", hostStepGone: "gone",
+	hostStepSocketsCleaned: "sockets_cleaned", hostStepReceiptForgotten: "receipt_forgotten",
 }
 
 const (
@@ -425,11 +432,17 @@ func (m *Manager) endSandboxHostsLocked(sandbox, cause string) {
 	}
 }
 
-// dropHostLifeIfUnnamedLocked removes a gone record that nothing names any
+// hostCleanedLocked reports whether life's incarnation has ended and what it
+// left of its sockets and directory is removed.
+func hostCleanedLocked(life *hostLife) bool {
+	return life != nil && life.step >= hostStepSocketsCleaned
+}
+
+// dropHostLifeIfUnnamedLocked removes a cleaned record that nothing names any
 // more: no task row, exit batch, RSS observer registration, pool entry,
 // pending receipt or sandbox retirement.
 func (m *Manager) dropHostLifeIfUnnamedLocked(life *hostLife) {
-	if life == nil || life.state != hostGone || life.receipt || m.hostLives[life.key] != life {
+	if !hostCleanedLocked(life) || life.receipt || m.hostLives[life.key] != life {
 		return
 	}
 	if spawnID := life.identity.SpawnID; spawnID != "" {
@@ -457,7 +470,7 @@ func (m *Manager) dropHostLifeIfUnnamedLocked(life *hostLife) {
 	m.forgetUnusedGroupLocked(life.group)
 }
 
-// dropUnnamedHostLivesLocked runs the drop check on every gone record, after
+// dropUnnamedHostLivesLocked runs the drop check on every record, after
 // names were removed (a sandbox's prune).
 func (m *Manager) dropUnnamedHostLivesLocked() {
 	for _, life := range m.hostLives {
@@ -530,6 +543,35 @@ func (m *Manager) endHostOnce(lifecycle context.Context, life *hostLife) (string
 		if err != nil {
 			return stage, err
 		}
+	}
+	m.mu.Lock()
+	step = life.step
+	identity, hostID, process, proof := life.identity, life.hostID, life.process, life.proof
+	m.mu.Unlock()
+	if step < hostStepSocketsCleaned {
+		// The Host is gone: the pool holds no entry for it, so its identity or
+		// its directory's HostID alone says what to remove. Neither hostExit
+		// nor m.mu is held.
+		var err error
+		switch {
+		case process:
+			err = m.deps.Hosts.CleanupExitedHostSockets(identity, proof.Proof())
+		case hostID != "":
+			// No process: the directory is retired by its note.
+			ctx, cancel := context.WithTimeout(lifecycle, supervisor.MaxCleanupTimeout)
+			err = m.deps.Hosts.RetireFailedStart(ctx, hostID)
+			cancel()
+		}
+		if err != nil {
+			return hostEndStepNames[hostStepSocketsCleaned], err
+		}
+		m.mu.Lock()
+		life.step = hostStepSocketsCleaned
+		if process {
+			life.receipt = !life.batch && !m.sandboxRetirementNamesHostLocked(identity)
+		}
+		m.dropHostLifeIfUnnamedLocked(life)
+		m.mu.Unlock()
 	}
 	m.mu.Lock()
 	receipt := life.receipt
@@ -654,28 +696,13 @@ func (m *Manager) endHostLocked(lifecycle context.Context, life *hostLife) (stri
 		life.step = hostStepAcked
 		m.mu.Unlock()
 	}
-	if step < hostStepSocketsCleaned {
-		var err error
-		switch {
-		case process && batch:
-			err = m.deps.Hosts.CleanupExitedHostSockets(identity, proof.Proof())
-		case process:
-			err = m.deps.Hosts.CleanupUnusedExitedHostSockets(identity, proof.Proof())
-		case hostID != "":
-			// No process: the directory is retired by its note, while the
-			// group's entry is still this failed start.
-			if _, retained, failed := m.deps.Hosts.FailedStart(group); failed && retained == hostID {
-				err = m.deps.Hosts.RetireFailedStart(ctx, group, hostID)
-			}
-		}
-		if err != nil {
-			return hostEndStepNames[hostStepSocketsCleaned], err
-		}
-		m.mu.Lock()
-		life.step = hostStepSocketsCleaned
-		m.mu.Unlock()
-	}
 	if step < hostStepReleased {
+		// A failed start that left no process has its directory removed by its
+		// HostID alone, after the release: the identity Spawn gave it, if any,
+		// must be of that directory.
+		if !process && hostID != "" && identity.SpawnID != "" && identity.SubjectID != hostID {
+			return hostEndStepNames[hostStepReleased], ErrFailedPrecondition
+		}
 		// Its client was closed before the batch.
 		m.deps.Hosts.ReleaseIncarnation(group, identity.SpawnID, hostID)
 		m.mu.Lock()
@@ -711,9 +738,6 @@ func (m *Manager) endHostLocked(lifecycle context.Context, life *hostLife) (stri
 		count = len(m.hostExits[identity.SpawnID].Tasks)
 	}
 	m.logHostRetired(identity, group, count)
-	if process {
-		life.receipt = !batch && !m.sandboxRetirementNamesHostLocked(identity)
-	}
 	if life.lost {
 		r := diag.New(diag.LevelInfo, diag.EventHostLossReleased)
 		r.Result = diag.ResultOK
@@ -722,7 +746,6 @@ func (m *Manager) endHostLocked(lifecycle context.Context, life *hostLife) (stri
 	}
 	close(life.done)
 	m.reopenSettledGroupsLocked()
-	m.dropHostLifeIfUnnamedLocked(life)
 	return "", nil
 }
 

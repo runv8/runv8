@@ -141,6 +141,9 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	// runs at start); it stays nil (and start is then a no-op) in every mode
 	// that does not open a journal.
 	var recovery *dedicatedjournal.Sweeper
+	// otherLayout is a single Manager's pass over what the Gateway layout recorded
+	// (the placement Manager has its own, in runPlacement).
+	var otherLayout *dedicatedjournal.Sweeper
 	ready := func() error {
 		if err := startupBudgetError(startupCtx, time.Now); err != nil {
 			return fmt.Errorf("manager exceeded its startup budget before serving: %w", err)
@@ -169,6 +172,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		cancelStartup()
 		logs.ready()
 		recovery.Start()
+		otherLayout.Start()
 		return nil
 	}
 	if options.placement {
@@ -239,16 +243,19 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	// The Manager that runs Hosts itself keeps a dedicated journal: the single
 	// Manager and the Manager of --dedicated. The placement Manager runs no
 	// Hosts, and a Gateway starts from a fresh runtime directory (it refuses any
-	// existing entry), so there is nothing for either to recover and a journal
-	// would only break that rule. An unavailable journal never stops the single
-	// Manager: it is logged, it takes no dedicated Pod, and the shared path is
-	// unaffected. The Manager of --dedicated exists for those Pods alone.
+	// existing entry), so neither keeps a journal of its own, which would only
+	// break that rule. (The placement Manager and the single Manager also recover
+	// what the other layout recorded: recoverOtherLayout.) An unavailable journal
+	// never stops the single
+	// Manager: it is logged, it takes no dedicated Pod until the journal opens
+	// (each recovery pass tries again), and the shared path is unaffected. The
+	// Manager of --dedicated exists for those Pods alone.
 	var journal *dedicatedjournal.Journal
 	if !options.gateway {
 		logs.stage = "recovery"
-		if journal = openDedicatedJournal(options, writerLock, bootID); journal != nil {
-			cleanup.closeDedicatedJournal = journal.Close
-		} else if options.dedicated {
+		journal = dedicatedJournal(options, writerLock, bootID)
+		cleanup.closeDedicatedJournal = journal.Close
+		if !journal.Open(os.Stderr) && options.dedicated {
 			// With no journal this Manager would take no Pod at all, so it does
 			// not start (systemd restarts it).
 			return errors.New("the dedicated Manager needs its dedicated journal")
@@ -344,6 +351,9 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		recovery = dedicatedjournal.NewSweeper(journal, processes.DedicatedObserver(), processes.DedicatedKiller(), os.Stderr, dedicatedjournal.DefaultSweepInterval)
 		cleanup.beginJournalRecovery = recovery.Begin
 		cleanup.waitJournalRecovery = recovery.Wait
+		if !options.dedicated {
+			otherLayout = recoverOtherLayout(cleanup, options, writerLock, bootID, recovery, journal)
+		}
 	}
 	limits := budgetLimits(options)
 	hostPoolConfig := hostpool.HostPoolConfig{
@@ -398,8 +408,11 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		RuntimeDir:            options.runtimeDir,
 		ManagerSocket:         options.managerSocket,
 		StartupTimeout:        supervisor.MaxStartupTimeout,
-		Handlers:              bootstrapHandlers(options, journal != nil),
+		Handlers:              bootstrapHandlers(options),
 		Diag:                  logs.writer,
+	}
+	if journal != nil {
+		managerConfig.DedicatedOpen = journal.Opened
 	}
 	managerDependencies := manager.Dependencies{
 		PodCgroups: podCgroups,
@@ -565,12 +578,12 @@ type directTaskServiceRegistrar struct {
 	server *atomic.Pointer[manager.IPCServer]
 }
 
-func (r directTaskServiceRegistrar) RegisterOwner(ctx context.Context, sandboxID string, run rolerun.Identity) (taskservice.ManagerClient, api.OwnerRegistration, error) {
+func (r directTaskServiceRegistrar) RegisterOwner(ctx context.Context, sandboxID string, run rolerun.Identity, heldAll func([]api.TaskKey) bool) (taskservice.ManagerClient, api.OwnerRegistration, error) {
 	server := r.server.Load()
 	if server == nil {
 		return nil, api.OwnerRegistration{}, errManagerNotServing
 	}
-	owner, registration, err := server.RegisterDirectOwner(ctx, sandboxID, run)
+	owner, registration, err := server.RegisterDirectOwner(ctx, sandboxID, run, heldAll)
 	if err != nil {
 		return nil, api.OwnerRegistration{}, err
 	}

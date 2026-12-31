@@ -24,14 +24,16 @@ const (
 // generation whose unit ended later (a Host that was stopped, a unit that
 // failed) is removed too. The passes run one after another in one goroutine,
 // each with its own clock. A pass never blocks or fails the Manager: what it
-// cannot prove over stays in the journal and is tried again. Teardown ends it
-// with Begin and joins it with Wait, before the journal and the writer lock are
-// closed.
+// cannot prove over stays in the journal and is tried again, and so is a
+// journal that could not be opened. Teardown ends it with Begin and joins it
+// with Wait, before the journal and the writer lock are closed. One made with
+// NewPassSweeper runs the pass it was given the same way.
 type Sweeper struct {
+	// journal, when set, is opened before each pass, which waits until it is.
 	journal  *Journal
-	observer Observer
-	killer   Killer
+	pass     func(context.Context) (RecoverReport, error)
 	log      io.Writer
+	name     string // what the lines in log call the passes
 	interval time.Duration
 	done     chan struct{}
 
@@ -47,7 +49,16 @@ func NewSweeper(journal *Journal, observer Observer, killer Killer, log io.Write
 	if interval <= 0 {
 		interval = DefaultSweepInterval
 	}
-	return &Sweeper{journal: journal, observer: observer, killer: killer, log: log, interval: interval, done: make(chan struct{})}
+	pass := func(ctx context.Context) (RecoverReport, error) { return journal.Recover(ctx, observer, killer) }
+	return &Sweeper{journal: journal, pass: pass, log: log, name: "dedicated journal recovery", interval: interval, done: make(chan struct{})}
+}
+
+// NewPassSweeper makes a Sweeper that is not started and whose passes are calls
+// of pass, DefaultSweepInterval apart; place is the directory they recover, for
+// the log. A pass that finds nothing and fails in nothing is not logged unless
+// the pass before it did.
+func NewPassSweeper(place string, pass func(context.Context) (RecoverReport, error), log io.Writer) *Sweeper {
+	return &Sweeper{pass: pass, log: log, name: "dedicated journal recovery of " + place, interval: DefaultSweepInterval, done: make(chan struct{})}
 }
 
 // Start begins the passes in the background; a nil receiver does nothing, and
@@ -68,13 +79,21 @@ func (s *Sweeper) Start() {
 		defer close(s.done)
 		defer cancel()
 		said := logged{failures: make(map[string]string)}
-		for {
-			passCtx, passCancel := context.WithTimeout(ctx, sweepBudget)
-			report, err := s.journal.Recover(passCtx, s.observer, s.killer)
-			passCancel()
-			// The first pass always reports; later ones only when the outcome changed.
-			if said.news(report, err) {
-				s.write(report, err)
+		if s.journal == nil {
+			said.news(RecoverReport{}, nil) // an empty pass is nothing new
+		}
+		for ctx.Err() == nil {
+			// A journal that is not open yet is tried again here, and has its pass
+			// as soon as it is.
+			if s.journal == nil || s.journal.Open(s.log) {
+				passCtx, passCancel := context.WithTimeout(ctx, sweepBudget)
+				report, err := s.pass(passCtx)
+				passCancel()
+				// The first pass over a journal always reports; later ones only when the
+				// outcome changed.
+				if said.news(report, err) {
+					s.write(report, err)
+				}
 			}
 			select {
 			case <-ctx.Done():
@@ -130,13 +149,13 @@ func (s *Sweeper) write(report RecoverReport, err error) {
 	if s.log == nil {
 		return
 	}
-	fmt.Fprintf(s.log, "runv8-manager: dedicated journal recovery: %d examined, %d forgotten, %d kept, %d live, %d not fully examined\n",
-		report.Examined, report.Forgotten, report.Kept, report.Live, report.Unexamined)
+	fmt.Fprintf(s.log, "runv8-manager: %s: %d examined, %d forgotten, %d kept, %d live, %d not fully examined\n",
+		s.name, report.Examined, report.Forgotten, report.Kept, report.Live, report.Unexamined)
 	for _, failure := range report.Failures {
-		fmt.Fprintf(s.log, "runv8-manager: dedicated journal recovery: kept: %v\n", failure)
+		fmt.Fprintf(s.log, "runv8-manager: %s: kept: %v\n", s.name, failure)
 	}
 	if err != nil {
-		fmt.Fprintf(s.log, "runv8-manager: dedicated journal recovery stopped: %v\n", err)
+		fmt.Fprintf(s.log, "runv8-manager: %s stopped: %v\n", s.name, err)
 	}
 }
 

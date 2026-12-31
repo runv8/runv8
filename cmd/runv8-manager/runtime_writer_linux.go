@@ -242,6 +242,26 @@ func openManagerWriterLockFile(runtimeDirFD int) (int, error) {
 	return fd, nil
 }
 
+// checkNoManagerWriter takes the writer lock of the runtime directory open as
+// runtimeDirFD once, without waiting, and gives it up again: it succeeds only
+// where no Manager holds that lock. It makes no file, so it fails where there is
+// none.
+func checkNoManagerWriter(runtimeDirFD int) error {
+	fd, err := openWriterLockName(runtimeDirFD, unix.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open the writer lock: %w", err)
+	}
+	if err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		err = fmt.Errorf("take the writer lock: %w", err)
+	} else {
+		err = validateManagerWriterLockIdentity(runtimeDirFD, fd)
+		// Unlocked, not only closed: a child being started may still have a copy of fd.
+		_ = unix.Flock(fd, unix.LOCK_UN)
+	}
+	_ = unix.Close(fd)
+	return err
+}
+
 func validateManagerWriterLockIdentity(runtimeDirFD, fd int) error {
 	var opened unix.Stat_t
 	if err := unix.Fstat(fd, &opened); err != nil {

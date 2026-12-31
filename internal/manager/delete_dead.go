@@ -70,20 +70,26 @@ func (m *Manager) deleteTargetByKeyLocked(key hostproto.TaskKey) (deleteTarget, 
 func (m *Manager) currentDeleteTargetLocked(sandbox, taskID string, lifetime *sandboxLifetime) (deleteTarget, error) {
 	var latest deleteTarget
 	found := false
+	// A target holds copies of its record's identity and exit: it is made only
+	// of a record that matches.
+	matches := func(recordSandbox string, key hostproto.TaskKey) bool {
+		return recordSandbox == sandbox && key.TaskID == taskID && key.Generation.OwnerSession == lifetime.row.OwnerSession
+	}
 	consider := func(target deleteTarget) {
-		if target.sandbox != sandbox || target.key.TaskID != taskID || target.key.Generation.OwnerSession != lifetime.row.OwnerSession {
-			return
-		}
 		if !found || target.key.Generation.CreateSequence > latest.key.Generation.CreateSequence {
 			latest = target
 			found = true
 		}
 	}
 	for _, task := range m.tasks {
-		consider(deleteTargetForTask(task))
+		if matches(task.SandboxID, task.Key) {
+			consider(deleteTargetForTask(task))
+		}
 	}
 	for _, row := range m.tombstones {
-		consider(deleteTargetForTombstone(row))
+		if matches(row.SandboxID, row.Key) {
+			consider(deleteTargetForTombstone(row))
+		}
 	}
 	if !found || latest.notCreated {
 		return deleteTarget{}, ErrUnknownTask
@@ -290,19 +296,36 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 	// The intent is recorded before right retirement and every reclamation
 	// action. A successful Delete and its intent can precede autonomous Finalize.
 	// Their later CLI cleanup does not grant a new task-service-loss right.
+	// Of a live task, the Delete is the loss of the whole Task service unless
+	// it ends an app alone (appEndsAloneLocked). It ends one alone too that the
+	// Task service was asked to delete while it was stopping: that Delete waits
+	// for the exit and raises no term to a kill.
 	task := m.tasks[current.key]
-	_, alreadyRequested := m.deleteRequests[current.key]
-	live := task != nil && !task.Finalized && task.State != StateDeleted && !alreadyRequested
-	intent, err := m.recordDeleteRequestLocked(current, deleteSourceCLI, live)
+	prior, alreadyRequested := m.deleteRequests[current.key]
+	unfinished := task != nil && !task.Finalized && task.State != StateDeleted
+	live := unfinished && !alreadyRequested
+	waiting := unfinished && prior.Source == deleteSourceTaskService && !taskExitConfirmed(task)
+	alone := (live || waiting) && m.appEndsAloneLocked(task, lifetime, owner, live)
+	lost := live && !alone
+	intent, err := m.recordDeleteRequestLocked(current, deleteSourceCLI, lost)
 	if err != nil {
 		return nil, nil, err
 	}
 	m.logDeleteRequested(ctx, current, intent)
 	lifetime.row.LastCRIContact = time.Now().UTC()
-	if live && lifetime.row.TaskServiceLostAt.IsZero() {
+	if alone {
+		lifetime.keepID(current.key.TaskID)
+		// containerd has given the container up and can have another made in its
+		// place at once: a kill is asked now, also of an app whose term is under
+		// way. One whose receipt came has nothing left to kill.
+		if task.end.want != endKill && task.end.receipt == nil {
+			m.askAppKillLocked(task, endCauseDeleted)
+		}
+	}
+	if lost && lifetime.row.TaskServiceLostAt.IsZero() {
 		lifetime.row.TaskServiceLostAt = intent.RequestedAt
 	}
-	if live {
+	if lost {
 		for _, owner := range m.owners {
 			if owner.sandbox != request.SandboxID || owner.expired {
 				continue
@@ -326,6 +349,46 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 	m.signalSandboxLocked(lifetime)
 	m.scheduleSandboxDeletionLocked(request.SandboxID, lifetime)
 	return &deleteCall{manager: m, lifetime: lifetime, key: target.key}, nil, nil
+}
+
+// appEndsAloneLocked reports whether a delete launcher's Delete of task ends
+// that task alone: an app, of a Task service which is not marked as lost and
+// whose lease holds, while a client still waits for the sandbox's own task and,
+// of a live task, for every other app of the sandbox whose Delete is not
+// recorded and whose Create was not aborted. Waited for means that a Wait of a
+// client of the Task service is under way for it, on a connection that has not
+// been hung up. Any other Delete of a live task is the loss of the Task service;
+// of one that is not live (live is false: the Task service's own Delete came
+// first) only the sandbox's own task is looked at.
+func (m *Manager) appEndsAloneLocked(task *taskRecord, lifetime *sandboxLifetime, owner *ownerCapability, live bool) bool {
+	if task.Kind != TaskApp || owner.heldAll == nil || owner.expired || !lifetime.row.TaskServiceLostAt.IsZero() {
+		return false
+	}
+	infra := m.latestBySandboxTask[sandboxTaskKey(task.SandboxID, task.SandboxID)]
+	if infra == nil || infra.SandboxIncarnation != task.SandboxIncarnation ||
+		infra.Key.Generation.OwnerSession != owner.session || taskExitConfirmed(infra) {
+		return false
+	}
+	waited := []api.TaskKey{apiTaskKey(infra.Key)}
+	if live {
+		for key, other := range m.sandboxTasks[task.SandboxID] {
+			if other == task || other.Kind != TaskApp || other.SandboxIncarnation != task.SandboxIncarnation ||
+				other.Finalized || other.State == StateDeleted || other.Aborted {
+				continue
+			}
+			if _, requested := m.deleteRequests[key]; requested {
+				continue
+			}
+			// An exit that is confirmed ends the Waits, whoever holds the task.
+			if taskExitConfirmed(other) {
+				return false
+			}
+			waited = append(waited, apiTaskKey(key))
+		}
+	}
+	// The lease is closed before its watcher marks the owner expired, and is
+	// looked at after the Waits.
+	return owner.heldAll(waited) && !leaseDone(owner.lease)
 }
 
 // madeFrom reports whether target was made from the bundle that request names.

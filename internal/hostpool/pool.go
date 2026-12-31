@@ -48,6 +48,12 @@ type Pool struct {
 	groups          map[string]*hostStartup
 	events          *EventPumps
 	// Both describe the entries in groups and are updated under mu.
+
+	// leftDirectories, under mu, are the HostIDs whose directories
+	// CleanupLeftDirectories has still to remove; cleaningLeft is set while a
+	// call of it is at that.
+	leftDirectories []string
+	cleaningLeft    bool
 }
 
 func (p *Pool) HostEvents() *EventPumps {
@@ -58,13 +64,12 @@ func (p *Pool) HostEvents() *EventPumps {
 }
 
 type hostStartup struct {
-	done          chan struct{}
-	workers       uint16
-	hostID        string // the Host's socket directory, once its allocation note exists
-	identity      supervisor.ProcessIdentity
-	backend       Backend
-	socketCleanup *hostSocketCleanupRecord
-	err           error
+	done     chan struct{}
+	workers  uint16
+	hostID   string // the Host's socket directory, once its allocation note exists
+	identity supervisor.ProcessIdentity
+	backend  Backend
+	err      error
 }
 
 // Processes is what the pool needs of the process supervisor: spawning a
@@ -215,98 +220,6 @@ func waitForHostStartup(ctx context.Context, startup *hostStartup) (supervisor.P
 	}
 }
 
-// CleanupExitedHostSockets is called only after Manager has completed the
-// Host exit batch and Supervisor has acknowledged this exact proof. It
-// never changes task ownership or reservation accounting.
-func (p *Pool) CleanupExitedHostSockets(identity supervisor.ProcessIdentity, proof supervisor.ProcessExitProof) error {
-	if p == nil || identity.Role != supervisor.RoleHost || identity.Validate() != nil || !proof.Matches(identity) {
-		return api.ErrFailedPrecondition
-	}
-	p.mu.Lock()
-	var record *hostSocketCleanupRecord
-	var failedStartup *hostStartup
-	matches := 0
-	unresolvedStartups := 0
-	for _, startup := range p.groups {
-		if startup == nil {
-			continue
-		}
-		select {
-		case <-startup.done:
-		default:
-			unresolvedStartups++
-			continue
-		}
-		if startup.identity != identity {
-			continue
-		}
-		matches++
-		if startup.err != nil && startup.backend == nil {
-			failedStartup = startup
-		}
-		if startup.err == nil && startup.backend != nil && startup.socketCleanup != nil {
-			copy := *startup.socketCleanup
-			record = &copy
-		}
-	}
-	p.mu.Unlock()
-	if matches == 1 && failedStartup != nil {
-		// A failed READY result published no backend and no task is bound to
-		// it, so its end writes no exit batch and asks for the unused cleanup;
-		// a caller that reaches here for it gets the same cleanup, authorized
-		// by the exact Supervisor ACK.
-		if err := p.CleanupUnusedExitedHostSockets(identity, proof); err != nil {
-			return err
-		}
-		if err := p.failedHostDirectoryAbsent(identity.SubjectID); err != nil {
-			return err
-		}
-		p.mu.Lock()
-		for group, current := range p.groups {
-			if current == failedStartup && current.identity == identity {
-				delete(p.groups, group)
-			}
-		}
-		p.mu.Unlock()
-		return nil
-	}
-	if matches == 0 && unresolvedStartups == 0 {
-		// No startup of this pool holds the Host any more. Its pin, when one
-		// was taken at READY, names the exact inodes that may be unlinked.
-		// Without a pin but with the Host directory's allocation note, the
-		// directory is checked against the note and the Host's exited
-		// writers; its endpoints are unlinked and the directory removed only
-		// when those checks prove them the Host's
-		// (cleanupAllocatedHostDirectory). With
-		// neither, only the absence of the identity-derived endpoint names
-		// is accepted; nothing is removed.
-		pinned, found, err := p.loadHostSocketPin(identity)
-		if err != nil {
-			return err
-		}
-		if !found {
-			if allocated, err := p.cleanupAllocatedHostDirectory(identity); allocated || err != nil {
-				return err
-			}
-			return verifyAbsentUnpinnedHostEndpoints(p.config.RuntimeDir, identity)
-		}
-		if err := cleanupHostSocketEndpointsWithFiles(pinned, identity, proof, fsguard.Observed(p.socketFiles, hostSocketRetiredLog(p.config.Diag, identity))); err != nil {
-			return err
-		}
-		return p.deleteHostSocketPin(identity, pinned)
-	}
-	if matches != 1 || record == nil {
-		return api.ErrFailedPrecondition
-	}
-	if err := p.validateHostDirectoryForPin(hostSocketPinFromCleanup(*record)); err != nil {
-		return err
-	}
-	if err := cleanupHostSocketEndpointsWithFiles(*record, identity, proof, fsguard.Observed(p.socketFiles, hostSocketRetiredLog(p.config.Diag, identity))); err != nil {
-		return err
-	}
-	return p.deleteHostSocketPin(identity, *record)
-}
-
 func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartup, dedicated *supervisor.DedicatedPod) {
 	startupCtx, cancel := context.WithTimeout(ctx, p.config.StartupTimeout)
 	defer cancel()
@@ -362,9 +275,13 @@ func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartu
 			// Supervisor proved the start over (an uncertain start always comes
 			// with an identity and is retained below). The Host's directory only
 			// holds the sockets the Manager bound and nothing serves them: they
-			// are removed.
+			// are removed, by CleanupLeftDirectories if that fails now: the Pod's
+			// next start has a directory of its own.
 			if cleanupErr := p.cleanupDedicatedStartupFailure(hostID); cleanupErr != nil {
 				spawnErr = errors.Join(supervisor.ErrUncertainSpawn, spawnErr, cleanupErr)
+				p.mu.Lock()
+				p.leftDirectories = append(p.leftDirectories, hostID)
+				p.mu.Unlock()
 			}
 			p.finishGroup(group, startup, supervisor.ProcessIdentity{}, nil, spawnErr, false)
 			return
@@ -399,7 +316,6 @@ func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartu
 		p.finishGroup(group, startup, identity, nil, fmt.Errorf("capture READY Host socket identities: %w", captureErr), true)
 		return
 	}
-	startup.socketCleanup = &socketCleanup
 	if err := p.pinHostSockets(socketCleanup); err != nil {
 		p.finishGroup(group, startup, identity, nil, err, true)
 		return

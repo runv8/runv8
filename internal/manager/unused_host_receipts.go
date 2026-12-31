@@ -69,7 +69,7 @@ func (m *Manager) unusedHostReceiptReadyLocked(life *hostLife) error {
 	if !m.ready || m.poisoned || m.lifecycleContext().Err() != nil {
 		return ErrManagerNotReady
 	}
-	if life.state != hostGone || !life.receipt {
+	if !hostCleanedLocked(life) || !life.receipt {
 		return ErrFailedPrecondition
 	}
 	if m.sandboxRetirementNamesHostLocked(life.identity) {

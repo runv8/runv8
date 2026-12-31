@@ -565,11 +565,58 @@ func StartTaskService(ctx context.Context, cfg TaskServiceConfig) (*rolerun.Hand
 	})
 }
 
-// taskServiceListener leaves the underlying listener to the TaskService's
-// retirement path, including when the ttrpc accept loop exits on its own.
-type taskServiceListener struct{ *net.UnixListener }
+// taskServiceListener is what one call of ttrpc's Serve is given: one
+// connection of the TaskService's listener. Its first successful Accept is the
+// listener's, and the next only says that the connection was accepted, so that
+// Serve is called anew for each connection, under a context that names it. It
+// leaves the underlying listener to the TaskService's retirement path,
+// including when the ttrpc accept loop exits on its own.
+type taskServiceListener struct {
+	listener *net.UnixListener
+	accepted *net.UnixConn // set once, before the connection is served
+}
 
-func (taskServiceListener) Close() error { return nil }
+var errTaskServiceConnAccepted = errors.New("TaskService connection accepted")
+
+func (l *taskServiceListener) Accept() (net.Conn, error) {
+	if l.accepted != nil {
+		return nil, errTaskServiceConnAccepted
+	}
+	conn, err := l.listener.AcceptUnix()
+	if err != nil {
+		return nil, err
+	}
+	l.accepted = conn
+	return conn, nil
+}
+
+func (l *taskServiceListener) Addr() net.Addr { return l.listener.Addr() }
+
+func (*taskServiceListener) Close() error { return nil }
+
+type taskServiceConnKey struct{}
+
+// taskServiceConn is the accepted connection of the call whose context ctx is,
+// or nil when it is not known.
+func taskServiceConn(ctx context.Context) *net.UnixConn {
+	if served, ok := ctx.Value(taskServiceConnKey{}).(*taskServiceListener); ok {
+		return served.accepted
+	}
+	return nil
+}
+
+// serveTaskService serves listener's connections, one Serve after the other,
+// until a Serve ends for another reason than having accepted its connection.
+// No Serve's context is cancelled here: the connection outlives the call.
+func serveTaskService(ctx context.Context, server *ttrpc.Server, listener *net.UnixListener) error {
+	for {
+		one := &taskServiceListener{listener: listener}
+		err := server.Serve(context.WithValue(ctx, taskServiceConnKey{}, one), one)
+		if !errors.Is(err, errTaskServiceConnAccepted) {
+			return err
+		}
+	}
+}
 
 func serveManagedService(ctx context.Context, service *Service, announceReady func()) error {
 	// Registration took time: a start canceled meanwhile publishes no socket.
@@ -595,7 +642,7 @@ func serveManagedService(ctx context.Context, service *Service, announceReady fu
 	}
 	serveResult := make(chan error, 1)
 	go func() {
-		serveResult <- server.Serve(taskServiceLogContext(ctx, service), taskServiceListener{listener})
+		serveResult <- serveTaskService(taskServiceLogContext(ctx, service), server, listener)
 		close(serveResult)
 	}()
 	service.logReady()
@@ -608,10 +655,10 @@ func serveManagedService(ctx context.Context, service *Service, announceReady fu
 
 // awaitManagedTaskService waits until the managed TaskService ends: the
 // caller's context, the loss of the Manager client, an authorized retirement
-// of the task service's own socket, or the end of Serve. serveResult receives the one
-// result of server.Serve(ctx, listener) and is then closed. It returns only
-// once serveResult is closed: the run of a TaskService does not end while its
-// accepting goes on.
+// of the task service's own socket, or the end of the serving. serveResult
+// receives the one result of serveTaskService and is then closed. It returns
+// only once serveResult is closed: the run of a TaskService does not end while
+// its accepting goes on.
 func awaitManagedTaskService(ctx context.Context, service *Service, listener *net.UnixListener, identity socketIdentity, server *ttrpc.Server, serveResult <-chan error) error {
 	failed := endManagedTaskService(ctx, service, listener, identity, server, serveResult)
 	// Every end closes the listener, so Serve returns. A retirement closes it
@@ -890,7 +937,7 @@ func retireOwnSocket(service *Service, listener *net.UnixListener, bound socketI
 			return err
 		}
 	}
-	// The listener was closed above, and Serve was given it as a
+	// The listener was closed above, and Serve is given it only behind a
 	// taskServiceListener, so Shutdown has no error of closing it to report;
 	// net.ErrClosed would only say again that it is closed. A drain that misses
 	// the deadline fails.
@@ -1209,9 +1256,10 @@ func DeleteLaunch(ctx context.Context, args []string, directory string) (*taskap
 
 // A normal Manager restart can outlast containerd's single cleanup invocation.
 // Keep the same idempotent identity and the caller's original 4.5s budget; only
-// retry an absent/refused socket, an explicit UNAVAILABLE response, or a record
-// that cannot be read now. Unknown outcomes, other RPC refusals and malformed
-// answers still fail closed.
+// retry an absent/refused socket, one whose queue is full (EAGAIN), an explicit
+// UNAVAILABLE response, or a record that cannot be read now, whatever was
+// answered before that. Otherwise unknown outcomes, other RPC refusals and
+// malformed answers still fail closed.
 func deleteDeadDuringRestart(ctx context.Context, route launcherRoute, request api.DeleteDeadRequest) (api.DeleteDeadResponse, error) {
 	runtimeDir, socket := route.runtimeDir, route.managerSocket
 	recorded := recordedTask{runtimeDir: runtimeDir, key: taskClaimKey(request)}
@@ -1285,7 +1333,7 @@ func managerDelete(ctx context.Context, runtimeDir, socket string, request api.D
 	conn, err := dialManager(ctx, socket)
 	if err != nil {
 		failed := launchError("manager_unreachable", err)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EAGAIN) {
 			return response, failed, nil
 		}
 		return response, nil, failed

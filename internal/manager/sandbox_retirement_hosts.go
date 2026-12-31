@@ -35,9 +35,9 @@ func (m *Manager) quiesceFinalRetirementHosts(ctx context.Context, sandbox strin
 			m.mu.Unlock()
 			return nil, ErrUncertainCleanup
 		}
-		if life.state != hostGone {
+		if !hostCleanedLocked(life) {
 			m.mu.Unlock()
-			return nil, ErrFailedPrecondition // its end is under way; retried until it is gone
+			return nil, ErrFailedPrecondition // its end is under way; retried until it is cleaned
 		}
 		m.mu.Unlock()
 		if process.State != supervisor.StateRetired || process.ExitProof == nil || !process.ExitProof.Matches(identity) {
@@ -81,7 +81,7 @@ func retirementTaskKeyLess(a, b hostproto.TaskKey) bool {
 // exit batch of that Host lists. The batches are the one place that names a
 // Host after its tasks are finalized: a finalized task is in no batch unless
 // one was sealed while it ran, so a sandbox with no such task does not wait for
-// its Hosts to be gone (their idle end was asked for when the retirement began).
+// its Hosts to end (their idle end was asked for when the retirement began).
 func (m *Manager) retirementHostKeysLocked(sandbox string) map[supervisor.ProcessIdentity]map[hostproto.TaskKey]bool {
 	byHost := make(map[supervisor.ProcessIdentity]map[hostproto.TaskKey]bool)
 	for _, batch := range m.hostExits {
@@ -149,7 +149,7 @@ func (m *Manager) validateFinalHostTargetsLocked(sandbox string, targets []retir
 		if err != nil {
 			return err
 		}
-		if process.Identity() != target.Identity || process.State != supervisor.StateRetired || process.ExitProof == nil || !process.ExitProof.Matches(target.Identity) || !m.hostGoneLocked(target.Identity) {
+		if process.Identity() != target.Identity || process.State != supervisor.StateRetired || process.ExitProof == nil || !process.ExitProof.Matches(target.Identity) || !hostCleanedLocked(m.hostLifeOfLocked(target.Identity)) {
 			return ErrUncertainCleanup
 		}
 		batch, found := m.hostExitLocked(target.Identity.SpawnID)
