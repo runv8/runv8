@@ -67,18 +67,15 @@ const MaxUnappliedOutputBytes = 224 << 20
 // the calls in flight.
 const recentRequestIDs = 512
 
-// writePeriod is how long a request's write may go on with none of it taken
-// before the connection is tried once more without waiting (writeWhole).
-const writePeriod = time.Second
-
-// AnswerGrace is how long a written request may stay unanswered past its due
-// point: a control call is due when its write completed, an Initialize or
-// Invoke at its wire deadline, or when its write completed if that is later.
-// The connection then fails, unless what it holds by then answers every
-// request that late (answerReader). An Invoke may be answered 30 s after it
-// entered, which its wire deadline bounds. A Check alone has its own time
-// (checkTime); it carries AnswerGrace to the Host, for the calls the Host
-// accepted itself past their entry deadline.
+// AnswerGrace is how long a written request may stay unanswered before the
+// connection fails: a control call's from when its write completed, an
+// Initialize's or Invoke's from its wire deadline, or from when its write
+// completed if that is later. The last checkTime of it is counted in periods
+// that the stream's reader is there for, and more of them follow while bytes
+// still wait to be read, for as many again at most (answerReader). An Invoke may
+// be answered 30 s after it entered, which its wire deadline bounds. A Check
+// alone has its own time (checkTime); it carries AnswerGrace to the Host, for
+// the calls the Host accepted itself past their entry deadline.
 const AnswerGrace = 40 * time.Second
 
 var (
@@ -94,8 +91,8 @@ var (
 	// nothing of it.
 	ErrNotSent = errors.New("host request was not sent")
 	// ErrCallOverdue marks a connection failed because a request written on
-	// it was not answered within AnswerGrace of its due point (a Check: within
-	// checkTime of its write), or because a Check was answered that a call the
+	// it was not answered within AnswerGrace (a Check: within checkTime), as
+	// answerReader counts it, or because a Check was answered that a call the
 	// Host accepted itself is overdue. It comes wrapped with
 	// ErrConnectionLost.
 	ErrCallOverdue = errors.New("host request was not answered in time")
@@ -125,7 +122,7 @@ const (
 	NotWritten
 	// StreamFailed: the request's write had begun, and its stream failed
 	// unexpectedly before its answer was read: lost, broke the protocol,
-	// failed a write, or held a request past its due point.
+	// failed a write, or left a request overdue.
 	StreamFailed
 	// Closed: the request's write had begun, and the client's own Close
 	// ended its stream before its answer was read.
@@ -269,11 +266,11 @@ type heldInvokes struct {
 	outputBytes int
 }
 
-// dueCalls is a heap of calls by the time each must have been answered, so
-// that the read deadline is found without looking at every pending call.
+// dueCalls is a heap of calls by their due, so that the read deadline is found
+// without looking at every pending call.
 type dueCalls []*Call
 
-// dueBy reports whether any of the calls had to be answered by t.
+// dueBy reports whether any of the calls is due by t.
 func (d dueCalls) dueBy(t time.Time) bool { return len(d) > 0 && !d[0].due.After(t) }
 
 func (d dueCalls) Len() int           { return len(d) }
@@ -324,9 +321,10 @@ type Call struct {
 	// outputSize is the room an Invoke's output took when it was answered,
 	// set under Client.mu; zero for a call that took none.
 	outputSize int
-	// due is when the written request must have been answered, on the
-	// monotonic clock, set under Client.mu once the write completed; zero
-	// before. dueIndex is then the call's place in its stream's written.
+	// due is when the judgement of the written request's answer may begin
+	// (answerReader), checkTime before its grace ends, on the monotonic clock,
+	// set under Client.mu once the write completed; zero before. dueIndex is
+	// then the call's place in its stream's written.
 	due      time.Time
 	dueIndex int
 	apply    Applier
@@ -964,10 +962,10 @@ func pastWireDeadline(call *Call, now time.Time) bool {
 	return call.method == hostproto.MethodInitialize && !now.Before(call.wireDeadline)
 }
 
-// armClockLocked sets the stream's read deadline to the earliest due point
-// of the requests written on it and still unanswered (none: no deadline). A
-// read that passes it has the reader judge whether a request is overdue
-// (answerReader).
+// armClockLocked sets the stream's read deadline to the earliest due of the
+// requests written on it and still unanswered (none: no deadline). A read that
+// passes it has the reader start to judge the requests due by then, or, with a
+// judgement under way, go back to its period's end (answerReader).
 func (c *Client) armClockLocked(s *stream) {
 	var earliest time.Time
 	if len(s.written) > 0 {
@@ -1226,9 +1224,11 @@ func (c *Client) writeTaken(s *stream, job writeRequest) bool {
 		if !call.wireDeadline.IsZero() {
 			left = max(call.wireDeadline.Sub(written), 0)
 		}
-		grace := AnswerGrace
+		// The grace short of its last checkTime, which answerReader counts in
+		// periods; a Check's grace is that checkTime alone.
+		grace := AnswerGrace - checkTime
 		if call.method == hostproto.MethodCheck {
-			grace = checkTime
+			grace = 0
 		}
 		call.due = written.Add(left).Add(grace)
 		heap.Push(&s.written, call)

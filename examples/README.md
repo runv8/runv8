@@ -141,7 +141,7 @@ Current limits:
 
   After reading the HTTP request and encoding it as JSON, runv8 allows 5 seconds for queueing and execution. This excludes the time spent receiving the request body and sending the response. The Host starts a call only if at least 1 second remains, so a call that has waited more than about 4 seconds does not run.
 
-  If a call still has no result 40 seconds after the 5-second deadline, the Manager begins shutting down the Host. For a request that the Host accepted itself, the Manager asks the Host about this about every 10 seconds, so it can take longer. All app containers running on that Host stop. Once the Manager confirms that the Host has exited, it records exit code 137 for each app container assigned to that Host whose exit it has not already confirmed.
+  If a call still has no result 40 seconds after the 5-second deadline, the Manager begins shutting down the Host. It can take up to about 30 seconds longer while data from the Host remains unread. For a request that the Host accepted itself, the Manager asks the Host about this about every 10 seconds, so it can take longer too. All app containers running on that Host stop. Once the Manager confirms that the Host has exited, it records exit code 137 for each app container assigned to that Host whose exit it has not already confirmed.
 - The Pod listens on 8080 (fixed). Set the Service's `targetPort` to 8080.
 - A `runv8-shared` Pod that has `resources.limits` (CPU or memory) after LimitRange defaults are applied is rejected with `pod_limits_declared` when its sandbox is created. In a namespace where a LimitRange adds default CPU or memory limits, the Pod is rejected the same way because of the limits that were added, even if it wrote none, so use `runv8-dedicated` there. `runv8-dedicated` is the opposite: after defaults are applied it needs both CPU and memory, with memory of 192 MiB or more, or it is rejected with `pod_limits_required`. The reason (which limit and its value) appears in the events of `kubectl describe pod`. For details, see [the Limits section of README.md](../README.md#limits-shared-and-dedicated-pods-take-opposite-rules). If a shared Host fails, all app containers running on it stop together ([Sharing a Host in README.md](../README.md#sharing-a-host-what-to-expect)). The request body is at most 512 KiB.
 - A Pod serves HTTP only with exactly one running app container.
@@ -272,7 +272,8 @@ export default {
 #### Limits
 
 - Sent: a body of up to 512 KiB, and up to 144 KiB of method, URL and headers together, where each
-  header counts 4 bytes more than its name and value. A single name may be up to 65,535 bytes.
+  header counts 4 bytes more than its name and value. A single name may be up to 65,535 bytes; with a longer
+  one the `fetch()` fails as if the connection had ended.
 - Received: up to 128 KiB of headers and a body of up to 8 MiB (`fetch.response_body`). runv8
   receives the whole body, whether or not you read it.
 - A URL's path and query may be up to 65,534 bytes as they are sent, percent-encoded.
@@ -323,6 +324,7 @@ HEAD, OPTIONS, PUT or DELETE without a body and no byte of an answer had come.
 - Names are looked up with the Pod's `/etc/hosts` and `/etc/resolv.conf`, which are read once for each
   start of the container, at its first connection. Of `resolv.conf`, the first three name servers, the
   search list and the options `ndots`, `timeout` and `attempts` are used. Other options have no effect.
+  Either file is left out, without an error, if it is over 64 KiB.
 - HTTPS is TLS 1.2 or 1.3. Certificates and names are checked against the certificate authorities of
   the node, not those of the image: the first of these files that exists on the node:
   `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
@@ -349,7 +351,8 @@ HEAD, OPTIONS, PUT or DELETE without a body and no byte of an answer had come.
 - A Host has a bounded amount of memory for what its `fetch()` calls and connections hold: 224 MiB in
   a shared Host, for all its Pods; in a dedicated Host a third of what the Pod's memory limit leaves
   beside its heap and the Host's own memory, at least twice `fetch.response_body` plus 8 MiB (24 MiB
-  by default) and at most 224 MiB. A Pod that holds much is refused before one that holds little.
+  by default) and at most 224 MiB. The more of it a Pod holds, the more likely it is to be refused more; no
+  Pod is promised a part of it.
   Not counted: after a change of the node's certificate file, a connection that stays open may keep the
   former list in memory.
 
@@ -376,8 +379,9 @@ lines named here are the ones described above; read them with `$K logs`.
 | 503 | `runv8: Service Unavailable` | runv8 itself is starting or stopping, or has stopped taking requests. | On the node, in the default layout, `systemctl status 'runv8-gw@*.service'` for a `runv8-shared` Pod and `systemctl status runv8-dedicated` for a `runv8-dedicated` Pod; in the single-Manager layout, `systemctl status runv8-manager`. If it lasts, see [When a Manager stops taking Pods](../deploy/README.md#when-a-manager-stops-taking-pods). |
 | 504 | `runv8: Gateway Timeout` | The call timed out. Either it ran longer than 1 second, with the Promise callbacks that run after it, and the container exits with code 1; or less than 1 second of the request's 5 seconds was left while it waited to start, so it was not run and the container keeps running; or the module's `fetch` was still waiting 30 seconds after its start, and the container keeps running. | `$K describe pod` (last state and restart count). A `[runv8]` line is written for the 30 seconds, and one about an earlier failure in the call may still appear in `$K logs`. None is written for a call that was not run. |
 
-While a Host runs the app container, it accepts new connections to the Pod itself (not for `runv8-shared`
-Pods with `group_by: image`, whose connections the Manager accepts). On these connections:
+While a Host runs the app container, it accepts new connections to the Pod itself. The Manager accepts
+them for `runv8-shared` Pods with `group_by: image`, and where the Host could not take over the Pod's
+socket, for example for want of a file descriptor. On the connections a Host accepts:
 
 - If the Host ends during a call, for example because it is out of memory, the connection is closed without
   an answer. `$K describe pod` shows the restart.

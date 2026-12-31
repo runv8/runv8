@@ -18,7 +18,7 @@ What a module gets from V8 and its time zone and Unicode data (`Date`, `Intl`, `
 regular expressions, for example) can change with an update of V8, in a patch release too; the
 upgrade notes of such a version say what is known to have changed.
 
-## Unreleased
+## 0.2.0 - 2027-01-01
 
 ### Added
 
@@ -37,12 +37,15 @@ upgrade notes of such a version say what is known to have changed.
   `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` and `queueMicrotask`. A request body
   may hold any bytes (`arrayBuffer()`, `bytes()`); a `Response` body is text. Binary `Response`
   bodies, streaming bodies, `URL` and `ctx.waitUntil()` are not there yet (see
-  `examples/README.md`).
-- Such a module can send `http://` and `https://` requests with `fetch()`. The connections are made
-  in the Pod's network namespace, and `https:` peers are checked against the certificate authorities
-  of the node. Redirects are not followed, bodies come and go whole rather than as streams, a
-  response body may by default be up to 8 MiB (`fetch.response_body`), and one request may call
-  `fetch()` 50 times (`fetch.requests_per_call`) (see `examples/README.md`).
+  `examples/README.md`). A module that exports `handle` runs as before and gets none of this, also
+  if it has such a default export.
+- A Workers-style module can send `http://` and `https://` requests with `fetch()`. The connections
+  are made in the Pod's network namespace, and `https:` peers are checked against the certificate
+  authorities of the node. A Host uses a built-in list only until it has taken a file of them from
+  the node; if that file disappears afterwards, its new `https:` connections fail. Redirects are not
+  followed, bodies come and go whole rather than as streams, a response body may by default be up to
+  8 MiB (`fetch.response_body`), and one request may call `fetch()` 50 times
+  (`fetch.requests_per_call`) (see `examples/README.md`).
 - The module's `fetch` may wait, for a timer or for `fetch()`, and the Pod's other calls run
   meanwhile. A call still has 1 s of running time, and one not answered within 30 s of its start
   fails with HTTP 504 (503 if another call of the Pod runs out of running time first, which ends the
@@ -51,9 +54,15 @@ upgrade notes of such a version say what is known to have changed.
 ### Fixed
 
 - A Manager that was itself held up, on a busy node for example, no longer ends a Host, with all its
-  containers, for an answer that had already reached the Manager, or for a request that the Host can
-  still take. A request that takes more than a second to write no longer ends the Host while the
-  Host keeps making room for more of it. Before, such a Host could be ended.
+  containers, for an answer that the Host had ready in time and the Manager had not read, or for a
+  request that the Host can still take. Before it gives a Host up for a late answer, the Manager now
+  goes on reading for 10 periods of a second, and for up to 10 more while something from the Host is
+  waiting to be read. A time in which the Manager did not run uses up one period at most, however long.
+  Before, such a Host could be ended.
+- A Host no longer ends, with all its containers, because the Manager took nothing of its answers for
+  about a second: it waits until the Manager goes on or closes the connection. The Manager in turn
+  ends a Host for not taking a request only once the Host has made no room for more of it for 10
+  seconds. Before, it did so when the whole request was not written within a second.
 - CRI-O can remove the directory of a container without asking runv8 to delete the container, for
   example when it starts again after a crash. runv8 now looks for this about every 10 seconds. It
   deletes by itself a container that has ended or was never started, when the directory is missing
@@ -169,8 +178,10 @@ upgrade notes of such a version say what is known to have changed.
 - The Manager now waits longer before it begins shutting down a Host that has not answered it: 40
   seconds, not 30. For an HTTP request they are counted from the end of the 5 seconds it has to
   start, for the start of an app container from the end of the time that start may take, and for
-  the Manager's other calls to the Host from when they are sent. All app containers on the Host
-  stop, as before.
+  the Manager's other calls to the Host from when they are sent. It may take up to about 30 seconds
+  more while data from the Host remains unread, and longer if the Manager itself is held up. A Host
+  that has stopped and takes no more of a request being sent to it is found after 10 to 20 seconds,
+  not 1. All app containers on the Host stop, as before.
 - These hold for the connections that a Host has accepted itself:
   - When the Host ends, they are closed, and a request under way gets no answer. Before, it got HTTP
     502.
@@ -235,19 +246,18 @@ upgrade notes of such a version say what is known to have changed.
 
 ### Known limits
 
-- A Host and its Manager can still take each other for stopped, which ends the Host and all app
-  containers on it: the Host, when much waits to be sent and the Manager takes none of it for about a
-  second; the Manager, when a request does not fit what the Host has yet to read and the Host makes no
-  room for one to two seconds. It takes large requests or answers that go through the Manager, as with
-  `group_by: image`. 0.1.2 has this limit too, for the requests of all Pods.
-- With containerd, a container can go on running after containerd has given it up, if its request to
-  delete it never reaches the Manager, for example because the Manager does not answer in time. Requests
+- With containerd, a container can go on running after containerd has given it up, if the Manager does
+  not record containerd's request to delete it, for example because it cannot do so in time. Requests
   to the Pod get HTTP 503 while a new container of the Pod runs beside it, and deleting the Pod may
   not succeed. 0.1.2 has this limit too.
-- What the kernel still has to deliver on a connection that a Host has closed uses the memory of the
-  Host but is not counted against the 224 MiB for connections. Many clients that ask for answers and
-  do not read them can bring a Host closer to its memory limit in this way. In 0.1.2 it was the Manager
-  or Gateway that closed these connections.
+- What the kernel still has to deliver on a connection that a Host has closed is not counted against
+  the 224 MiB for connections. It may use memory of the Host, so many clients that ask for answers and
+  do not read them may bring a Host closer to its memory limit. How much that comes to has not been
+  measured. In 0.1.2 it was the Manager or Gateway that closed these connections.
+- The memory of the answers that a Manager or Gateway is still writing to its clients is not bounded.
+  This concerns the connections it accepts itself, as with `group_by: image`: many clients that read
+  slowly, with answers of up to about 1 MiB each, can use up its memory, and the node's. In 0.1.2 this
+  concerns the connections to all Pods.
 - One thread of a Host carries the connections of all its Pods, with the TLS of `fetch()`. How much a
   Pod that opens many `https:` connections slows the others down has not been measured.
 

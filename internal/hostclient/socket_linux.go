@@ -12,62 +12,78 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A Host is failed for being late only if its socket, looked at after the time
-// passed, still shows no progress: time the Manager itself was held up is not
-// counted against the Host.
+// A Host is failed for being late only by a Manager that was there to read its
+// answers. The last checkTime of a request's grace is not taken from the clock
+// but counted in answerPeriods periods the stream's reader lived through: a time
+// the Manager was held up, however long, counts as one of them. If that was the
+// last one, an answer the Host had ready by then is still read: a period follows
+// while bytes wait, up to as many again. A request unanswered after those is
+// late whatever waits: the reader was there for nearly twice checkTime.
+
+const answerPeriods = 10
 
 // answerReader is what a stream's frames are read from, by its reader alone.
-// The read deadline passing says only that a call may be overdue. If one is by
-// then (judgedAt), the bytes the socket holds are counted, once: no more than
-// those are read, and the stream fails if they are used up while a call due by
-// judgedAt is still unanswered.
+// The read deadline passing says only that a call may be overdue. If one is due
+// by then (judgedAt), reading goes on for answerPeriods periods, each
+// checkTime/answerPeriods long, and for another one each time bytes wait to be
+// read as the last so far ends, 2*answerPeriods in all at most. The stream fails
+// if a call due by judgedAt is still unanswered when reading stops.
 type answerReader struct {
 	client *Client
 	stream *stream
-	// judgedAt is zero while no call is being judged; left is how many of the
-	// bytes counted then are still to be read.
-	judgedAt time.Time
-	left     int
+	// judgedAt is zero while no call is being judged. periods is how many have
+	// ended since, and periodEnd is when the one under way does.
+	judgedAt  time.Time
+	periods   int
+	periodEnd time.Time
 }
 
 func (r *answerReader) Read(p []byte) (int, error) {
-	for r.judgedAt.IsZero() {
+	for {
 		n, err := r.stream.conn.Read(p)
 		if n > 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 			return n, err
 		}
-		now := time.Now()
-		r.client.mu.Lock()
-		overdue := r.stream.written.dueBy(now)
-		if !overdue {
+		if err := r.deadlinePassed(); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// deadlinePassed sets the read deadline that follows one that passed.
+func (r *answerReader) deadlinePassed() error {
+	r.client.mu.Lock()
+	now := time.Now()
+	switch {
+	case r.judgedAt.IsZero():
+		if !r.stream.written.dueBy(now) {
 			r.client.armClockLocked(r.stream)
+			r.client.mu.Unlock()
+			return nil
 		}
-		r.client.mu.Unlock()
-		if !overdue {
-			continue
+		r.judgedAt, r.periods, r.periodEnd = now, 0, now.Add(checkTime/answerPeriods)
+	case !now.Before(r.periodEnd):
+		r.periods++
+		waiting := false
+		if r.periods >= answerPeriods {
+			queued, err := queuedBytes(r.stream.conn)
+			waiting = err == nil && queued > 0
 		}
-		queued, err := queuedBytes(r.stream.conn)
-		if err != nil {
-			return 0, fmt.Errorf("%w: %w", ErrCallOverdue, err)
+		if r.periods == 2*answerPeriods || r.periods >= answerPeriods && !waiting {
+			r.client.mu.Unlock()
+			return ErrCallOverdue
 		}
-		r.judgedAt, r.left = now, queued
+		r.periodEnd = now.Add(checkTime / answerPeriods)
 	}
-	if r.left == 0 {
-		return 0, ErrCallOverdue
-	}
-	n, err := receiveNow(r.stream.conn, p[:min(len(p), r.left)])
-	if err != nil {
-		return 0, fmt.Errorf("%w: %w", ErrCallOverdue, err)
-	}
-	if n == 0 {
-		return 0, io.EOF
-	}
-	r.left -= n
-	return n, nil
+	// Within a period, it was armClockLocked that set an earlier deadline.
+	_ = r.stream.conn.SetReadDeadline(r.periodEnd)
+	r.client.mu.Unlock()
+	return nil
 }
 
 // frameHandled is called between a frame that was dealt with and the next one:
-// the judgement ends if no call due by judgedAt is left.
+// the judgement ends if no call due by judgedAt is left. The answer that took
+// the last of them has armed the clock for the next.
 func (r *answerReader) frameHandled() {
 	if r.judgedAt.IsZero() {
 		return
@@ -79,7 +95,7 @@ func (r *answerReader) frameHandled() {
 	r.client.mu.Unlock()
 }
 
-// writeWhole writes frame on conn, a writePeriod at a time for as long as each
+// writeWhole writes frame on conn, a checkTime at a time for as long as each
 // puts some of it in. A period that puts none in is followed by one send that
 // does not wait, and the write fails if that puts none in either. rights, when
 // not nil, are control messages that go with the first send that puts any of
@@ -87,7 +103,7 @@ func (r *answerReader) frameHandled() {
 // conn's write deadline set.
 func writeWhole(conn net.Conn, frame net.Buffers, rights []byte) error {
 	for {
-		if err := conn.SetWriteDeadline(time.Now().Add(writePeriod)); err != nil {
+		if err := conn.SetWriteDeadline(time.Now().Add(checkTime)); err != nil {
 			return fmt.Errorf("set write deadline: %w", err)
 		}
 		n, err := writeSome(conn, &frame, &rights)
@@ -157,14 +173,6 @@ func unsent(frame net.Buffers, sent int) net.Buffers {
 // queuedBytes is how many bytes conn has received and not been read (FIONREAD).
 func queuedBytes(conn net.Conn) (int, error) {
 	return onSocket(conn, func(fd int) (int, error) { return unix.IoctlGetInt(fd, unix.TIOCINQ) })
-}
-
-// receiveNow reads into p what conn has received, without waiting.
-func receiveNow(conn net.Conn, p []byte) (int, error) {
-	return onSocket(conn, func(fd int) (int, error) {
-		n, _, _, _, err := unix.Recvmsg(fd, p, nil, unix.MSG_DONTWAIT)
-		return n, err
-	})
 }
 
 // sendNow writes what of frame conn takes without waiting, with rights when
