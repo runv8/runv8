@@ -76,6 +76,11 @@ func (m *Manager) writeTaskInvokeLocked(ctx context.Context, task *taskRecord, r
 	task.invokesInHost++
 	m.takeHostCallLocked(life)
 	out := make(chan invokeOutcome, 1)
+	// The road goes ahead of the first call that may use fetch(). Without it the
+	// call runs and its fetch() fails.
+	if task.fetches && m.deps.Egress != nil {
+		m.deps.Egress.Road(task.backend)
+	}
 	task.backend.CallBuilt(m.hostCallContext(ctx), built.Sequenced(sequence),
 		func(result hostpool.CallResult) { out <- m.applyInvokeCall(task, life, sequence, result) })
 	return out, nil

@@ -3,7 +3,8 @@
 //! A connection's weight is its own. It is in `L` while the connection waits, with the calls'
 //! input while its request is with the app, and nowhere once the connection has gone. A Pod's
 //! connections in `L` stand in a queue, the longest waiting first. When `L` holds more than its
-//! size, the Pod that weighs most there loses the first of its queue, dropped on the spot.
+//! size, the Pod that weighs most there loses the first of its queue, dropped on the spot, after
+//! a 503 when a request on it is still owed an answer and the client has taken all sent before.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -26,6 +27,16 @@ const STATUS: usize = 256;
 /// The most the trailers of a request's body take: `hyper` bounds them to 16 KiB, in as many
 /// lines as a head.
 pub(super) const TRAILERS: usize = (32 << 10) + LINE * super::MAX_HEADERS;
+/// The 503 of a request whose connection is closed to make room before it has an answer.
+const NO_ROOM: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    X-Content-Type-Options: nosniff\r\n\
+    Connection: close\r\n\
+    Content-Length: 27\r\n\
+    \r\n\
+    runv8: Service Unavailable\n";
+/// The length of its body, which a HEAD does not get.
+const NO_ROOM_BODY: usize = 27;
 
 /// The price of `read` bytes of a head, whatever they are. `hyper` reads a head into a buffer
 /// that grows by doubling, with as much before it, at most, of heads it is done with: that is
@@ -84,6 +95,9 @@ pub(super) struct Weight {
     unsent: Cell<usize>,
     /// Chosen to be closed while it was being polled: its task drops it.
     chosen: Cell<bool>,
+    /// A request whose head is read and whose answer can be written next, none of it being
+    /// begun: whether it is a HEAD.
+    owed: Cell<Option<bool>>,
 }
 
 impl Weight {
@@ -101,10 +115,18 @@ impl Weight {
         self.chosen.get()
     }
 
-    /// Before a connection is closed to make room: when the kernel still holds bytes to send
-    /// for it, the close throws them away.
-    fn discard_unsent(&self) {
-        if queued(self.fd) == 0 {
+    /// Before a connection is closed to make room. When the kernel still holds bytes to send
+    /// for it, the client is not taking them: the close throws them away. Otherwise a request
+    /// that is owed an answer gets a 503, as far as it goes at once. Where the kernel does not
+    /// say what it holds, the connection is only closed.
+    fn before_close(&self) {
+        let Some(held) = queued(self.fd) else {
+            return;
+        };
+        if held == 0 {
+            if let Some(head_only) = self.owed.take() {
+                refuse(self.fd, head_only);
+            }
             return;
         }
         let at_once = libc::linger {
@@ -124,17 +146,37 @@ impl Weight {
     }
 }
 
+/// Writes the 503 on a socket about to be closed, without waiting. What has arrived and is not
+/// read, of a body for one, is then thrown away: a close over it would reset the connection,
+/// and the client could lose the answer. The close is not put off for what arrives later.
+fn refuse(fd: RawFd, head_only: bool) {
+    let length = NO_ROOM.len() - if head_only { NO_ROOM_BODY } else { 0 };
+    // SAFETY: at least `length` bytes are read of `NO_ROOM`; with `MSG_TRUNC`, TCP writes
+    // nothing to the buffer of a receive. The descriptor is one we hold.
+    unsafe {
+        libc::send(
+            fd,
+            NO_ROOM.as_ptr().cast(),
+            length,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        );
+        libc::recv(
+            fd,
+            std::ptr::null_mut(),
+            // All a receive buffer holds: the kernel doubles what is set.
+            2 * super::RECEIVE_BUFFER as usize,
+            libc::MSG_TRUNC | libc::MSG_DONTWAIT,
+        );
+    }
+}
+
 /// The bytes the kernel holds to send on a socket, those not yet acknowledged among them
-/// (`SIOCOUTQ`).
-fn queued(fd: RawFd) -> usize {
+/// (`SIOCOUTQ`). None when it does not say.
+fn queued(fd: RawFd) -> Option<usize> {
     let mut bytes: libc::c_int = 0;
     // SAFETY: SIOCOUTQ writes an int, for a descriptor we hold.
     let asked = unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut bytes) };
-    if asked == 0 {
-        usize::try_from(bytes).unwrap_or(0)
-    } else {
-        0
-    }
+    (asked == 0).then(|| usize::try_from(bytes).unwrap_or(0))
 }
 
 /// A Pod's connections in `L`, by their turn, and what they weigh together.
@@ -169,6 +211,7 @@ impl Place {
                 writing: Cell::new(0),
                 unsent: Cell::new(0),
                 chosen: Cell::new(false),
+                owed: Cell::new(None),
             }),
         }
     }
@@ -244,6 +287,17 @@ impl Place {
         })
     }
 
+    /// A request is owed an answer, which is the next thing to be written: until `answered`, a
+    /// close to make room writes a 503 first.
+    pub(super) fn owes(&self, head_only: bool) {
+        self.weight.owed.set(Some(head_only));
+    }
+
+    /// No 503 is to be written any more: something else is under way.
+    pub(super) fn owes_nothing(&self) {
+        self.weight.owed.set(None);
+    }
+
     /// The body being collected takes `bytes`. As `grow`.
     pub(super) fn body(&self, bytes: usize) -> bool {
         self.grow(|weight| weight.body.set(bytes))
@@ -253,13 +307,14 @@ impl Place {
     /// handed over. A connection whose request was with the app comes back to the tail of `L`.
     /// `L` is made to fit, without closing this one.
     pub(super) fn answered(&self, headers: &HeaderMap, length: usize, app: FromApp) {
+        self.weight.owed.set(None);
         self.change(|weight| {
             let head = weight.answers.add_answer(headers);
             weight.body.set(0);
             // While it is written there is the answer held here, and what the kernel has of it
             // and its head.
             weight.writing.set(2 * length + head);
-            weight.unsent.set(queued(weight.fd));
+            weight.unsent.set(queued(weight.fd).unwrap_or(0));
         });
         if app.connection.is_some() {
             self.enter();
@@ -274,7 +329,7 @@ impl Place {
     pub(super) fn handed(&self) {
         self.change(|weight| {
             weight.writing.set(0);
-            weight.unsent.set(queued(weight.fd));
+            weight.unsent.set(queued(weight.fd).unwrap_or(0));
         });
     }
 }
@@ -325,7 +380,7 @@ impl Front {
                 counters.closed_to_make_room();
             }
             self.take_out(&socket, &weight);
-            weight.discard_unsent();
+            weight.before_close();
             if Rc::ptr_eq(&weight, this) {
                 weight.chosen.set(true);
                 continue;

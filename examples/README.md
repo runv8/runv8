@@ -163,18 +163,19 @@ A module that exports `handle` runs as described above, and sees none of what fo
 
 - Available: `Headers`, `Request` (`method`, `url`, `headers`, `arrayBuffer()`, `bytes()`,
   `text()`, `json()`), `Response` (`new Response(body, init)`, `status`, `statusText`, `ok`,
-  `headers`, `text()`, `json()`, `Response.json()`), and `console.log` / `console.error`. A body can
-  be read once. The headers of the incoming request cannot be changed.
+  `headers`, `arrayBuffer()`, `bytes()`, `text()`, `json()`, `Response.json()`), [`fetch()`](#fetch),
+  and `console.log` / `console.error`. A body can be read once. The headers of the incoming request
+  cannot be changed.
 - `env` holds the Pod's environment variables, read-only; it is empty when none are set.
 - `request.arrayBuffer()` and `request.bytes()` give the body's bytes as they came. `text()` and
   `json()` decode them as UTF-8, as Fetch does: bytes that are not UTF-8 are replaced, without an
   error, and a byte order mark at the start is left out. When a body that is not UTF-8 is too
   large beside its URL and headers to be passed on byte for byte, `arrayBuffer()` and `bytes()` fail with a
   `TypeError`, and `text()` and `json()` read it with one U+FFFD for each such byte.
-- `fetch` may be `async`, and may wait for timers: `setTimeout`, `setInterval`, `clearTimeout` and
-  `clearInterval` are there. While one request waits, the others of the Pod run. `queueMicrotask`
-  is there too; what it queues runs before the Pod's next request or timer does. A Promise made in
-  one request may be settled in another.
+- The module's `fetch` may be `async`, and may wait for `fetch()` and for timers: `setTimeout`,
+  `setInterval`, `clearTimeout` and `clearInterval` are there. While one request waits, the others of
+  the Pod run. `queueMicrotask` is there too; what it queues runs before the Pod's next request or
+  timer does. A Promise made in one request may be settled in another.
 - A request has 1 second of running time in all, waiting not counted, and may wait until 30 seconds
   after its start. Past either it gets the 504. Running out of the 1 second also ends the
   container, and the requests waiting in it get the 503. A request that ran out of the 30 seconds
@@ -188,24 +189,169 @@ A module that exports `handle` runs as described above, and sees none of what fo
   fail the request; an interval goes on. A Promise that such a callback returns is not looked at.
 - Not available yet, and an error when used: binary `Response` bodies, streaming bodies,
   `request.body`, `response.body`, `new Request()`, `ctx.waitUntil()`,
-  `ctx.passThroughOnException()` and WebSocket responses. `URL`, `TextEncoder`, `fetch()`,
-  `setImmediate`, `scheduler` and `AbortSignal` are not defined, there is nothing else to wait for
-  (no I/O, and no asynchronous `WebAssembly`), and the other methods of Fetch (`clone()`,
-  `response.arrayBuffer()`, `Response.redirect()` and so on) do not exist.
+  `ctx.passThroughOnException()` and WebSocket responses. `URL`, `TextEncoder`, `setImmediate`,
+  `scheduler` and `AbortSignal` are not defined, there is no other I/O to wait for and no
+  asynchronous `WebAssembly`, and the other methods of Fetch (`clone()`, `Response.redirect()` and
+  so on) do not exist.
 - `statusText` is kept on the Response but not sent, and neither are its `Content-Length` and
   `Transfer-Encoding` headers: the server sets those. A `Content-Type` appended twice gets the
   502 below for invalid headers.
 - The other limits above (logs, how long a request may wait to start, Pods), and the table below,
-  hold for `fetch` as for `handle`. Each call to `fetch` and each firing of a timer has its own
-  limit of 64 log entries and 8 KiB, shared with all microtasks that run in the same turn.
-  A `fetch` that throws, rejects or returns something else than a Response gets the 500, and the
-  `[runv8]` line says `fetch`. For a rejection, as an `async` `fetch` that throws gives, and for what
-  a microtask threw, the line marks its location, when it has one, with
+  hold for the module's `fetch` as for `handle`. Each call to it and each firing of a timer has its
+  own limit of 64 log entries and 8 KiB, shared with all microtasks that run in the same turn.
+  A `fetch` of the module that throws, rejects or returns something else than a Response gets the
+  500, and the `[runv8]` line says `fetch`. For a rejection, as an `async` `fetch` that throws gives,
+  and for what a microtask threw, the line marks its location, when it has one, with
   `[location from exception]`.
 - An `import()` in a Promise callback that runs as the module loads fails the load. In a module with
   `handle` it does not: there the callback runs after the load has been judged, and its `import()`
   is only rejected. If a module with `fetch` registers a callback as it loads and a later request
   makes it run, its `import()` fails that request.
+
+### `fetch()`
+
+A module of this shape can send HTTP and HTTPS requests of its own:
+
+```js
+export default {
+  async fetch(request) {
+    const reply = await fetch("http://backend:8080/items", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: request.url }),
+    });
+    if (!reply.ok) return new Response("backend said " + reply.status, { status: 502 });
+    return Response.json(await reply.json());
+  },
+};
+```
+
+#### The request
+
+- The forms are `fetch(url)`, `fetch(url, init)`, `fetch(request)`, `fetch(request, init)` and
+  `fetch(url, request)`, where `request` is the one the module was given (there is no `new Request()`
+  yet). With a Request, its method, headers and body are used where `init` does not give them. A
+  body taken from the Request counts as read.
+- `init` takes `method`, `headers` and `body`. Any other option with a value, such as `redirect` or
+  `signal`, is refused.
+- The URL is absolute, `http://` or `https://`, without a user name or password. The host is a name
+  of ASCII letters, digits, `.`, `-` and `_` (write other names in their `xn--` form) or an IPv4
+  address; IPv6 addresses are not supported yet. What follows `#` is dropped.
+- `CONNECT`, `TRACE` and `TRACK` are refused, and a GET or HEAD cannot have a body.
+- `body` is a string, or an `ArrayBuffer` or a view of one, whose bytes are copied when `fetch()` is
+  called. Any other value is turned into a string, so use `JSON.stringify` for JSON. A string body
+  gets `content-type: text/plain;charset=UTF-8` unless you set one. Streams and `SharedArrayBuffer`
+  are refused.
+- runv8 decides these headers itself, and leaves yours out without an error: `Accept-Encoding`,
+  `Connection`, `Content-Length`, `Expect`, `Host`, `Keep-Alive`, `Proxy-Connection`, `TE`,
+  `Trailer`, `Transfer-Encoding` and `Upgrade`. No `User-Agent` is sent unless you set one.
+- It always sends `Accept-Encoding: identity` and decompresses nothing: if a server compresses
+  anyway, you get the compressed bytes.
+- `fetch(request)` goes to `request.url`, the address the client asked for, which is usually this
+  Pod's own Service: the request comes back, and can go round and round. To pass it on, give another
+  URL, as in `fetch("http://backend:8080/items", request)`. The client's headers, `Cookie` and
+  `Authorization` among them, go with it.
+
+#### The response
+
+- `fetch()` resolves when the head of the response has come, whatever the status: a 404 or a 500 is
+  a response, not an error. Only a 101 and a status over 599 make it fail. `status`, `statusText`,
+  `ok` and `headers` (which cannot be changed) are there; `url` and `redirected` are not.
+- The headers that are only for the connection (`Connection`, `Keep-Alive`, `Proxy-Connection`,
+  `TE`, `Trailer`, `Transfer-Encoding` and `Upgrade`) are not among `headers`. A header value is read
+  as UTF-8, or byte by byte, as Latin-1, where it is not UTF-8. Values are always sent as UTF-8, so
+  one that came as Latin-1 goes on in other bytes.
+- Read the body once, with `arrayBuffer()`, `bytes()`, `text()` or `json()`. Each gives it when all
+  of it has come: there is no `body` stream. A response to HEAD, and one with status 204, 205 or
+  304, has no body.
+- Redirects are not followed, unlike the default in Workers: you get the 3xx with its `location`.
+- You can return the response as it is (`return fetch("http://backend:8080/items")`) only if its body
+  is UTF-8 text and the whole response fits what a module may return (see the table below). Bytes
+  that are not UTF-8, as compressed ones usually are not, give a 500.
+
+#### Limits
+
+- Sent: a body of up to 512 KiB, and up to 144 KiB of method, URL and headers together, where each
+  header counts 4 bytes more than its name and value. A single name may be up to 65,535 bytes.
+- Received: up to 128 KiB of headers and a body of up to 8 MiB (`fetch.response_body`). runv8
+  receives the whole body, whether or not you read it.
+- A URL's path and query may be up to 65,534 bytes as they are sent, percent-encoded.
+- Headers are at most 1,024 lines, in a request and in a response.
+- One request to your module may call `fetch()` 50 times (`fetch.requests_per_call`).
+- Six of those may be waiting for the head of their response at a time. Further ones wait their
+  turn, in the order you called them.
+- `fetch()` has no time limit of its own, and there is no `AbortSignal`: waiting for it is part of
+  the 30 seconds of your request.
+- A `fetch()` belongs to the request that made it. When that request is answered, or times out, what
+  it has not finished is cut off or never sent, and its Promise never settles, also for another
+  request that waits for it. So `await` what you need: there is no `ctx.waitUntil()`.
+- `fetch()` cannot be used while the module loads.
+
+The two settings in parentheses are set in `/etc/runv8/config.json` (see
+[Settings](../deploy/README.md#settings-etcrunv8configjson)).
+
+#### Failures
+
+A `fetch()` that fails rejects with a `TypeError`, and so does reading a body that did not come
+whole. (A `fetch()` called while the module loads rejects with an `Error`.) The message says what was
+wrong. For a request that could not be made or finished it starts with `fetch failed:`:
+
+- the name could not be resolved;
+- the connection could not be made, which is also how a refused certificate shows;
+- the network of the Pod is not available;
+- the connection ended before a response;
+- the response is not valid HTTP (HTTP/1.1 is what is spoken: an HTTP/1.0 response fails too, and so
+  do headers over the limit);
+- the response body is over the limit, or was cut short: these show when the body is read, not when
+  `fetch()` resolves;
+- the Host has no room for it (see Memory below), or could not get the connection from the Manager.
+
+If the error reaches the Promise that your module's `fetch` returned, its request gets a 500, as for
+any other exception. So it does if you return a response whose body did not come whole. The failure of
+a `fetch()` that nothing waits for changes nothing in the answer.
+
+runv8 does not retry, except when a reused connection turns out to have been closed by the server.
+Then the request goes once more on a new connection, if none of it had been sent, or if it is a GET,
+HEAD, OPTIONS, PUT or DELETE without a body and no byte of an answer had come.
+
+#### Network and HTTPS
+
+- Connections and name lookups are made in the Pod's network namespace, so the Pod's NetworkPolicy
+  applies as to any other container. An egress policy has to allow the name server too. Depending on
+  the network plugin, a policy you add later may stop only new connections: requests can then go on
+  over one that is already open, until it has been unused for 5 seconds. No HTTP proxy is used.
+- Names are looked up with the Pod's `/etc/hosts` and `/etc/resolv.conf`, which are read once for each
+  start of the container, at its first connection. Of `resolv.conf`, the first three name servers, the
+  search list and the options `ndots`, `timeout` and `attempts` are used. Other options have no effect.
+- HTTPS is TLS 1.2 or 1.3. Certificates and names are checked against the certificate authorities of
+  the node, not those of the image: the first of these files that exists on the node:
+  `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+  `/etc/ssl/ca-bundle.pem`, `/etc/pki/tls/cacert.pem`,
+  `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` and `/etc/ssl/cert.pem`. On a node with none
+  of them, a built-in list is used (the `webpki-roots` crate).
+- If the file is there but cannot be used (it cannot be read, is over 1 MiB, is not PEM all through or
+  holds no certificate that can be read), or is removed after a Host has taken it, every new `https:`
+  connection fails: no other list stands in for it.
+- A change of that file applies to connections made after it. A connection that is already open is
+  used on as it is.
+- There is no option to turn the check off, or to send a client certificate. Signatures made with a
+  P-521 key, or with SHA-512 by a P-256 or P-384 key, are not accepted.
+- A Pod's connections are used again for its later requests to the same scheme, host and port, never
+  for another Pod's, and an idle one is closed after 5 seconds. runv8 does not reuse a connection on
+  which something has arrived meanwhile, but a response that a server sends unasked after that check
+  can be taken for the answer to the next request on that connection; only that server can do this.
+
+#### Memory
+
+- The bytes of a body that `arrayBuffer()` or `bytes()` give are outside the V8 heap, so
+  `container.heap` does not limit them. What a module keeps of them uses the memory of its Host: when
+  a Host runs out, all app containers on it end. The strings of `text()` and `json()` are in the heap.
+- A Host has a bounded amount of memory for what its `fetch()` calls and connections hold: 224 MiB in
+  a shared Host, for all its Pods; in a dedicated Host a third of what the Pod's memory limit leaves
+  beside its heap and the Host's own memory, at least twice `fetch.response_body` plus 8 MiB (24 MiB
+  by default) and at most 224 MiB. A Pod that holds much is refused before one that holds little.
+  Not counted: after a change of the node's certificate file, a connection that stays open may keep the
+  former list in memory.
 
 ## Responses runv8 makes itself
 
@@ -226,8 +372,9 @@ lines named here are the ones described above; read them with `$K logs`.
 | 503 | `runv8: Service Unavailable` | The Pod has no app container available to take the request, or it has more than one running app container. A container may be starting, stopping or restarting, or its module may have failed to load. | `$K get pods` and `$K describe pod`; `$K logs` for a module that failed to load. |
 | 503 | `runv8: Service Unavailable` | Too many requests at once. A container takes up to 65 requests, including the one running. It may take fewer when its Host is short of room: a Host takes up to 4064 requests, with up to about 358 MiB of input together, the connections of the requests it accepted itself included (224 MiB for the requests a Manager or Gateway passes on), and refuses a request when the container's requests or their input, this one included, come to more than is still free. | The load on the Pod and on the Pods that share its Host. No `[runv8]` line is written. |
 | 503 | `runv8: Service Unavailable` | The request, written as JSON for the module, is over 1 MiB. Characters such as `<` and control characters take up to 6 bytes each there, so a body within 512 KiB can be too large. A body that is not UTF-8 is written as Base64, 4 bytes for every 3, and is refused only if it is too large as text too. | The client. No `[runv8]` line is written. |
+| 503 | `runv8: Service Unavailable` | The Host needed the room of a connection it accepted itself while its request was still arriving (see below). The connection is closed. | The load on the Pod and on the Pods that share its Host. No `[runv8]` line is written. |
 | 503 | `runv8: Service Unavailable` | runv8 itself is starting or stopping, or has stopped taking requests. | On the node, in the default layout, `systemctl status 'runv8-gw@*.service'` for a `runv8-shared` Pod and `systemctl status runv8-dedicated` for a `runv8-dedicated` Pod; in the single-Manager layout, `systemctl status runv8-manager`. If it lasts, see [When a Manager stops taking Pods](../deploy/README.md#when-a-manager-stops-taking-pods). |
-| 504 | `runv8: Gateway Timeout` | The call timed out. Either it ran longer than 1 second, with the Promise callbacks that run after it, and the container exits with code 1; or less than 1 second of the request's 5 seconds was left while it waited to start, so it was not run and the container keeps running; or a `fetch` was still waiting 30 seconds after its start, and the container keeps running. | `$K describe pod` (last state and restart count). A `[runv8]` line is written for the 30 seconds, and one about an earlier failure in the call may still appear in `$K logs`. None is written for a call that was not run. |
+| 504 | `runv8: Gateway Timeout` | The call timed out. Either it ran longer than 1 second, with the Promise callbacks that run after it, and the container exits with code 1; or less than 1 second of the request's 5 seconds was left while it waited to start, so it was not run and the container keeps running; or the module's `fetch` was still waiting 30 seconds after its start, and the container keeps running. | `$K describe pod` (last state and restart count). A `[runv8]` line is written for the 30 seconds, and one about an earlier failure in the call may still appear in `$K logs`. None is written for a call that was not run. |
 
 While a Host runs the app container, it accepts new connections to the Pod itself (not for `runv8-shared`
 Pods with `group_by: image`, whose connections the Manager accepts). On these connections:
@@ -241,7 +388,12 @@ Pods with `group_by: image`, whose connections the Manager accepts). On these co
 - A connection that is idle, or that is receiving a request or sending an answer, may be closed when all
   such connections of the Host together take more than their room: 224 MiB in a shared Host, less in a
   dedicated Pod with a small memory limit. The Host then closes connections of the Pod whose connections
-  take the most, first the one that has waited longest.
+  take the most, first the one that has waited longest. For a request whose head has arrived and whose
+  answer is not yet being sent, the Host tries to send 503 (`runv8: Service Unavailable`,
+  `Connection: close`) before the close. It does not wait to do so, and sends none while the answer to an
+  earlier request on the connection is still going out or something it sent has not been acknowledged. A
+  client that is still sending its body may see the connection reset and miss the answer. Other
+  connections are closed without an answer.
 
 ## Clean up
 

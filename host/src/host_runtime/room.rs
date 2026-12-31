@@ -6,21 +6,28 @@
 //! and goes on, and the connection's writer writes one at a time, so the answers
 //! of many calls ending together would pile up outside every heap limit. Each
 //! takes its room as it is made: one turn may make the answers of many calls.
+//! Another is for what `fetch()` holds outside the heaps.
 //!
 //! The calls that are not finished are counted the same way, by their number and by their bytes
 //! (`Seats`).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use runv8_host::TaskKey;
+
+/// Gives back one thing that the task counted keeps only in case it is wanted again. False when
+/// it keeps none.
+type GiveBack = Box<dyn Fn(&Arc<AtomicUsize>) -> bool + Send + Sync>;
 
 /// Counts the bytes held, and of them each task's, in a count the task keeps.
 /// Both change only under `held`.
 pub(crate) struct Room {
     size: usize,
     held: Mutex<usize>,
+    refused: AtomicU64,
+    spare: OnceLock<GiveBack>,
 }
 
 impl Room {
@@ -28,7 +35,19 @@ impl Room {
         Arc::new(Self {
             size,
             held: Mutex::new(0),
+            refused: AtomicU64::new(0),
+            spare: OnceLock::new(),
         })
+    }
+
+    /// What a task keeps spare in this room is given back with `give` before the task is
+    /// refused. It is called with no lock of the room held.
+    pub(crate) fn give_back_with(
+        &self,
+        give: impl Fn(&Arc<AtomicUsize>) -> bool + Send + Sync + 'static,
+    ) {
+        // Once, before anything is held.
+        let _ = self.spare.set(Box::new(give));
     }
 
     /// Holds `bytes` for the task counted by `task` until the value is dropped.
@@ -40,6 +59,16 @@ impl Room {
             bytes: AtomicUsize::new(0),
         };
         hold.add(bytes).then_some(hold)
+    }
+
+    /// The bytes held now.
+    pub(crate) fn held(&self) -> usize {
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many times there was no room.
+    pub(crate) fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
     }
 }
 
@@ -72,8 +101,22 @@ pub(crate) struct Hold {
 
 impl Hold {
     /// Holds `bytes` more. False, and nothing more held, when the task would
-    /// then hold more than is now free.
-    fn add(&self, bytes: usize) -> bool {
+    /// then hold more than is now free, with nothing spare left to give back.
+    pub(crate) fn add(&self, bytes: usize) -> bool {
+        while !self.fit(bytes) {
+            if !self.room.spare.get().is_some_and(|give| give(&self.task)) {
+                // Another may have given back what was spare since the last try.
+                if self.fit(bytes) {
+                    break;
+                }
+                self.room.refused.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn fit(&self, bytes: usize) -> bool {
         if bytes == 0 {
             return true;
         }

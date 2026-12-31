@@ -250,7 +250,7 @@ var (
 
 // configKey is the form of a key inside an object of the config file, named with
 // the object's: in option, and in the list of config_changed.
-const configKey = `(host|container)\.[a-z][a-z0-9_]{0,63}`
+const configKey = `(host|container|fetch)\.[a-z][a-z0-9_]{0,63}`
 
 var (
 	configKeyPattern  = regexp.MustCompile(`^` + configKey + `$`)

@@ -32,7 +32,11 @@ const (
 	defaultHostOverheadBytes          = uint64(128 << 20)
 	defaultContainerHeapBytes         = uint64(64 << 20)
 	defaultRSSAdmissionThresholdBytes = uint64(5 << 30)
-	maxPolicyBytes                    = 64 << 10
+	// Of fetch(): the most a response's body may have, and the most requests a
+	// call may make, as many as on Workers' Free plan.
+	defaultFetchResponseBodyBytes = uint64(8 << 20)
+	defaultFetchRequestsPerCall   = uint64(50)
+	maxPolicyBytes                = 64 << 10
 )
 
 type managerOptions struct {
@@ -92,6 +96,8 @@ type managerOptions struct {
 	hostOverheadBytes          uint64
 	containerHeapBytes         uint64
 	rssAdmissionThresholdBytes uint64
+	fetchResponseBodyBytes     uint64
+	fetchRequestsPerCall       uint64
 }
 
 // errNoLongerSupported marks an option or policy value the Manager refuses
@@ -136,6 +142,8 @@ func defaultManagerOptions() managerOptions {
 		hostOverheadBytes:          defaultHostOverheadBytes,
 		containerHeapBytes:         defaultContainerHeapBytes,
 		rssAdmissionThresholdBytes: defaultRSSAdmissionThresholdBytes,
+		fetchResponseBodyBytes:     defaultFetchResponseBodyBytes,
+		fetchRequestsPerCall:       defaultFetchRequestsPerCall,
 		workerCount:                defaultWorkerCount(),
 		deadDeleteTimeout:          4 * time.Second,
 		abandonedSandboxAfter:      time.Hour,

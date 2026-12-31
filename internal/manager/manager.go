@@ -139,6 +139,8 @@ type taskRecord struct {
 	UpdatedAt             time.Time
 
 	backend hostpool.Backend
+	// fetches: the Host said the module may use fetch().
+	fetches bool
 	// frontGranted: a Pod's word has named the task (front_publish.go); in
 	// memory only.
 	frontGranted bool

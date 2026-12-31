@@ -1,10 +1,10 @@
 // What a module whose default export has a fetch method sees of the Workers API: Headers,
 // Request and Response, after the WHATWG Fetch standard, setTimeout, setInterval, clearTimeout,
-// clearInterval and queueMicrotask. The Host runs this before the module, in the module's
-// context, gives it six functions of its own, and keeps the functions it returns. Everything it
-// takes from the built-ins it takes here, so that a module that changes them later does not
-// change what the Host does.
-(function (now, enter, current, report, bytesOf, textOf) {
+// clearInterval, queueMicrotask and fetch. The Host runs this before the module, in the module's
+// context, gives it eight functions of its own and the number of requests fetch() may make in a
+// call, and keeps the functions it returns. Everything it takes from the built-ins it takes here,
+// so that a module that changes them later does not change what the Host does.
+(function (now, enter, current, report, bytesOf, textOf, copyOf, start, maxTotal) {
   "use strict";
   const { ArrayBuffer, Array, JSON, Math, Object, Reflect, RegExp, String, Symbol } = globalThis;
   const { Error, Number, Promise, TypeError, RangeError, SharedArrayBuffer } = globalThis;
@@ -23,6 +23,7 @@
   const charCodeAt = uncurry(String.prototype.charCodeAt);
   const slice = uncurry(String.prototype.slice);
   const toLowerCase = uncurry(String.prototype.toLowerCase);
+  const toUpperCase = uncurry(String.prototype.toUpperCase);
   const toWellFormed = uncurry(String.prototype.toWellFormed);
   const then = uncurry(Promise.prototype.then);
   // What queueMicrotask() chains to. `then` asks a promise for its constructor, so this one
@@ -66,24 +67,42 @@
 
   const byName = (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
 
+  // The headers that are for one connection, or frame a message on it: fetch() sends none of the
+  // module's, and shows none of a response's.
+  const connectionOnly = {
+    __proto__: null,
+    connection: true,
+    "keep-alive": true,
+    "proxy-connection": true,
+    te: true,
+    trailer: true,
+    "transfer-encoding": true,
+    upgrade: true,
+  };
+
   let incomingHeaders;
   let fieldsOf;
   let hasField;
   let addField;
+  let freezeHeaders;
 
   class Headers {
     // [name in lower case, value], in the order they were added.
     #fields = list();
     // What iteration reads: the fields by name, those of one name joined.
     #view = null;
-    #immutable = false;
+    // Why they cannot be changed, when they cannot.
+    #immutable = null;
 
     static {
       incomingHeaders = (record) => {
         const headers = new Headers();
         headers.#addRecord(record);
-        headers.#immutable = true;
+        headers.#immutable = "the headers of an incoming request cannot be changed";
         return headers;
+      };
+      freezeHeaders = (headers) => {
+        headers.#immutable = "the headers of a fetched response cannot be changed";
       };
       fieldsOf = (headers) => headers.#fields;
       hasField = (headers, name) => headers.#find(name) !== null;
@@ -158,9 +177,7 @@
     }
 
     #mutate() {
-      if (this.#immutable) {
-        throw new TypeError("the headers of an incoming request cannot be changed");
-      }
+      if (this.#immutable !== null) throw new TypeError(this.#immutable);
     }
 
     append(name, value) {
@@ -257,7 +274,26 @@
     return charCodeAt(text, 0) === 0xfeff ? slice(text, 1) : text;
   };
 
+  // What text() and arrayBuffer() give of the body of a Response: a string, the ArrayBuffer of a
+  // fetched response, or null for none. The bytes of a fetched response are handed out as they
+  // came, for the body is read once.
+  const textFrom = (content) =>
+    decoded(content === null || typeof content === "string" ? content : textOf(content));
+
+  const bufferFrom = (content) => {
+    if (content === null) return bytesOf("", false);
+    return typeof content === "string" ? bytesOf(content, false) : content;
+  };
+
   const incoming = { __proto__: null };
+
+  // What fetch() reads of a Request it is given. `bytesToSend` reads the body, for the one time
+  // it is read, and gives its bytes, or null for none.
+  let isRequest;
+  let urlOf;
+  let methodOf;
+  let requestHeadersOf;
+  let bytesToSend;
 
   class Request {
     #method;
@@ -269,6 +305,14 @@
     // Its bytes did not come: the text is all there is of a body that is not UTF-8.
     #lost;
     #used = false;
+
+    static {
+      isRequest = (value) => typeof value === "object" && value !== null && #method in value;
+      urlOf = (request) => request.#url;
+      methodOf = (request) => request.#method;
+      requestHeadersOf = (request) => request.#headers;
+      bytesToSend = (request) => (request.#content === null ? null : request.#buffer());
+    }
 
     constructor(key, input) {
       if (key !== incoming) throw new TypeError("new Request() is not supported yet");
@@ -353,14 +397,17 @@
     }
   };
 
-  const bodyText = (body) => {
+  const bodyText = (body, kind) => {
     if (body === undefined || body === null) return null;
     if (typeof body === "object") {
-      if (isView(body) || isBuffer(body, bufferLength) || isBuffer(body, sharedLength)) {
-        throw new TypeError("binary Response bodies are not supported yet");
+      if (isBuffer(body, sharedLength)) {
+        throw new TypeError(`a SharedArrayBuffer cannot be a ${kind} body`);
+      }
+      if (isView(body) || isBuffer(body, bufferLength)) {
+        throw new TypeError(`binary ${kind} bodies are not supported yet`);
       }
       if (body.getReader !== undefined || body[asyncIterator] !== undefined) {
-        throw new TypeError("streaming Response bodies are not supported yet");
+        throw new TypeError(`streaming ${kind} bodies are not supported yet`);
       }
     }
     return `${body}`;
@@ -384,29 +431,81 @@
   let isResponse;
   let statusOf;
   let headersOf;
+  let contentOf;
   let takeBody;
+  let fetched;
+  let arrived;
+  let broke;
+  let isArriving;
 
   class Response {
     #status;
     #statusText;
     #headers;
-    #text;
+    // The body: null for none, the text of one the module made, or the bytes of a fetched one.
+    #content;
     #used = false;
+    // For a response of fetch() whose body is on its way: the promise of it.
+    #arriving = null;
 
     static {
       isResponse = (value) => typeof value === "object" && value !== null && #status in value;
       statusOf = (response) => response.#status;
       headersOf = (response) => response.#headers;
-      // The body, for the one time it is read or sent.
+      contentOf = (response) => response.#content;
+      // Takes the body, for the one time it is read or sent: the Promise to wait for before
+      // reading it, or null when it is there. The Promise is settled with nothing, for an object
+      // a Promise is settled with is asked for its `then`, which the module can give it.
       takeBody = (response) => {
         if (response.#used) throw usedUp();
-        if (response.#text !== null) response.#used = true;
-        return response.#text;
+        const arriving = response.#arriving;
+        if (arriving !== null) {
+          if (arriving.error !== null) throw arriving.error;
+          response.#used = true;
+          return arriving.promise;
+        }
+        if (response.#content !== null) response.#used = true;
+        return null;
       };
+      // What fetch() resolves with, from the head of a response.
+      fetched = (status, statusText, pairs, bodiless) => {
+        const response = new Response();
+        response.#status = status;
+        response.#statusText = statusText;
+        const headers = new Headers();
+        for (let i = 0; i < pairs.length; i += 2) {
+          if (connectionOnly[pairs[i]] === undefined) addField(headers, pairs[i], pairs[i + 1]);
+        }
+        freezeHeaders(headers);
+        response.#headers = headers;
+        // Without a body there is nothing to wait for, and reading it uses nothing up.
+        if (bodiless) return response;
+        const arriving = { __proto__: null, promise: null, resolve: null, reject: null, error: null };
+        arriving.promise = new Promise((resolve, reject) => {
+          arriving.resolve = resolve;
+          arriving.reject = reject;
+        });
+        // The reads `await` this, which asks it for its constructor: it answers for itself, so
+        // that nothing a module changes makes a read go on before the body has come.
+        defineProperty(arriving.promise, "constructor", { __proto__: null, value: Promise });
+        response.#arriving = arriving;
+        return response;
+      };
+      arrived = (response, content) => {
+        const arriving = response.#arriving;
+        response.#arriving = null;
+        response.#content = content;
+        arriving.resolve();
+      };
+      broke = (response, error) => {
+        response.#arriving.error = error;
+        response.#arriving.reject(error);
+      };
+      isArriving = (response) => response.#arriving !== null && response.#arriving.error === null;
     }
 
     constructor(body, init) {
-      let text = bodyText(body);
+      let text = bodyText(body, "Response");
       let status = 200;
       let statusText = "";
       let headersInit;
@@ -436,7 +535,7 @@
       this.#status = status;
       this.#statusText = statusText;
       this.#headers = headers;
-      this.#text = text;
+      this.#content = text;
     }
 
     static json(data, init) {
@@ -449,7 +548,7 @@
       if (!hasField(response.#headers, "content-type")) {
         addField(response.#headers, "content-type", "application/json");
       }
-      response.#text = text;
+      response.#content = text;
       return response;
     }
 
@@ -470,19 +569,35 @@
     }
 
     get body() {
-      throw new TypeError("response.body is not supported yet (use text() or json())");
+      throw new TypeError("response.body is not supported yet (use arrayBuffer(), text() or json())");
     }
 
     get bodyUsed() {
       return this.#used;
     }
 
+    async arrayBuffer() {
+      const coming = takeBody(this);
+      if (coming !== null) await coming;
+      return bufferFrom(this.#content);
+    }
+
+    async bytes() {
+      const coming = takeBody(this);
+      if (coming !== null) await coming;
+      return new Uint8Array(bufferFrom(this.#content));
+    }
+
     async text() {
-      return decoded(takeBody(this));
+      const coming = takeBody(this);
+      if (coming !== null) await coming;
+      return textFrom(this.#content);
     }
 
     async json() {
-      return parse(decoded(takeBody(this)));
+      const coming = takeBody(this);
+      if (coming !== null) await coming;
+      return parse(textFrom(this.#content));
     }
   }
 
@@ -500,6 +615,7 @@
   // data V8 keeps with what is queued, so that `await`, `then`, a microtask and a timer's
   // callback go on in the call that queued them. A call's timers end with it. The module sees
   // none of the records.
+  // Both limits are workerd's.
   const maxTimeouts = 10000;
   const maxDelay = 3153600000000; // 100 years in milliseconds
   let lastTimeoutId = 0;
@@ -510,6 +626,17 @@
     timers = null; // made by its first setTimeout or setInterval
     done = false; // the call has its answer
     imported = false; // set by the Host: the call's code used import()
+    number; // the Host's number for the call
+    fetches = null; // by their number, the requests started without their whole response
+    active = 0; // those that have no response yet
+    queue = null; // made by its first fetch(): the requests in the order they were made
+    started = 0; // of those in the queue, the ones started, which it lets go of
+    answerBy; // by the Host's clock: from then on it gets no answer of its module's
+
+    constructor(number, answerBy) {
+      this.number = number;
+      this.answerBy = answerBy;
+    }
   }
 
   // A binary heap of timers, the earliest first, those due together in the order they were
@@ -689,22 +816,202 @@
   const close = (record) => {
     record.done = true;
     record.timers = null;
+    record.fetches = null;
+    record.queue = null;
     record.next = Infinity;
   };
 
-  const call = (fetch, receiver, input, env) => {
-    enter(new Record());
+  // fetch(), for http:// and https:// URLs with a body that is not a stream. `start` hands the
+  // request to the Host, which calls head(), body() or failed() in a later turn of the call.
+  // Six as in Workers. maxTotal is the config file's, by default 50 as on Workers' Free plan.
+  const maxActive = 6;
+  // What frames the message, or is for the connection, is not the module's to set. Nor is
+  // accept-encoding: fetch() does not decompress, so it always sends `identity`, for a peer may
+  // use any encoding for a request without the header.
+  const unsent = {
+    __proto__: null,
+    ...connectionOnly,
+    "accept-encoding": true,
+    "content-length": true,
+    expect: true,
+    host: true,
+  };
+  const knownMethod = /^(?:delete|get|head|options|post|put)$/i;
+  const refusedMethod = /^(?:connect|trace|track)$/i;
+
+  // Starts the requests that wait, the first made first, while fewer than maxActive are without a
+  // response, as Workers do. One that fails as it is started fails alone. Only a call that is not
+  // over is given one: close() lets go of the queue with the rest.
+  const advance = (record) => {
+    while (record.active < maxActive && record.started < record.queue.length) {
+      const next = record.queue[record.started];
+      record.queue[record.started] = null;
+      record.started += 1;
+      let id;
+      try {
+        id = start(record.number, next.method, next.url, next.pairs, next.body, record.answerBy);
+      } catch (error) {
+        next.reject(error);
+        continue;
+      }
+      record.active += 1;
+      if (record.fetches === null) record.fetches = { __proto__: null };
+      record.fetches[id] = {
+        __proto__: null,
+        method: next.method,
+        resolve: next.resolve,
+        reject: next.reject,
+        response: null,
+      };
+    }
+  };
+
+  const request = (input, init, resolve, reject) => {
+    const record = current();
+    if (record === undefined) throw new Error("fetch() is not allowed while the module loads");
+    // An answered call's request would never be answered.
+    if (record.done) return;
+    let method;
+    let headersInit;
+    let source;
+    // A Request given for the options is read as a Request, not property by property.
+    const whole = isRequest(init);
+    if (!whole && init !== undefined && init !== null) {
+      if (typeof init !== "object" && typeof init !== "function") {
+        throw new TypeError("the options of fetch() must be an object");
+      }
+      const keys = ownKeys(init);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (key === "method" || key === "headers" || key === "body") continue;
+        if (init[key] !== undefined) {
+          throw new TypeError(`fetch() does not support the option ${String(key)} yet`);
+        }
+      }
+      const given = init.method;
+      if (given !== undefined) method = `${given}`;
+      headersInit = init.headers;
+      source = init.body;
+    }
+    // What the options do not give comes from a Request: the one given for them, or else the one
+    // given for the URL.
+    const requested = isRequest(input);
+    const from = whole ? init : requested ? input : null;
+    if (from !== null) {
+      method ??= methodOf(from);
+      if (headersInit === undefined) headersInit = requestHeadersOf(from);
+      if (source === undefined) source = bytesToSend(from);
+    }
+    method ??= "GET";
+    // Bytes are copied now, as Fetch copies them: the module may write into them again.
+    const binary =
+      typeof source === "object" &&
+      source !== null &&
+      (isView(source) || isBuffer(source, bufferLength));
+    const body = binary ? copyOf(source) : bodyText(source, "request");
+    if (exec(token, method) === null || exec(refusedMethod, method) !== null) {
+      throw new TypeError(`fetch() does not take the method ${method}`);
+    }
+    if (exec(knownMethod, method) !== null) method = toUpperCase(method);
+    if (body !== null && (method === "GET" || method === "HEAD")) {
+      throw new TypeError(`a ${method} request cannot have a body`);
+    }
+    const headers = new Headers(headersInit);
+    // As Fetch does, a type is given to a string body only.
+    if (typeof body === "string" && !hasField(headers, "content-type")) {
+      addField(headers, "content-type", "text/plain;charset=UTF-8");
+    }
+    const fields = fieldsOf(headers);
+    const sent = list();
+    sent[0] = ["accept-encoding", "identity"];
+    for (let i = 0; i < fields.length; i++) {
+      if (unsent[fields[i][0]] === undefined) sent[sent.length] = fields[i];
+    }
+    sort(sent, byName);
+    const pairs = list();
+    for (let i = 0; i < sent.length; i++) {
+      pairs[pairs.length] = sent[i][0];
+      pairs[pairs.length] = sent[i][1];
+    }
+    // The last of the module's code this runs: what is queued does not change after it.
+    const url = `${requested ? urlOf(input) : input}`;
+    if (record.queue === null) record.queue = list();
+    const made = record.queue.length;
+    if (made >= maxTotal) {
+      throw new TypeError(`fetch() was called ${maxTotal} times in this call already`);
+    }
+    record.queue[made] = { __proto__: null, method, url, pairs, body, resolve, reject };
+    advance(record);
+  };
+
+  const fetching = {
+    fetch(input, init) {
+      return new Promise((resolve, reject) => {
+        request(input, init, resolve, reject);
+      });
+    },
+  };
+
+  const pending = (record, id) => record.fetches?.[id];
+
+  const head = (record, id, status, statusText, pairs) => {
+    const entry = pending(record, id);
+    if (entry === undefined) return;
+    record.active -= 1;
+    // A response to HEAD, or of one of these statuses, has no body: its head ends the request.
+    const bodiless = entry.method === "HEAD" || isNullBodyStatus(status);
+    entry.response = fetched(status, statusText, pairs, bodiless);
+    if (bodiless) delete record.fetches[id];
+    entry.resolve(entry.response);
+    advance(record);
+  };
+
+  const body = (record, id, bytes) => {
+    const entry = pending(record, id);
+    if (entry === undefined || entry.response === null) return;
+    delete record.fetches[id];
+    arrived(entry.response, bytes);
+  };
+
+  const failed = (record, id, message) => {
+    const entry = pending(record, id);
+    if (entry === undefined) return;
+    delete record.fetches[id];
+    const error = new TypeError(message);
+    if (entry.response === null) {
+      record.active -= 1;
+      entry.reject(error);
+      advance(record);
+    } else {
+      broke(entry.response, error);
+    }
+  };
+
+  const call = (number, answerBy, fetch, receiver, input, env) => {
+    enter(new Record(number, answerBy));
     return apply(fetch, receiver, [new Request(incoming, input), env, new ExecutionContext()]);
   };
 
-  // What the Host sends for a Response, in the shape `handle` returns; null for anything else.
-  // None of its objects inherits anything, so writing it as JSON runs none of the module's code.
+  // What the Host sends for a Response, in the shape `handle` returns; null for anything else,
+  // and false for a fetched response whose body has not come: the Host asks again in a later
+  // turn. None of its objects inherits anything, so writing it as JSON runs none of the module's
+  // code.
   const output = (record, response) => {
+    if (isResponse(response) && isArriving(response)) return false;
     close(record);
     if (!isResponse(response)) return null;
-    const body = takeBody(response);
+    // Nothing to wait for: the body of a fetched response has come.
+    takeBody(response);
+    let body = contentOf(response);
     if (body !== null && typeof body !== "string") {
-      throw new TypeError("a Response body must be a string");
+      // The bytes of a fetched response. The answer is text, so they go on only as they are.
+      body = textOf(body, true);
+      if (body === null) {
+        throw new TypeError(
+          "binary Response bodies are not supported yet (the body of this response of fetch() " +
+            "is not UTF-8)",
+        );
+      }
     }
     const fields = fieldsOf(headersOf(response));
     const headers = { __proto__: null };
@@ -731,6 +1038,7 @@
   const globals = [Headers, Request, Response];
   const functionNames = ownKeys(timing);
   for (let i = 0; i < functionNames.length; i++) globals[globals.length] = timing[functionNames[i]];
+  globals[globals.length] = fetching.fetch;
   for (let i = 0; i < globals.length; i++) {
     defineProperty(globalThis, globals[i].name, {
       value: globals[i],
@@ -738,5 +1046,5 @@
       configurable: true,
     });
   }
-  return { __proto__: null, call, output, fire };
+  return { __proto__: null, call, output, fire, head, body, failed };
 });

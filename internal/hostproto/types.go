@@ -185,6 +185,9 @@ type PrepareResult struct {
 }
 
 type InitializeResult struct {
+	// Fetch says the module may use fetch(): before its first Invoke, the Host
+	// needs the road to the Manager.
+	Fetch    bool   `json:"fetch,omitempty"`
 	WorkerID uint16 `json:"worker_id"`
 }
 

@@ -256,6 +256,10 @@ pub struct PrepareResult {
 #[derive(Serialize)]
 pub struct InitializeResult {
     pub worker_id: u16,
+    /// The module may use `fetch()`: before its first Invoke, the Host needs the road to the
+    /// Manager.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fetch: bool,
 }
 
 #[derive(Serialize)]

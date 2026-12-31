@@ -382,6 +382,7 @@ func (m *Manager) applyInitializeAnswerLocked(task *taskRecord, response hostpro
 		// A receipt held already (of its idle task) took the task's end; the
 		// Start does not publish (decideStartLocked).
 		task.WorkerID, task.WorkerAssigned = result.WorkerID, true
+		task.fetches = result.Fetch
 		end.initOK = true
 		task.UpdatedAt = time.Now().UTC()
 		m.taskChangedLocked(task)

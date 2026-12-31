@@ -154,7 +154,7 @@ func NewHostPool(config HostPoolConfig, processes Processes) (*Pool, error) {
 }
 
 func reservedHostArgument(value string) bool {
-	for _, name := range []string{"--control-socket", "--invoke-socket", "--managed-ready-fd", "--managed-listeners", "--worker-count", "--room-bytes", "--log-level"} {
+	for _, name := range []string{"--control-socket", "--invoke-socket", "--managed-ready-fd", "--managed-listeners", "--worker-count", "--room-bytes", "--fetch-limits", "--log-level"} {
 		if value == name || strings.HasPrefix(value, name+"=") {
 			return true
 		}
@@ -173,10 +173,20 @@ type GroupHost struct {
 	// the start refuses with ErrInvalidConfig: a dedicated Host never runs as
 	// root.
 	Pod *supervisor.DedicatedPod
-	// RoomBytes is the sizes of the Host's three rooms, which every Host is
-	// started with: the input of the calls, the answers and the connections that
-	// wait.
-	RoomBytes [3]uint64
+	// RoomBytes is the sizes of the Host's four rooms, which every Host is
+	// started with: the input of the calls, the answers, the connections that
+	// wait and fetch().
+	RoomBytes [4]uint64
+	// Fetch is what every Host is started with of fetch().
+	Fetch FetchLimits
+}
+
+// FetchLimits is what the config file says of fetch().
+type FetchLimits struct {
+	// ResponseBodyBytes is the most a response's body may have.
+	ResponseBodyBytes uint64
+	// RequestsPerCall is the most requests a call may make.
+	RequestsPerCall uint32
 }
 
 // workers is the Host's worker count: one for a Host that serves one sandbox
@@ -212,7 +222,7 @@ func (p *Pool) ReadyForGroup(ctx context.Context, sharingGroup string, host Grou
 	p.groups[sharingGroup] = startup
 	p.mu.Unlock()
 
-	p.startGroup(ctx, sharingGroup, startup, host.Pod, host.RoomBytes)
+	p.startGroup(ctx, sharingGroup, startup, host)
 	return startup.identity, startup.backend, startup.err
 }
 
@@ -225,7 +235,8 @@ func waitForHostStartup(ctx context.Context, startup *hostStartup) (supervisor.P
 	}
 }
 
-func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartup, dedicated *supervisor.DedicatedPod, rooms [3]uint64) {
+func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartup, host GroupHost) {
+	dedicated, rooms := host.Pod, host.RoomBytes
 	startupCtx, cancel := context.WithTimeout(ctx, p.config.StartupTimeout)
 	defer cancel()
 	startupDeadline, hasStartupDeadline := startupCtx.Deadline()
@@ -254,7 +265,8 @@ func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartu
 		"--invoke-socket", invokePath,
 		"--managed-ready-fd=3",
 		"--worker-count", strconv.Itoa(int(startup.workers)),
-		"--room-bytes", fmt.Sprintf("%d,%d,%d", rooms[0], rooms[1], rooms[2]),
+		"--room-bytes", fmt.Sprintf("%d,%d,%d,%d", rooms[0], rooms[1], rooms[2], rooms[3]),
+		"--fetch-limits", fmt.Sprintf("%d,%d", host.Fetch.ResponseBodyBytes, host.Fetch.RequestsPerCall),
 	)
 	if p.config.Diag.Debug() {
 		args = append(args, "--log-level", "debug")

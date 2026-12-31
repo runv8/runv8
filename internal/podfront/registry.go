@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"encoding/json"
@@ -15,6 +17,7 @@ import (
 	"github.com/runv8/runv8/internal/podcgroup"
 	"github.com/runv8/runv8/internal/rolerun"
 	"github.com/runv8/runv8/internal/supervisor"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -209,6 +212,34 @@ func (r *Registry) FrontSocket(sandboxID, runID string) *Socket {
 		return nil
 	}
 	return socket
+}
+
+// PodNetNS returns a new descriptor of the network namespace the sandbox's
+// Front listens in, taken from its listener: the Manager keeps none of its own
+// for a shared Pod. The caller closes it.
+func (r *Registry) PodNetNS(sandboxID string) (*os.File, error) {
+	r.mu.Lock()
+	listener := r.listeners[sandboxID]
+	r.mu.Unlock()
+	socket, ok := listener.(syscall.Conn)
+	if !ok {
+		return nil, fmt.Errorf("sandbox %q has no Front listener", sandboxID)
+	}
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	var namespace int
+	var failed error
+	if err := raw.Control(func(fd uintptr) {
+		namespace, failed = unix.IoctlRetInt(int(fd), unix.SIOCGSKNS)
+	}); err != nil {
+		return nil, err
+	}
+	if failed != nil {
+		return nil, fmt.Errorf("network namespace of the Front listener: %w", failed)
+	}
+	return os.NewFile(uintptr(namespace), "pod-netns"), nil
 }
 
 // SetHandlers installs, once and before the first Ensure, what is called of
