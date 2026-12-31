@@ -34,6 +34,7 @@ ExecStart=/usr/local/libexec/runv8/runv8-delegate-memory /sys/fs/cgroup/system.s
   --cgroup-driver=systemd \
   --cgroup-root=kubepods.slice \
   --policy-file=/run/runv8-ded/policy.json \
+  --config-file=/etc/runv8/config.json \
   --host-executable=/usr/local/bin/runv8-host \
   --dedicated-host-user=61001:61001 \
   --bundle-roots=${RUNV8_BUNDLE_ROOTS} \

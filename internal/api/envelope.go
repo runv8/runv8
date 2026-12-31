@@ -1,6 +1,10 @@
 package api
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/runv8/runv8/internal/bundle"
+)
 
 // ProtocolVersion is the only management API version accepted today. Version
 // 2 is the frame without lanes: a length and one envelope.
@@ -36,4 +40,7 @@ type RPCError struct {
 	Message string `json:"message,omitempty"`
 	Reason  string `json:"reason,omitempty"`
 	Stage   string `json:"stage,omitempty"`
+	// PodLimits are the numbers of a pod_limits_required refusal: the typed
+	// error the receiver gives for it.
+	PodLimits *bundle.PodLimitsRequired `json:"pod_limits,omitempty"`
 }

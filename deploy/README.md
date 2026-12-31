@@ -32,6 +32,8 @@ What `install.sh` installs (the executables in `bin/`, and what both layouts ins
 | `60-runv8-placement.conf` (written by `install.sh`: the identifier `RUNV8_DROP_INS` described above. In the default layout it also has what `runv8-placement.conf` says, `RUNV8_PLACEMENT=1`: the runtime's service starts the launcher, which with it takes a `runv8-shared` Pod through the placement Manager to a Gateway and a `runv8-dedicated` Pod to `runv8-dedicated.service`) | `/etc/systemd/system/k3s.service.d/` (with `--cri-o`: `crio.service.d/`) |
 | `runtimeclass.yaml` | RuntimeClass `runv8-shared` (the Pod may share a Host with other Pods, as far as the administrator's policy allows) and `runv8-dedicated` (a Host of the Pod's own). A bare `runv8` is not installed |
 
+It installs no `/etc/runv8/config.json`: see [Settings](#settings-etcrunv8configjson).
+
 What only the default (Gateway) layout installs (`--single-manager` removes these):
 
 | File | Where |
@@ -49,9 +51,9 @@ What the node gets once a Manager is running: for each parent slice that holds P
 
 `install.sh` first checks what it can and copies each new file next to its place. Only then does it stop the Managers, the Gateways and the Hosts of dedicated Pods. Once they have stopped, it moves the copies into place and removes the files that are no longer used (CRI-O's drop-in has an additional filesystem requirement: see [With CRI-O](#with-cri-o)). If one of the services does not stop, or systemd does not say that it has, `install.sh` replaces nothing and tries to restart the Managers that were running before; if one does not start, it says so. The placement Manager starts a Gateway when it next places a Pod there, and kubelet recreates the stopped containers according to each Pod's restart policy. If `install.sh` fails after the first file has been replaced and before systemd has read the new units, the services stay stopped, and it says so: fix what it reported and run it again. Once systemd has read them, `install.sh` tries to enable and start each Manager of the layout. It tries to start a Manager even if enabling it fails. If `/usr/local/bin/k3s` is an executable file, it also tries to apply the RuntimeClasses. If one of these steps fails, it still tries the others, but keeps the RuntimeClass `runv8` of an earlier version, then reports the failure and ends with an error. The new files stay in place, and the new Managers may already be running: fix what it reported and run it again. From the start of the service shutdown until it has tried to start the Managers, `install.sh` ignores Ctrl-C and the signals HUP, TERM and PIPE. After a `kill -9` or a power failure, run the installer again with the same files and options. It removes leftover copies subject to the checks below. The account, the directories and a first `policy.json` that it has made stay whatever happens afterwards. Its checks also make systemd read all unit files again (`systemctl daemon-reload`), even if it then refuses to install.
 
-After replacing the files on a node with SELinux, `install.sh` runs `restorecon` on the installed files, their directories and some of the directories above. That includes directories shared with other software, such as `/usr/local/bin`, `/usr/local/libexec`, `/etc/systemd/system`, `/var/lib/rancher` and `/var/lib/rancher/k3s` (with `--cri-o`, `/etc/crio`), but not other files in them. It also includes an existing `/etc/runv8/policy.json`. This can undo a label that was set for the time being, with `chcon` for example. File context rules set with `semanage fcontext` stay in effect.
+After replacing the files on a node with SELinux, `install.sh` runs `restorecon` on the installed files, their directories and some of the directories above. That includes directories shared with other software, such as `/usr/local/bin`, `/usr/local/libexec`, `/etc/systemd/system`, `/var/lib/rancher` and `/var/lib/rancher/k3s` (with `--cri-o`, `/etc/crio`), but not other files in them. It also includes an existing `/etc/runv8/policy.json` and `/etc/runv8/config.json`. This can undo a label that was set for the time being, with `chcon` for example. File context rules set with `semanage fcontext` stay in effect.
 
-Only one `install.sh` runs at a time on a node; a second one stops at once (that of 0.1.1 and earlier does not, so do not run one of those beside it). While it runs, nothing else may start a service of runv8 (neither you nor a monitor or timer that restarts services), update or restart the runtime, or change the policy, the drop-ins of these services, the files that `install.sh` replaces or removes, the file names it reserves (listed below), the mounts on the way to any of these, or the directory you install from. What starts while the files are replaced can be a mix of two versions, and a file that appears at one of these paths just after the installer has checked it can be replaced or removed. The installer checks file identities again after stopping the runv8 services. It does not recheck the contents of every file.
+Only one `install.sh` runs at a time on a node; a second one stops at once (that of 0.1.1 and earlier does not, so do not run one of those beside it). While it runs, nothing else may start a service of runv8 (neither you nor a monitor or timer that restarts services), update or restart the runtime, or change the policy, the config file, the drop-ins of these services, the files that `install.sh` replaces or removes, the file names it reserves (listed below), the mounts on the way to any of these, or the directory you install from. What starts while the files are replaced can be a mix of two versions, and a file that appears at one of these paths just after the installer has checked it can be replaced or removed. The installer checks file identities again after stopping the runv8 services. It does not recheck the contents of every file.
 
 runv8 reserves service names that begin with `runv8-gw@` or `runv8-app-`, followed by exactly 32 lowercase hexadecimal digits and `.service`. The installer stops every matching service loaded by systemd. Do not use these names for your own services.
 
@@ -70,7 +72,7 @@ The installer stops before it replaces any file if one of these conditions appli
 - A temporary copy is created with group or other permissions that its final mode does not have, which can happen when its directory has a default ACL. A user who opens the copy before its mode is set could keep it open after it has been installed. The group permissions can be the mask of the ACL, so the installer can refuse a copy even if no other user has those permissions.
 - Two of the directories where it writes or removes files, for either runtime, are the same directory, through a symbolic link for example: the drop-in directories of `runv8-manager.service`, `runv8-dedicated.service`, `runv8-gw@.service`, `k3s.service` and `crio.service`, those of containerd and CRI-O, `/etc/crio`, `/etc/runv8`, `/etc/systemd/system/multi-user.target.wants` and the directories of the units and the executables.
 - A checked path passes through an entry directly under `/run` whose name begins with `runv8`, or through a runtime directory of runv8 mounted elsewhere. This includes symbolic links that eventually lead outside it. A service of runv8 can remove what is there when it stops or starts. The checked paths are:
-  - the directories above, `/etc/runv8/policy.json`, `/usr/local/bin/k3s` and, with `--cri-o`, the executable that `crio.service` names;
+  - the directories above, `/etc/runv8/policy.json`, `/etc/runv8/config.json`, `/usr/local/bin/k3s` and, with `--cri-o`, the executable that `crio.service` names;
   - all entries matching `runv8-gw@*.service.d` in `/etc/systemd/system/`, and all non-hidden `*.conf` files in the matching directories and in the drop-in directories of the five units listed above;
   - all `.toml` files in the drop-in directory of containerd, and all entries in that of CRI-O and in its subdirectories, including hidden ones. The installer checks symbolic links within CRI-O's drop-in directory but does not recursively list the contents of directories reached through those links.
 
@@ -80,11 +82,11 @@ The installer stops before it replaces any file if one of these conditions appli
 - A checked path contains a dangling symbolic link. This includes links in parent directories of the files the installer manages. Fix or remove the link before installing. Otherwise, creating a directory during installation or service startup could make the link resolve to a file that the installer never checked.
 - A drop-in listed above or the drop-in directory of a Gateway instance has a newline in its name. The same rule applies to directories directly under `/run` whose names begin with `runv8`.
 - `install.sh` cannot look at a part of a checked path or list one of these drop-in directories, or a checked path leads through more than 40 symbolic links. A part that does not exist yet is not a reason to refuse.
-- The installer detects a change in the files or directories it recorded before stopping the runv8 services. It checks for missing paths, changes in device or inode, and changes to the list of drop-ins. It treats a file with a link count of zero as missing, even if the file is still accessible through a mount. The checks include the runtime executables. The installer also checks every reserved path as described above. Changes to a temporary copy's contents, permissions or other attributes can update its `ctime`. The installer checks whether any installation directory, `/usr/local/bin/k3s` or `/sys/fs/selinux/enforce` appeared or disappeared during shutdown, and whether `/usr/local/bin/k3s` became executable or stopped being so. It uses the presence of `/sys/fs/selinux/enforce` to decide whether to run `restorecon`. If it detects any of these changes, it stops before replacing any files and tries to restart the Managers that were running before. These checks can detect some cases in which a subdirectory of a runv8 runtime directory is mounted elsewhere.
+- The installer detects a change in the files or directories it recorded before stopping the runv8 services. It checks for missing paths, changes in device or inode, and changes to the list of drop-ins. It treats a file with a link count of zero as missing, even if the file is still accessible through a mount. The checks include the runtime executables. The installer also checks every reserved path as described above. Changes to a temporary copy's contents, permissions or other attributes can update its `ctime`. The installer checks whether any installation directory, `/etc/runv8/config.json`, `/usr/local/bin/k3s` or `/sys/fs/selinux/enforce` appeared or disappeared during shutdown, and whether `/usr/local/bin/k3s` became executable or stopped being so. It uses the presence of `/sys/fs/selinux/enforce` to decide whether to run `restorecon`. If it detects any of these changes, it stops before replacing any files and tries to restart the Managers that were running before. These checks can detect some cases in which a subdirectory of a runv8 runtime directory is mounted elsewhere.
 - For containerd: `/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs` or a directory above it is a symbolic link. runv8 follows no link on the way to the images, so no container could be created. To keep the data elsewhere, mount that storage at `/var/lib/rancher`, for example. (`install.sh` supports only the default data directory of k3s, `/var/lib/rancher/k3s`.)
 - The service of the runtime you install for (`k3s.service` or `crio.service`) already uses a different file named `60-runv8-placement.conf`, in another directory (`/run/systemd/system/crio.service.d/`, for example). The one that `install.sh` installs would hide it.
-- `/etc/runv8/policy.json` is, through a bind mount for example, the same file as `/run/runv8/policy.json` or `/run/runv8-ded/policy.json`, the copies that the services make of it when they start.
-- The path to `/etc/runv8/policy.json` passes through a symbolic link that the installer replaces or removes. The installer also stops if the policy itself is the same file as one it replaces or removes, for example through a bind mount or a hard link. The installer checks only the policy for these dependencies. Make sure your other symbolic links do not depend on files or links that the installer replaces or removes.
+- `/etc/runv8/policy.json` is, through a bind mount for example, the same file as `/run/runv8/policy.json` or `/run/runv8-ded/policy.json`, the copies that the services make of it when they start. The same applies to `/etc/runv8/config.json` and the `config.json` of those two directories.
+- The path to `/etc/runv8/policy.json` or `/etc/runv8/config.json` passes through a symbolic link that the installer replaces or removes. The installer also stops if one of these files is the same file as one it replaces or removes, for example through a bind mount or a hard link. The installer checks only these two files for these dependencies. Make sure your other symbolic links do not depend on files or links that the installer replaces or removes.
 
 Keep installation directories, configuration files, runtime executables and all paths leading to them outside runv8's runtime directories (`/run/runv8*`). This includes files referenced by your drop-ins, such as files specified by `EnvironmentFile=`. The installer does not check those files. This rule also applies to bind mounts of these directories and their contents. A runv8 service can delete files there when it stops, and a Manager can delete them when it starts, even after the installer has completed its checks.
 
@@ -124,7 +126,7 @@ When you install for containerd, `install.sh` also checks your `.conf` files the
 
 So `install.sh` can miss a wrong directory in these settings. A Manager may then fail to start during the installation. Even if the installation succeeds, a Gateway or a Pod may fail to start later. An empty `Environment=` in such a file also drops what the unit of runv8 sets, and `install.sh` does not check that you set it again. This check of `Environment=` lines reads drop-ins only in `/etc/systemd/system/`. When `install.sh` removes one of its own drop-ins there, a file of the same name in a directory of lower priority (`/run/systemd/system/` or that of a package) takes effect, and one that it installs for the units of runv8 hides such a file. So give your own drop-ins names that `install.sh` does not use, in every directory.
 
-Keep your own settings for runv8, k3s and CRI-O in separate drop-ins. `install.sh` replaces or removes the entire unit files and drop-ins it manages. It preserves an existing `/etc/runv8/policy.json`.
+Keep your own settings for runv8, k3s and CRI-O in separate drop-ins. `install.sh` replaces or removes the entire unit files and drop-ins it manages. It preserves an existing `/etc/runv8/policy.json` and `/etc/runv8/config.json`.
 
 CRI-O's drop-in must be on the same mount and device as `/etc/crio`: `install.sh` refuses a `/etc/crio/crio.conf.d` that is a mount or a Btrfs subvolume of its own. The filesystem must also support renaming a file between these two directories. Otherwise `mv` may copy the file, and an interruption can leave an incomplete drop-in. CRI-O reads every file in `/etc/crio/crio.conf.d`, so that directory must not be one that `install.sh` uses for anything else; it refuses one that is.
 
@@ -207,9 +209,9 @@ kubectl get --raw "/api/v1/nodes/NODE/proxy/stats/summary" >/dev/null
 
 ## A Host of the Pod's own (RuntimeClass `runv8-dedicated`)
 
-A Pod with `runtimeClassName: runv8-dedicated` is not put on a shared Host. It gets a dedicated Host that runs in the Pod's own cgroup (a transient systemd unit). The Host's CPU and memory limits are the Pod's `resources.limits`, and it cannot use swap. After LimitRange defaults are applied, a Pod whose `limits` lack CPU or memory, or whose memory limit is below 192 MiB (the Host's own 128 MiB plus the 64 MiB heap of one task), is refused when its sandbox starts, with the reason `pod_limits_required` (shown by `kubectl describe pod`). A dedicated Host runs as the non-root user given by `--dedicated-host-user` (UID:GID). Both layouts `install.sh` installs pass UID/GID 61001.
+A Pod with `runtimeClassName: runv8-dedicated` is not put on a shared Host. It gets a dedicated Host that runs in the Pod's own cgroup (a transient systemd unit). The Host's CPU and memory limits are the Pod's `resources.limits`, and it cannot use swap. After LimitRange defaults are applied, a Pod whose `limits` lack CPU or memory, or whose memory limit is below `host.overhead` plus `container.heap` (192 MiB with the default [settings](#settings-etcrunv8configjson): the Host's own 128 MiB plus the 64 MiB heap of one task), is refused when its sandbox starts, with the reason `pod_limits_required` (shown by `kubectl describe pod`). A dedicated Host runs as the non-root user given by `--dedicated-host-user` (UID:GID). Both layouts `install.sh` installs pass UID/GID 61001.
 
-A `runv8-shared` Pod is the opposite. With a CPU limit, a memory limit or both, it is refused when its sandbox starts, with the reason `pod_limits_declared` (in the `FailedCreatePodSandBox` event of `kubectl describe pod`), because a shared Host runs outside the Pod's cgroup and cannot enforce the Pod's limits. For both RuntimeClasses, runv8 checks the limits that the Pod has after LimitRange defaults are applied. So where a LimitRange supplies a CPU or memory limit, a `runv8-shared` Pod does not run, though kubelet keeps trying. In such a namespace use `runv8-dedicated`, with a CPU limit and a memory limit of at least 192 MiB.
+A `runv8-shared` Pod is the opposite. With a CPU limit, a memory limit or both, it is refused when its sandbox starts, with the reason `pod_limits_declared` (in the `FailedCreatePodSandBox` event of `kubectl describe pod`), because a shared Host runs outside the Pod's cgroup and cannot enforce the Pod's limits. For both RuntimeClasses, runv8 checks the limits that the Pod has after LimitRange defaults are applied. So where a LimitRange supplies a CPU or memory limit, a `runv8-shared` Pod does not run, though kubelet keeps trying. In such a namespace use `runv8-dedicated`, with a CPU limit and a memory limit of at least that amount.
 
 In the default (Gateway) layout, a dedicated Pod is not placed on a Gateway. It is handed directly to a Manager that serves only dedicated Pods (`runv8-dedicated.service`, `runv8-manager --dedicated`, `/run/runv8-ded`). The launcher learns the handler from the executable name (`containerd-shim-runv8-dedicated-v2`) and goes to this Manager's socket only when the runtime's service (k3s; with `--cri-o`, `crio`) has the runv8 drop-in (`RUNV8_PLACEMENT=1`). In the `--single-manager` layout, that one Manager also serves dedicated Pods. The record of dedicated Hosts (the journal) stays in the Manager's runtime directory (`/run/runv8-ded/dedicated`; with `--single-manager`, `/run/runv8/dedicated`), and a Manager that has started tries to end the dedicated Hosts of the previous start. It keeps the record of one that it cannot confirm has ended, and tries again. `install.sh` stops them all before it replaces the executables, also when you switch layouts. If the single Manager cannot open its journal, it says so in its log, serves shared Pods only and tries again about every 30 seconds. Until the journal opens, it refuses dedicated Pods with `handler_not_served` and does not end those Hosts; once it has opened, the Manager serves them and tries to end those Hosts, without a restart.
 
@@ -217,7 +219,7 @@ A switch of layouts leaves the records of dedicated Hosts in the directory of th
 
 ## The promise of a shared Host (RuntimeClass `runv8-shared`)
 
-Sharing is for code that can trust the other code it shares a Host with. When one Pod uses up the Host's memory, the whole Host goes down and all app containers that run on it end together. With the default restart policy, kubelet restarts all of them. If an app container exhausts the Host's memory while loading its module, each restart of that container can bring down the Host again. Other app containers sharing that Host may then stop repeatedly. Recovery time is not guaranteed. To limit the memory of each Pod, use a dedicated Pod (`runv8-dedicated`). The Manager counts 64 MiB towards the Host's memory limit for the heap of each app container, but a container can use more than that. The Host may raise the heap limit by up to 16 MiB to report an error, and part of the increase can stay in use by later calls. Making one large string can take much more for a while.
+Sharing is for code that can trust the other code it shares a Host with. When one Pod uses up the Host's memory, the whole Host goes down and all app containers that run on it end together. With the default restart policy, kubelet restarts all of them. If an app container exhausts the Host's memory while loading its module, each restart of that container can bring down the Host again. Other app containers sharing that Host may then stop repeatedly. Recovery time is not guaranteed. To limit the memory of each Pod, use a dedicated Pod (`runv8-dedicated`). The Manager counts `container.heap` (64 MiB by default) towards the Host's memory limit for the heap of each app container, but a container can use more than that. The Host may raise the heap limit by up to 16 MiB to report an error, and part of the increase can stay in use by later calls. Making one large string can take much more for a while.
 
 ## How Hosts are divided (`/etc/runv8/policy.json`)
 
@@ -245,6 +247,62 @@ sudo /usr/local/bin/runv8-manager --check-policy=/etc/runv8/policy.json && sudo 
 
 In both, with the default restart policy, kubelet recreates the containers of the Pods that were on the Manager or Gateway that was stopped.
 
+## Settings (`/etc/runv8/config.json`)
+
+The memory of Hosts and containers can be set in `/etc/runv8/config.json`. `install.sh` neither creates nor changes this file. Without it every value is the default, and only what it writes changes:
+
+```json
+{"version":1,"host":{"memory":"8Gi"},"container":{"heap":"128Mi"}}
+```
+
+The Managers that the units start read it when they start (`--config-file`). A Gateway reads no file of its own: when it starts, it reads the copy that the placement Manager, once it has checked the file, puts in `/run/runv8`.
+
+If a drop-in of your own replaces the `ExecStart=` of `runv8-manager.service` or `runv8-dedicated.service`, add `--config-file=/etc/runv8/config.json` to it, and run `sudo systemctl daemon-reload` before the restart. Without that argument the Manager does not read the file and does not say so: it runs with the defaults, and so do the Gateways of that placement Manager, even if `--check-config` accepts the file. Do not add it to `runv8-gw@.service`: a Gateway refuses it.
+
+- It is a regular file owned by root that neither its group nor others can write (a symbolic link may lead to it), at most 64 KiB, outside runv8's runtime directories (`/run/runv8*`).
+- `version` is required and is 1. A size is a whole number of bytes, or a string of a whole number with `Ki`, `Mi` or `Gi`.
+- An unknown key, a key written twice, `null`, an empty file and anything after the JSON value are refused, and so is a size of 0.
+
+| Key | Default | What it sets |
+|---|---|---|
+| `host.memory` | `16Gi` | The memory limit (`memory.max`) of each shared Host. A dedicated Host has the memory limit of its Pod instead |
+| `host.overhead` | `128Mi` | The memory counted for a Host itself, besides the heaps of its app containers |
+| `container.heap` | `64Mi` | The V8 heap limit of each app container, and the memory counted for it |
+| `host.rss_admission_limit` | `5Gi` | A Host takes no further app container while its resident memory is at or above this, or at or above `host.memory` less `container.heap` if that is lower (for a dedicated Host, the Pod's memory limit less `container.heap`). It may be larger than `host.memory` |
+
+Limits of the values:
+
+- `container.heap` is at least 2883584 bytes, because V8 cannot hold a heap to less. V8 is given it cut down to whole pages of 256 KiB.
+- `host.memory` is cut down to whole memory pages, as the kernel does, and must then hold `host.overhead` plus one `container.heap`. A shared Host takes at most as many app containers as fit this way, and never more than 512.
+- A dedicated Pod needs a memory limit of at least `host.overhead` plus `container.heap`, rounded up to whole pages: 192 MiB with the defaults.
+
+**Take care when you make `host.memory` or `host.overhead` smaller.** Only the heaps reserved for the containers and `host.overhead` are counted against a Host's memory. Modules, answers that are not sent yet and queued log records are not counted, and `host.overhead` is an estimate that nothing enforces. When a Host runs out of memory, all app containers on it end together.
+
+After you change the file, have the Manager check it before the restart:
+
+```sh
+sudo /usr/local/bin/runv8-manager --check-config=/etc/runv8/config.json && sudo systemctl restart runv8-manager
+```
+
+`--check-config` starts nothing. If the file passes, it lists the values then in force and where each is from; if not, it prints the reason and ends with 1. The file must be there: after you remove it to go back to the defaults, restart without the check. `install.sh` makes the same check of an existing file before it stops a service or replaces a file, and installs nothing if it does not pass.
+
+- Default (Gateway) layout: restarting `runv8-manager` publishes the new copy. A Gateway that is running keeps the values it started with until it ends, also for Pods placed on it later, and `runv8-dedicated` keeps its own until it is restarted. To apply the file to every Pod of the node (this stops their containers; with the default restart policy, kubelet recreates them):
+
+  ```sh
+  sudo systemctl stop runv8-manager
+  sudo systemctl stop 'runv8-gw@*.service'
+  sudo systemctl start runv8-manager
+  sudo systemctl restart runv8-dedicated
+  ```
+
+- `--single-manager` layout: the restart of `runv8-manager` above applies it, and stops every runv8 container of the node.
+
+A Manager whose file does not pass does not start (`manager.start` with `reason` `config_file`, and the reason in words in its journal). The copy in `/run/runv8` then stays as it was, and a Gateway that is running is not affected.
+
+To see which values a Manager or Gateway runs with, look at its `manager.ready` record: `config_sha256` is the SHA-256 of the file it judged (of `{"version":1}` where there is none), `config_changed` names the keys whose values are not the defaults (it is left out when all are), and `host_memory`, of a single Manager and of a Gateway, is the memory of each shared Host in bytes.
+
+`--host-memory-max-bytes=<bytes>` sets for the one Manager or Gateway that has it what `host.memory` sets. Write one of the two, or the same value in both: different values are refused. A file that passes only together with the argument is refused too, because others read it without the argument, so write the value in the file. A placement Manager takes no value but the default, 17179869184. `install.sh` checks the file without your arguments, so if you added this one to a unit, give it to `--check-config` as well (with `--placement` for the placement Manager).
+
 ## What usage looks like (`kubectl top`)
 The CPU and memory of the app container are the values of that Pod's isolate, and they come through containerd and kubelet (`crictl stats`, kubelet's `/stats/summary` and `/metrics/resource`). On a cluster with metrics-server installed, `kubectl top pod` (also with `--containers`) shows them. With CRI-O at its default socket, kubelet needs the feature gate described in [With CRI-O](#with-cri-o).
 - CPU: the total CPU time the Host's worker threads used while running that Pod's code (not elapsed time; time spent waiting while competing with other Pods for CPU is not counted)
@@ -268,7 +326,7 @@ printf 'kubelet-arg+:\n  - "max-pods=300"\n' | sudo tee /etc/rancher/k3s/config.
 sudo systemctl restart k3s
 ```
 
-The node's Pod CIDR is /24 by default, so Pod IPs run out at about 250. To place more than that, the cluster has to be created again. A shared Host has a limit of 512 tasks and a memory budget of 16 GiB. The Manager counts 128 MiB for the Host itself and 64 MiB for each app container's heap. This allows at most 254 app containers per Host, subject to the other admission checks.
+The node's Pod CIDR is /24 by default, so Pod IPs run out at about 250. To place more than that, the cluster has to be created again. A shared Host has a limit of 512 tasks and, with the default [settings](#settings-etcrunv8configjson), a memory budget of 16 GiB. The Manager then counts 128 MiB for the Host itself and 64 MiB for each app container's heap. This allows at most 254 app containers per Host, subject to the other admission checks.
 
 Leave room for replacing Pods. During a rolling update, a Deployment can have up to `maxSurge` Pods above its replica count (25% by default, rounded up), and Pods that are terminating can still hold resources, so the node can need room for more than `replicas + maxSurge`: under `max-pods`, among the Pod IPs and, with `group_by: node`, among the tasks of the shared Host. A lower `maxSurge` needs less extra room, but even `maxSurge: 0` (with `maxUnavailable: 1`) can overlap with Pods that are terminating.
 
@@ -308,10 +366,11 @@ A Manager that finds a contradiction in its own records, or cannot tell whether 
 
 The events alone do not identify a stuck Manager: a service that is starting or stopping refuses Pods too, and so does the placement Manager of the default layout when it cannot start or reach a Gateway (see the Gateways' `systemctl status` and journal). Behind a stuck Manager, the Pods it already serves answer 503 as well, and go on doing so. To find the service of such a Pod, take `info.pid` from `sudo /usr/local/bin/k3s crictl inspect <container id>` and run `systemctl status <PID>`.
 
-Before you stop or restart anything, have the Manager check the policy, and fix what it reports: with a policy that the Manager does not accept, a stopped service may not come back (see "Applying a change" under [How Hosts are divided](#how-hosts-are-divided-etcrunv8policyjson)).
+Before you stop or restart anything, have the Manager check the policy and, if there is one, the config file, and fix what it reports: with a file that the Manager does not accept, a stopped service may not come back (see "Applying a change" under [How Hosts are divided](#how-hosts-are-divided-etcrunv8policyjson), and [Settings](#settings-etcrunv8configjson)).
 
 ```sh
 sudo /usr/local/bin/runv8-manager --check-policy=/etc/runv8/policy.json
+sudo /usr/local/bin/runv8-manager --check-config=/etc/runv8/config.json   # if the file is there
 ```
 
 Then clear the service that is stuck. With the default restart policy, kubelet recreates the containers of the Pods it served:
@@ -340,13 +399,14 @@ A `group.blocked` record is narrower: it names a group of Pods whose new contain
 2. `sudo k3s kubectl delete runtimeclass runv8-shared runv8-dedicated` (also delete a `runv8` that an earlier version created, if there is one)
 3. `sudo systemctl disable --now runv8-manager` (in the default Gateway layout, follow it with `sudo systemctl disable --now runv8-dedicated` and `sudo systemctl stop 'runv8-gw@*.service'`)
 4. Stop the slices the Manager created (stopping removes them; ignore any that do not exist): `sudo systemctl stop kubepods-runv8.slice kubepods-burstable-runv8.slice kubepods-besteffort-runv8.slice`
-5. Remove the files `install.sh` installed (the tables above; keep a copy of `/etc/runv8/policy.json` if it is your own), then run `sudo systemctl daemon-reload` and `sudo systemctl restart k3s` (to remove the drop-ins from the running k3s).
+5. Remove the files `install.sh` installed (the tables above; keep a copy of `/etc/runv8/policy.json` if it is your own) and `/etc/runv8/config.json` if you wrote one, then run `sudo systemctl daemon-reload` and `sudo systemctl restart k3s` (to remove the drop-ins from the running k3s).
 
 With CRI-O, do the same. In step 5 remove the files of [With CRI-O](#with-cri-o) too, and restart CRI-O (`sudo systemctl restart crio`) instead of k3s.
 
 ## Known pitfalls
 
 - The Manager's diagnostics are in `journalctl -u runv8-manager`; in the default layout, those of the Manager of dedicated Pods are in `journalctl -u runv8-dedicated` and those of a Gateway in `journalctl -u 'runv8-gw@*'`.
+- The launcher itself refuses a `runv8-dedicated` Pod that lacks a CPU or a memory limit, but only the Manager judges whether the memory limit is large enough. So while the launcher cannot reach that Manager, a Pod whose memory limit is too small fails with `manager_unreachable`, not `pod_limits_required`.
 - Exit code 137 of an app container does not by itself mean that memory ran out: runv8 also ends a Pod's tasks with 137 when the Pod's HTTP entrance is lost. For that, look in the journal for this pair for the Pod's sandbox: `role.ended` (`role` `front`, `reason` `serve_failed`) and `task.end` (`reason` `front_lost`). A container whose end was already settled keeps its exit code. For one that was still being ended for another reason, by the TERM of a normal stop for example, the Manager may then raise that to a kill, which can come too late to matter: it can end with 137 or with the code of that reason (143, for example), and can have such a `task.end` in both cases. Records can be dropped under load (a `diag.dropped` record, or a `dropped` field in the next record, reports it), so not finding them does not rule it out.
 - For a running runv8 sandbox or container, the task PID that containerd reports (`info.pid` in the output of `crictl inspectp` for a sandbox and of `crictl inspect` for a container) is that of the Manager that serves the Pod (`runv8-manager`, a Gateway or `runv8-dedicated`), not of a process of the Pod. A signal sent to it goes to that Manager, so killing it ends every Pod it serves, and its namespaces are the node's, not the Pod's. Stop Pods through Kubernetes, and keep tools that signal or enter container PIDs away from runv8 Pods.
 - If a request to stop a sandbox runs out of time before the Pod's address has begun to close, the sandbox can still be shown as running, and removing it can fail until its end is confirmed. Stop it again through the container runtime before you remove it.

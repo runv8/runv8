@@ -45,6 +45,32 @@ const LOG_LINES_BURST: f64 = 128.0;
 const LOG_BYTES_PER_SEC: f64 = 64.0 * 1024.0;
 const LOG_BYTES_BURST: f64 = 32.0 * 1024.0;
 
+/// V8's page: `kRegularPageSize`, 1 << 18 on x86-64.
+const V8_PAGE_BYTES: usize = 256 * 1024;
+/// The least V8 gives the old generation: a page for each of its five growable paged spaces.
+const LEAST_OLD_BYTES: usize = 5 * V8_PAGE_BYTES;
+/// The least heap V8 holds an isolate to, 2883584 bytes: besides the old generation, a young
+/// generation of three semi-spaces of at least 512 KiB each.
+const LEAST_HEAP_BYTES: usize = 3 * (2 * V8_PAGE_BYTES) + LEAST_OLD_BYTES;
+
+/// The constraints of an isolate whose heap limit is at most `heap_bytes`, which is at least
+/// `LEAST_HEAP_BYTES`. V8's own division of a size between the generations rounds up and can
+/// end above it, so the generations are set here: three semi-spaces of a power of two, as V8
+/// keeps them, no larger than V8 would choose, and the old generation the rest. The size is
+/// first cut to whole V8 pages: V8 also reserves a code range of up to this size, and ends the
+/// process over one that is not whole pages.
+fn heap_constraints(heap_bytes: usize) -> v8::CreateParams {
+    let heap_bytes = heap_bytes - heap_bytes % V8_PAGE_BYTES;
+    let params = v8::Isolate::create_params().heap_limits(0, heap_bytes);
+    let young = params
+        .max_young_generation_size_in_bytes()
+        .min(heap_bytes - LEAST_OLD_BYTES);
+    let young = 3 * (1 << (young / 3).ilog2());
+    params
+        .set_max_young_generation_size_in_bytes(young)
+        .set_max_old_generation_size_in_bytes(heap_bytes - young)
+}
+
 /// A task's unspent allowance of console records.
 #[derive(Clone, Copy)]
 struct LogAllowance {
@@ -280,7 +306,7 @@ impl Worker {
         env: Option<HashMap<String, String>>,
     ) -> Result<(), EngineError> {
         self.check_thread()?;
-        if heap_bytes == 0 {
+        if heap_bytes < LEAST_HEAP_BYTES as u64 {
             return Err(EngineError::InvalidHeapSize);
         }
         if code_utf8.len() > crate::wire::MAX_CODE_BYTES {
@@ -1079,11 +1105,10 @@ impl IsolateSlot {
         diagnostics: Option<Arc<Emitter>>,
     ) -> Result<Self, EngineError> {
         let heap_bytes = usize::try_from(heap_bytes).map_err(|_| EngineError::InvalidHeapSize)?;
-        if heap_bytes == 0 {
+        if heap_bytes < LEAST_HEAP_BYTES {
             return Err(EngineError::InvalidHeapSize);
         }
-        let params = v8::Isolate::create_params().heap_limits(0, heap_bytes);
-        let mut isolate = v8::Isolate::new(params);
+        let mut isolate = v8::Isolate::new(heap_constraints(heap_bytes));
         keep_code_off_huge_pages(&isolate);
         // With no listener, V8 writes what it reports to standard output.
         isolate.add_message_listener(ignore_message);

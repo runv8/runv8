@@ -29,6 +29,7 @@ ExecStart=/usr/local/bin/runv8-manager --placement \
   --gateway-scope=group \
   --runtime-dir=/run/runv8 \
   --policy-file=/run/runv8/policy.json \
+  --config-file=/etc/runv8/config.json \
   --bundle-roots=${RUNV8_BUNDLE_ROOTS} \
   --crio-exits-dir=${RUNV8_CRIO_EXITS_DIR}
 StandardError=journal

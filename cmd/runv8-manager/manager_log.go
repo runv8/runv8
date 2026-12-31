@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -24,6 +26,21 @@ type managerLog struct {
 	// with it as its reason, never with the error's text.
 	stage          string
 	readyPublished bool
+	// What settings noted for the ready record: the SHA-256 of the content of
+	// the config file or of its copy, the values not at their defaults, and the
+	// memory of each shared Host, 0 where this Manager starts none.
+	configSHA256, configChanged string
+	hostMemory                  uint64
+}
+
+// settings notes what the Manager runs with, once that is settled: a Gateway's
+// comes from a copy that it reads only after its start record.
+func (l *managerLog) settings(options managerOptions) {
+	sum := sha256.Sum256(options.configContent)
+	l.configSHA256, l.configChanged = hex.EncodeToString(sum[:]), changedSettings(options)
+	if !options.placement && !options.dedicated {
+		l.hostMemory = options.hostMemoryMaxBytes
+	}
 }
 
 // open creates the writer. A refused --log option fails the start, and so does
@@ -83,7 +100,13 @@ func (l *managerLog) ready() {
 	l.readyPublished = true
 	r := diag.New(diag.LevelInfo, diag.EventManagerReady)
 	r.Op, r.Result = "ready", diag.ResultOK
-	r.Str(diag.FieldMode, "service")
+	r.Str(diag.FieldMode, "service").Str(diag.FieldConfigSHA256, l.configSHA256)
+	if l.configChanged != "" {
+		r.Str(diag.FieldConfigChanged, l.configChanged)
+	}
+	if l.hostMemory != 0 {
+		r.Int(diag.FieldHostMemory, int64(l.hostMemory))
+	}
 	l.writer.Emit(r)
 }
 
@@ -118,6 +141,10 @@ func (l *managerLog) startupFailed(err error) {
 	if errors.Is(err, errRuntimeDirTooLong) {
 		r.Int(diag.FieldLimit, int64(maxRuntimeDirBytes))
 	}
+	var tooSmall *manager.HostMemoryTooSmallError
+	if errors.As(err, &tooSmall) {
+		r.Int(diag.FieldLimit, int64(tooSmall.Least))
+	}
 	if l.stage == "supervisor_init" && errors.Is(err, supervisor.ErrCgroupProbeCreate) {
 		r.Str(diag.FieldStage, "write").Str(diag.FieldResource, "runtime_cgroup")
 	}
@@ -137,7 +164,9 @@ var managerSentinels = []diag.Sentinel{
 	{Err: errNoLongerSupported, Class: diag.ClassUnsupported},
 	{Err: errRuntimeDirTooLong, Class: diag.ClassInvalidConfig},
 	{Err: errReservedName, Class: diag.ClassInvalidConfig},
+	{Err: errPlacementHostMemory, Class: diag.ClassUnsupported},
 	{Err: errInvalidPolicy, Class: diag.ClassInvalidConfig},
+	{Err: errInvalidConfigFile, Class: diag.ClassInvalidConfig},
 	{Err: manager.ErrInvalidConfig, Class: diag.ClassInvalidConfig},
 }
 

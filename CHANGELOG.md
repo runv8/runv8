@@ -22,6 +22,15 @@ upgrade notes of such a version say what is known to have changed.
 
 ### Added
 
+- `/etc/runv8/config.json` sets the memory of a shared Host (`host.memory`), the memory counted for a
+  Host itself (`host.overhead`), the heap of a container (`container.heap`) and the resident memory
+  at which a Host takes no further container (`host.rss_admission_limit`). Without the file these
+  stay 16 GiB, 128 MiB, 64 MiB and 5 GiB. `runv8-manager --check-config=<file>` checks a file
+  without starting anything and lists the values then in force, `install.sh` checks an existing file
+  with it before it stops a service, and `manager.ready` names the keys whose values are not the defaults
+  (see `deploy/README.md`).
+- `--host-memory-max-bytes`, which took only 16 GiB, now takes other values too. A placement Manager
+  still takes only 16 GiB.
 - A module written the way Cloudflare Workers are, whose default export is an object with a
   `fetch(request, env, ctx)` method, runs as it is, with `Headers`, `Request` and `Response` for
   text bodies, and `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` and
@@ -110,6 +119,15 @@ upgrade notes of such a version say what is known to have changed.
   refused sooner than one that holds little: a request it has no room for gets HTTP 503, and an
   answer it has no room for is dropped and the request gets HTTP 502. The Manager reports such a
   request as `RESULT_TOO_LARGE`, even when its answer is under 1 MiB.
+- A Host that has just started takes much less memory, and is ready sooner: it no longer sets aside
+  room for a full queue of commands for each of its JavaScript threads when it starts. On an 8-CPU
+  x86_64 test machine, a Host with no Pods yet used this much resident memory: with 1 thread,
+  as a dedicated Host has, 9 MiB instead of 18 MiB; with 8, 9 MiB instead of 82 MiB; with 64,
+  10 MiB instead of 596 MiB. A busy thread also no longer collects an entry in that queue for each
+  request that gives up waiting for it, and a request is no longer refused with HTTP 503 because
+  that queue is full: it waits its turn, as long as its time allows.
+- When a `runv8-dedicated` Pod is refused because its memory limit is too small, the event that
+  `kubectl describe pod` shows now also says how much it needs (`memory_needed`, in bytes).
 
 ### Behavior changes
 
@@ -121,6 +139,30 @@ upgrade notes of such a version say what is known to have changed.
   start, for the start of an app container from the end of the time that start may take, and for
   the Manager's other calls to the Host from when they are sent. All app containers on the Host
   stop, as before.
+- The memory limit of a `runv8-dedicated` Pod is now cut down to whole pages, as the kernel does,
+  before the Manager checks whether an app container fits. With a limit that is not a whole number
+  of pages, a container that fitted by less than one page can now be refused.
+- runv8 now uses the names `config.json` and `.config.tmp` in runtime directories, for the copy of the
+  config file that a Manager puts there. The Manager now refuses a `--policy-file`, `--manager-socket`
+  or `--log` that has, in any directory, one of these two names, also in a directory that runv8 does
+  not use. In its runtime directory it also refuses a policy or a socket below such a name.
+
+### Upgrade notes
+
+- Before upgrading, move any file or directory of your own named `config.json` or `.config.tmp` out of
+  `/run/runv8`, `/run/runv8-ded` and the runtime directory of a Manager you start by hand: a Manager
+  replaces a file at the first name and removes one at the second, and a directory at either keeps it
+  from starting. If a `--policy-file`, `--manager-socket` or `--log` has one of these names, choose
+  another and update the option.
+- If a drop-in of your own replaces the `ExecStart=` of `runv8-manager.service` or
+  `runv8-dedicated.service`, add `--config-file=/etc/runv8/config.json` to it before you use the config
+  file. Without it the Manager starts, but it and its Gateways run with the defaults. Do not add it
+  for `runv8-gw@.service`: a Gateway refuses it.
+- To go back to 0.1.2, first take `--config-file`, and a `--host-memory-max-bytes` other than 16 GiB,
+  out of your own drop-ins, then run the `install.sh` of 0.1.2 with its own files and the same options
+  as before. Putting back only the executables is not enough: a Manager of 0.1.2 does not start with
+  the `--config-file` of the new units. 0.1.2 does not read `/etc/runv8/config.json`, so every value
+  is the default again.
 
 ## 0.1.2 - 2026-12-30
 

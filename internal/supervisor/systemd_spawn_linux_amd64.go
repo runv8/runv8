@@ -18,17 +18,15 @@ import (
 )
 
 // dedicatedResources maps the limits of a Pod onto what its Host's unit
-// enforces: the CPU quota over its period and MemoryMax. The memory limit is
-// cut down to whole pages, the one place that does it: the kernel keeps
-// memory.max in whole pages, so the journal, the unit's MemoryMax and what is
-// read back from the cgroup all carry the same value. A limit that is zero, or
-// less than a page, is refused.
+// enforces: the CPU quota over its period and MemoryMax. The memory limit comes
+// in whole pages, as the kernel keeps memory.max, so the journal, the unit's
+// MemoryMax and what is read back from the cgroup all carry the same value. A
+// limit that is zero, or a memory limit that is not in whole pages, is refused.
 func dedicatedResources(pod DedicatedPod) (quota, period, memory uint64, err error) {
-	memory = pod.MemoryBytes - pod.MemoryBytes%uint64(os.Getpagesize())
-	if pod.CPUQuotaMicros == 0 || pod.CPUPeriodMicros == 0 || memory == 0 {
+	if pod.CPUQuotaMicros == 0 || pod.CPUPeriodMicros == 0 || pod.MemoryBytes == 0 || pod.MemoryBytes%uint64(os.Getpagesize()) != 0 {
 		return 0, 0, 0, ErrInvalidConfig
 	}
-	return pod.CPUQuotaMicros, pod.CPUPeriodMicros, memory, nil
+	return pod.CPUQuotaMicros, pod.CPUPeriodMicros, pod.MemoryBytes, nil
 }
 
 // SpawnDedicated starts a dedicated Host: a transient unit placed in its Pod's

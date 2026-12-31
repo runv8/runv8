@@ -5,6 +5,8 @@ cmd/runv8-manager/args.go	runv8-manager.readPolicyFile	"defer unix.Close(runtime
 cmd/runv8-manager/args.go	runv8-manager.readPolicyFile	"defer unix.Close(parentFD)"
 cmd/runv8-manager/args.go	runv8-manager.readPolicyFile	"defer file.Close()"
 cmd/runv8-manager/args.go	runv8-manager.checkPolicyFile	"defer file.Close()"
+cmd/runv8-manager/config.go	runv8-manager.readConfigFile	"defer file.Close()"
+cmd/runv8-manager/config_copy.go	runv8-manager.readConfigCopy	"defer file.Close()"
 cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.(*managerControlSocketOwner).Reconcile	"defer owner.mu.Unlock()"
 cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.(*managerControlSocketOwner).Reconcile	"defer owner.writerLock.mu.Unlock()"
 cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.(*managerControlSocketOwner).Listen	"defer owner.mu.Unlock()"

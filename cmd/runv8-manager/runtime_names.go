@@ -26,6 +26,10 @@ const (
 	// prestartStagingName.
 	prestartPolicyName  = "policy.json"
 	prestartStagingName = ".policy.tmp"
+	// configCopyName is where a Manager publishes the copy of the config file it
+	// has judged, through configCopyStagingName.
+	configCopyName        = "config.json"
+	configCopyStagingName = ".config.tmp"
 	// installedPolicyPath is the policy the units' prestart copies.
 	installedPolicyPath = "/etc/runv8/policy.json"
 )
@@ -34,12 +38,16 @@ const (
 var prestartDirectories = []string{defaultRuntimeDir, api.DedicatedRuntimeDir}
 
 // configuredPaths are the configured and the installed paths that no Manager's
-// --log may be at, above or below: its own socket, CRI-O's exits directory and the
-// policy files, which are the installed one, what a unit's prestart puts in its
+// --log may be at, above or below: its own socket, CRI-O's exits directory, the
+// config files (the installed one and --config-file) and the policy files, which
+// are the installed one, what a unit's prestart puts in its
 // runtime directory and the file it stages that as, a Gateway's placement
 // Manager's, one beside the socket and the Manager's own.
 func configuredPaths(o managerOptions) []string {
-	files := []string{o.managerSocket, installedPolicyPath}
+	files := []string{o.managerSocket, installedPolicyPath, installedConfigPath}
+	if o.configFile != "" {
+		files = append(files, o.configFile)
+	}
 	if o.crioExitsDir != "" {
 		files = append(files, o.crioExitsDir)
 	}
@@ -89,6 +97,7 @@ var reservedRuntimeNames = []string{
 	"assignments",
 	"activation.sock",
 	criruntime.MarkerDirectory,
+	configCopyName, configCopyStagingName,
 }
 
 // clearedDirectories are the directories that a start empties of what an earlier

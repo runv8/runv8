@@ -232,8 +232,9 @@ type ProcessSupervisor interface {
 }
 
 type BudgetLimits struct {
-	CommonHostCostBytes        uint64
-	TaskReservationBytes       uint64
+	CommonHostCostBytes uint64
+	// TaskHeapLimitBytes is an app task's heap: what the Manager reserves for
+	// it on the Host and what its isolate is given.
 	TaskHeapLimitBytes         uint64
 	MaxTasksPerHost            uint16
 	RSSAdmissionThresholdBytes uint64

@@ -99,8 +99,7 @@ func NewHostPool(config HostPoolConfig, processes Processes) (*Pool, error) {
 		}
 		*configured = &user
 	}
-	if processes == nil || config.HostMemoryMaxBytes != supervisor.FixedHostMemoryMaxBytes ||
-		config.ManagerBootID == "" || !fsguard.ValidID(config.ManagerBootID) {
+	if processes == nil || config.ManagerBootID == "" || !fsguard.ValidID(config.ManagerBootID) {
 		return nil, api.ErrInvalidConfig
 	}
 	if config.RuntimeDir == "" || !filepath.IsAbs(config.RuntimeDir) || filepath.Clean(config.RuntimeDir) != config.RuntimeDir ||

@@ -129,9 +129,11 @@ const (
 	FieldCgroupInode
 	FieldBlocker
 	FieldHostHeld
-	// A Pod refused on its limits: the declared memory limit in bytes and the
-	// CPU limit as a quota per period, in microseconds.
+	// A Pod refused on its limits: the declared memory limit and, when that is
+	// too small, the least one the Manager takes, in bytes, and the CPU limit
+	// as a quota per period, in microseconds.
 	FieldMemoryLimit
+	FieldMemoryNeeded
 	FieldCPUQuota
 	FieldCPUPeriod
 	// The sandbox annotation that does not tell a Pod's limits.
@@ -140,6 +142,13 @@ const (
 	// cgroup file (the value goes in limit).
 	FieldSlice
 	FieldCgroupFile
+	// The memory of a shared Host in force, in bytes.
+	FieldHostMemory
+	// The settings a Manager runs with: the SHA-256, in hex, of the content of
+	// its config file or of the copy it read, and the keys of the values not at
+	// their defaults, comma separated.
+	FieldConfigSHA256
+	FieldConfigChanged
 	numFields
 )
 
@@ -148,12 +157,12 @@ var fieldKeys = [numFields]string{"", "count", "limit", "exit_code", "signal", "
 	"role", "class", "type", "option", "code", "log_level", "dest", "replayed", "call_kind", "write", "cause", "complete", "running", "source", "state", "target", "resource",
 	"lifetime_present", "abandoned", "retiring", "retirement_phase", "profile_refusal", "bytes", "matched",
 	"logs_delivered", "logs_dropped", "connection_failures", "goroutines", "outcome", "cgroup_device", "cgroup_inode",
-	"blocker", "host_held", "memory_limit", "cpu_quota", "cpu_period", "annotation", "slice", "cgroup_file"}
+	"blocker", "host_held", "memory_limit", "memory_needed", "cpu_quota", "cpu_period", "annotation", "slice", "cgroup_file", "host_memory", "config_sha256", "config_changed"}
 
 func (f Field) numeric() bool {
 	return f >= FieldCount && f <= FieldLen || f == FieldBytes ||
 		f >= FieldLogsDelivered && f <= FieldGoroutines || f >= FieldCgroupDevice && f <= FieldCgroupInode ||
-		f >= FieldMemoryLimit && f <= FieldCPUPeriod
+		f >= FieldMemoryLimit && f <= FieldCPUPeriod || f == FieldHostMemory
 }
 
 // Vocabularies of the value fields. A value outside its vocabulary is written
@@ -202,7 +211,7 @@ var fieldValues = map[Field]map[string]bool{
 		"--gateway", "--placement", "--gateway-scope", "--dedicated", "--dedicated-host-user",
 		"--cgroup-driver", "--cgroup-root", "--policy-file", "--host-executable", "--host-user",
 		"--host-memory-max-bytes", "--worker-count", "--log", "--log-format", "--bundle-roots", "--stdio-roots", "--rootfs-roots", "--crio-exits-dir",
-		"--dead-delete-timeout", "--abandoned-sandbox-after", "--host-startup-budget"),
+		"--dead-delete-timeout", "--abandoned-sandbox-after", "--host-startup-budget", "--config-file"),
 	FieldCode:     nil, // api codes, checked by validCode
 	FieldLevel:    set("DEBUG", "INFO"),
 	FieldDest:     set("stderr", "file"),
@@ -239,6 +248,16 @@ var (
 	profileFieldPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(\[[0-9]+\])*(\.[A-Za-z_][A-Za-z0-9_-]*(\[[0-9]+\])*)*( [A-Za-z_][A-Za-z0-9_.-]*)?$`)
 )
 
+// configKey is the form of a key inside an object of the config file, named with
+// the object's: in option, and in the list of config_changed.
+const configKey = `(host|container)\.[a-z][a-z0-9_]{0,63}`
+
+var (
+	configKeyPattern  = regexp.MustCompile(`^` + configKey + `$`)
+	configKeysPattern = regexp.MustCompile(`^` + configKey + `(,` + configKey + `)*$`)
+	sha256Pattern     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
 // ValidPolicyKey reports whether a policy file key has the form the Manager
 // names in a refusal's option field.
 func ValidPolicyKey(key string) bool {
@@ -259,11 +278,15 @@ func validValue(f Field, value string) bool {
 	case FieldType:
 		return typePattern.MatchString(value)
 	case FieldOption:
-		return fieldValues[f][value] || policyKeyPattern.MatchString(value)
+		return fieldValues[f][value] || policyKeyPattern.MatchString(value) || configKeyPattern.MatchString(value)
 	case FieldCode:
 		return codePattern.MatchString(value)
 	case FieldProfileRefusal:
 		return value == genericProfileRefusal || strings.HasSuffix(value, " refused") && validProfileField(strings.TrimSuffix(value, " refused"))
+	case FieldConfigSHA256:
+		return sha256Pattern.MatchString(value)
+	case FieldConfigChanged:
+		return configKeysPattern.MatchString(value)
 	}
 	return fieldValues[f][value]
 }
@@ -353,7 +376,8 @@ func (r *Record) Str(f Field, value string) *Record {
 	}
 	if !validValue(f, value) {
 		value = "invalid"
-	} else if f == FieldErrno || f == FieldType || f == FieldCode || f == FieldProfileRefusal || f == FieldOption {
+	} else if f == FieldErrno || f == FieldType || f == FieldCode || f == FieldProfileRefusal || f == FieldOption ||
+		f == FieldConfigSHA256 || f == FieldConfigChanged {
 		value = strings.Clone(value)
 	}
 	r.fields[r.nfields] = fieldValue{key: f, str: value}
@@ -382,8 +406,8 @@ func (r *Record) ProfileRefusal(field string) *Record {
 }
 
 // PodLimits names, for a Pod refused on its limits, the declared limits and
-// their values, or the annotation that does not tell and why. Any other error
-// adds nothing.
+// their values, with the least memory limit taken when its own is too small, or
+// the annotation that does not tell and why. Any other error adds nothing.
 func (r *Record) PodLimits(err error) *Record {
 	var declared bundle.PodLimitsDeclared
 	var required bundle.PodLimitsRequired
@@ -395,6 +419,9 @@ func (r *Record) PodLimits(err error) *Record {
 	case errors.As(err, &declared):
 		if declared.MemoryBytes > 0 {
 			r.Int(FieldMemoryLimit, declared.MemoryBytes)
+		}
+		if required.NeededBytes > 0 {
+			r.Int(FieldMemoryNeeded, int64(required.NeededBytes))
 		}
 		if declared.CPUQuota > 0 {
 			r.Int(FieldCPUQuota, declared.CPUQuota).Int(FieldCPUPeriod, declared.CPUPeriod)

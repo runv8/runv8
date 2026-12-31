@@ -37,7 +37,6 @@ import (
 )
 
 const (
-	appHeapBytes         = uint64(64 << 20)
 	defaultRuntimeDir    = "/run/runv8"
 	maxRPCContext        = 30 * time.Second
 	cleanupContextBudget = 5 * time.Second
@@ -1299,13 +1298,12 @@ func (s *Service) createTask(ctx context.Context, taskID string, transition *tas
 		TaskKind:     kind,
 		BundleDigest: loaded.Digest,
 		CodeUTF8:     string(loaded.Code()),
-		HeapBytes:    0,
-		Stdout:       stdout,
-		Stderr:       stderr,
-		Terminal:     false,
+		// HeapBytes stays 0: the heap of an app task is the Manager's.
+		Stdout:   stdout,
+		Stderr:   stderr,
+		Terminal: false,
 	}
 	if kind == api.TaskApp {
-		request.HeapBytes = appHeapBytes
 		request.Env = loaded.Environment()
 	}
 	callCtx, cancel := boundedContext(ctx, maxRPCContext)

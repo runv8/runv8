@@ -19,14 +19,11 @@ import (
 
 const (
 	ProcessRecordKind = "supervisor-process"
-	// FixedHostMemoryMaxBytes is every Host cgroup's memory.max, the only value
-	// accepted.
-	FixedHostMemoryMaxBytes = uint64(16 << 30)
-	MaxStartupTimeout       = 5 * time.Second
-	MaxCleanupTimeout       = 5 * time.Second
-	readyByte               = byte('R')
-	commitByte              = byte('C')
-	spawnIDLength           = 32 // 128-bit random value encoded as lowercase hex
+	MaxStartupTimeout = 5 * time.Second
+	MaxCleanupTimeout = 5 * time.Second
+	readyByte         = byte('R')
+	commitByte        = byte('C')
+	spawnIDLength     = 32 // 128-bit random value encoded as lowercase hex
 )
 
 var (
@@ -134,8 +131,8 @@ type ProcessConfig struct {
 // namespace (the namespace by its identity too), and the limits its cgroup
 // enforces. A dedicated Host needs all three limits: a Pod without a memory
 // limit or a CPU quota is not placed on one, so a zero is refused with
-// ErrInvalidConfig. The memory limit is cut down to a whole number of pages, the
-// value the kernel keeps; the caller decides what a swap limit allows.
+// ErrInvalidConfig. The memory limit is in whole pages, the value the kernel
+// keeps; the caller decides what a swap limit allows.
 type DedicatedPod struct {
 	Sandbox string
 	Task    hostproto.TaskKey

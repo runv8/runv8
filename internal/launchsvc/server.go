@@ -102,7 +102,12 @@ func WireError(err error) *api.RPCError {
 	if code == api.CodeInvalidArgument && message == "" {
 		message = formatProfileRefusal(err)
 	}
-	return &api.RPCError{Code: code, Message: message, Reason: reason, Stage: stage}
+	wire := &api.RPCError{Code: code, Message: message, Reason: reason, Stage: stage}
+	var required bundle.PodLimitsRequired
+	if reason == api.ReasonPodLimitsRequired && errors.As(err, &required) {
+		wire.PodLimits = &required
+	}
+	return wire
 }
 
 // ErrorCodeAndMessage classifies an error for the wire. The mapping is

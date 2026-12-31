@@ -939,9 +939,9 @@ func (m *Manager) logRPCInternal(d rpcDiag, lane api.CallKind, cause error) {
 }
 
 // logBootstrapRefusal records a bootstrap the Manager refused for a closed
-// reason (the Pod's cgroup): once, by the bootstrap that decided it, with the
-// fixed reason and stage and nothing of what the reason stands for. The
-// launcher records the same refusal as its own start's outcome.
+// reason (the Pod's cgroup or limits): once, by the bootstrap that decided it,
+// with the fixed reason and stage and nothing of what the reason stands for.
+// The launcher records the same refusal as its own start's outcome.
 func (m *Manager) logBootstrapRefusal(d rpcDiag, sandbox string, err error) {
 	reason, stage := api.RefusalOf(err)
 	if m == nil || reason == "" {

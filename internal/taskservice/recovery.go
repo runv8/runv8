@@ -183,9 +183,11 @@ func bootstrapLaunchWithin(ctx context.Context, timeout time.Duration, route lau
 		if loaded.SandboxID != parsed.taskID {
 			return result, launchError("bundle_invalid", errors.New("startup bundle sandbox annotation does not match containerd task ID"))
 		}
-		// A Pod is decided on its limits before the Manager is asked, so the
-		// refusal and its reason are this start's record, the CRI's error
-		// text. The Manager decides the same again at bootstrap.
+		// Whether a Pod declares the limits its handler takes is decided before
+		// the Manager is asked, so the refusal and its reason are this start's
+		// record, the CRI's error text. The Manager decides the same again at
+		// bootstrap, and it alone decides whether a dedicated Pod's memory
+		// limit is enough.
 		if err := loaded.PodLimits.RefusalFor(dedicated); err != nil {
 			result.TaskID, result.SandboxID = parsed.taskID, parsed.taskID
 			return result, podLimitsLaunchError(err)

@@ -64,8 +64,9 @@ type ownerCapability struct {
 	heldAll        func([]api.TaskKey) bool // TaskServiceIdentity.HeldAll; may be nil
 	pod            *podcgroup.Target
 	dedicated      bool
-	// limits are the Pod's declared limits (its sandbox's annotations); a
-	// dedicated Host runs with exactly these.
+	// limits are the Pod's declared limits (its sandbox's annotations), a
+	// dedicated Pod's memory limit cut down to whole pages
+	// (dedicatedPodLimits); a dedicated Host runs with exactly these.
 	limits  bundle.PodLimits
 	netns   *os.File
 	expired bool
@@ -414,21 +415,10 @@ func NewManagerWithStartupContext(parent context.Context, config Config, depende
 	if dependencies.GatewayAssignments != nil && config.Handlers != HandlersShared {
 		return nil, ErrInvalidConfig
 	}
-	if config.HostMemoryMaxBytes == 0 {
-		config.HostMemoryMaxBytes = supervisor.FixedHostMemoryMaxBytes
-	}
-	if config.HostMemoryMaxBytes != supervisor.FixedHostMemoryMaxBytes {
-		return nil, ErrInvalidConfig
-	}
-	// The budget's values are the command's (budgetLimits); none has a default here.
-	if config.Limits.CommonHostCostBytes == 0 || config.Limits.TaskReservationBytes == 0 ||
-		config.Limits.TaskHeapLimitBytes == 0 || config.Limits.MaxTasksPerHost == 0 ||
-		config.Limits.CommonHostCostBytes >= config.HostMemoryMaxBytes ||
-		config.Limits.TaskReservationBytes > config.HostMemoryMaxBytes-config.Limits.CommonHostCostBytes ||
-		config.Limits.TaskHeapLimitBytes > config.Limits.TaskReservationBytes ||
-		config.Limits.RSSAdmissionThresholdBytes == 0 ||
-		config.Limits.RSSAdmissionThresholdBytes > config.HostMemoryMaxBytes {
-		return nil, ErrInvalidConfig
+	// The Host memory and the budget's values are the command's; none has a
+	// default here.
+	if err := CheckHostMemory(config.HostMemoryMaxBytes, config.Limits); err != nil {
+		return nil, err
 	}
 	if config.DeadDeleteTimeout == 0 {
 		config.DeadDeleteTimeout = maxDeadDeleteTimeout

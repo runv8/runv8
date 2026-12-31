@@ -67,30 +67,25 @@ func (l PodLimits) Refusal() error {
 	return nil
 }
 
-// The fixed budget of a Host's memory: its own cost, and the heap of one task
-// (every task has this heap). The Manager's limits are these values.
-const (
-	HostCostBytes = 128 << 20
-	TaskHeapBytes = 64 << 20
-	// DedicatedMemoryFloorBytes is the least memory limit a dedicated Pod can
-	// run with: below it the Host and one task do not fit. The launcher and
-	// every Manager refuse by this one number.
-	DedicatedMemoryFloorBytes = HostCostBytes + TaskHeapBytes
-)
-
 // PodLimitsRequired refuses a Pod placed on a dedicated Host that does not
-// declare both a memory limit and a CPU limit, or whose memory limit is below
-// DedicatedMemoryFloorBytes: the Host runs in the Pod's own cgroup with exactly
-// those limits, so a Pod without them (or with too little memory to hold the
-// Host and one task) has nothing to give it. The numbers are the ones the Pod
-// declared (zero is none).
+// declare both a memory limit and a CPU limit, or whose memory limit is too
+// small for the Manager that takes it: the Host runs in the Pod's own cgroup
+// with those limits, so a Pod without them (or with too little memory to hold
+// the Host and one task) has nothing to give it. It crosses the management API
+// as it is.
 type PodLimitsRequired struct {
-	MemoryBytes, CPUQuota, CPUPeriod int64
+	// The limits the Pod declared (zero is none).
+	MemoryBytes int64 `json:"memory_bytes"`
+	CPUQuota    int64 `json:"cpu_quota"`
+	CPUPeriod   int64 `json:"cpu_period"`
+	// NeededBytes is the least memory limit the Manager takes; zero in a
+	// refusal for a limit that is not declared.
+	NeededBytes uint64 `json:"needed_bytes"`
 }
 
 func (e PodLimitsRequired) Error() string {
 	if e.MemoryBytes > 0 && e.CPUQuota > 0 && e.CPUPeriod > 0 {
-		return fmt.Sprintf("Pod's memory limit of %d bytes is below the %d bytes a dedicated Host needs", e.MemoryBytes, int64(DedicatedMemoryFloorBytes))
+		return fmt.Sprintf("Pod's memory limit of %d bytes is below the %d bytes a dedicated Host needs", e.MemoryBytes, e.NeededBytes)
 	}
 	return fmt.Sprintf("Pod must declare both a memory limit and a CPU limit to run on a dedicated Host (declared: memory %d bytes, CPU %d us per %d us)", e.MemoryBytes, e.CPUQuota, e.CPUPeriod)
 }
@@ -99,9 +94,9 @@ func (e PodLimitsRequired) Unwrap() error { return ErrUnsupportedProfile }
 
 // RefusalFor is Refusal for a Pod on a shared Host and, for a dedicated Host,
 // the opposite rule: a Pod that does not tell its limits is refused as
-// unknown, one that declares no memory limit or no CPU limit is refused with
-// PodLimitsRequired, and so is one whose memory limit is below
-// DedicatedMemoryFloorBytes.
+// unknown, and one that declares no memory limit or no CPU limit is refused
+// with PodLimitsRequired. How much memory a dedicated Pod needs is the
+// Manager's to decide.
 func (l PodLimits) RefusalFor(dedicated bool) error {
 	if !dedicated {
 		return l.Refusal()
@@ -109,7 +104,7 @@ func (l PodLimits) RefusalFor(dedicated bool) error {
 	if l.Unknown != nil {
 		return *l.Unknown
 	}
-	if l.MemoryBytes <= 0 || l.CPUQuota <= 0 || l.CPUPeriod <= 0 || l.MemoryBytes < DedicatedMemoryFloorBytes {
+	if l.MemoryBytes <= 0 || l.CPUQuota <= 0 || l.CPUPeriod <= 0 {
 		return PodLimitsRequired{MemoryBytes: l.MemoryBytes, CPUQuota: l.CPUQuota, CPUPeriod: l.CPUPeriod}
 	}
 	return nil

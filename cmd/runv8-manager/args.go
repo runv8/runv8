@@ -25,9 +25,14 @@ import (
 
 const (
 	defaultRuntimeDir = "/run/runv8"
-	// fixedRSSAdmissionThresholdBytes is the fixed RSS admission threshold: 5 GiB.
-	fixedRSSAdmissionThresholdBytes = uint64(5 << 30)
-	maxPolicyBytes                  = 64 << 10
+	// The defaults of the values a config file sets: the memory of a shared Host,
+	// what a Host takes besides its containers' heaps, the heap of a container and
+	// the RSS of a Host at which no further container is admitted.
+	defaultHostMemoryMaxBytes         = uint64(16 << 30)
+	defaultHostOverheadBytes          = uint64(128 << 20)
+	defaultContainerHeapBytes         = uint64(64 << 20)
+	defaultRSSAdmissionThresholdBytes = uint64(5 << 30)
+	maxPolicyBytes                    = 64 << 10
 )
 
 type managerOptions struct {
@@ -66,7 +71,6 @@ type managerOptions struct {
 	deadDeleteTimeout     time.Duration
 	abandonedSandboxAfter time.Duration
 	hostStartupBudget     time.Duration
-	hostMemoryMaxBytes    uint64
 	workerCount           uint16
 	managerReady          bool
 	placement             bool
@@ -75,7 +79,18 @@ type managerOptions struct {
 	// --log=<path>, --log-format=json.
 	debug   bool
 	logPath string
-	// rssAdmissionThresholdBytes is the fixed RSS admission threshold, 5 GiB.
+	// configFile is --config-file, "" without it.
+	configFile string
+	// configContent is the content of the config file, or of its copy, that the
+	// values in force were judged from. settleSettings puts it in.
+	configContent []byte
+	// hostMemoryArg is --host-memory-max-bytes as written, nil without it.
+	hostMemoryArg *uint64
+	// The values a config file sets. applySettings puts in the ones in force;
+	// before it they are the defaults.
+	hostMemoryMaxBytes         uint64
+	hostOverheadBytes          uint64
+	containerHeapBytes         uint64
 	rssAdmissionThresholdBytes uint64
 }
 
@@ -90,6 +105,43 @@ var errRuntimeDirTooLong = errors.New("too long for the task service socket of a
 
 // errReservedName marks a configured path at a name that is written over.
 var errReservedName = errors.New("a name runv8 itself uses")
+
+// errPlacementHostMemory refuses a placement Manager a --host-memory-max-bytes
+// other than the default.
+var errPlacementHostMemory = errors.New("a placement Manager takes only the default: it starts no Host and hands a Gateway no Host memory")
+
+// parseHostMemory reads the value of --host-memory-max-bytes. It refuses a
+// placement Manager any but the default: that is about the argument alone, not
+// what a config file says.
+func parseHostMemory(value string, placement bool) (uint64, error) {
+	parsed, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, &managerOptionError{option: "--host-memory-max-bytes", cause: fmt.Errorf("--host-memory-max-bytes must be a number of bytes: %w: %w", manager.ErrInvalidConfig, err)}
+	}
+	// Judged on the number as written, before it is cut to whole pages.
+	if placement && parsed != defaultHostMemoryMaxBytes {
+		return 0, &managerOptionError{option: "--host-memory-max-bytes", cause: fmt.Errorf("--host-memory-max-bytes: %w", errPlacementHostMemory)}
+	}
+	return parsed, nil
+}
+
+// defaultManagerOptions are the options of a command line that says nothing.
+func defaultManagerOptions() managerOptions {
+	return managerOptions{
+		runtimeDir:                 defaultRuntimeDir,
+		cgroupDriver:               "systemd",
+		gatewayScope:               "node",
+		cgroupRoot:                 "kubepods.slice",
+		hostMemoryMaxBytes:         defaultHostMemoryMaxBytes,
+		hostOverheadBytes:          defaultHostOverheadBytes,
+		containerHeapBytes:         defaultContainerHeapBytes,
+		rssAdmissionThresholdBytes: defaultRSSAdmissionThresholdBytes,
+		workerCount:                defaultWorkerCount(),
+		deadDeleteTimeout:          4 * time.Second,
+		abandonedSandboxAfter:      time.Hour,
+		hostStartupBudget:          supervisor.MaxStartupTimeout,
+	}
+}
 
 // maxRuntimeDirBytes is the longest --runtime-dir under which the task service
 // socket of a sandbox whose ID has 64 characters fits in a socket address. The
@@ -113,18 +165,7 @@ func refusedManagerOption(option string, cause error) (managerOptions, error) {
 }
 
 func parseArgs(args []string) (managerOptions, error) {
-	options := managerOptions{
-		runtimeDir:                 defaultRuntimeDir,
-		cgroupDriver:               "systemd",
-		gatewayScope:               "node",
-		cgroupRoot:                 "kubepods.slice",
-		hostMemoryMaxBytes:         supervisor.FixedHostMemoryMaxBytes,
-		workerCount:                defaultWorkerCount(),
-		deadDeleteTimeout:          4 * time.Second,
-		abandonedSandboxAfter:      time.Hour,
-		hostStartupBudget:          supervisor.MaxStartupTimeout,
-		rssAdmissionThresholdBytes: fixedRSSAdmissionThresholdBytes,
-	}
+	options := defaultManagerOptions()
 	values := make(map[string]string)
 	seen := make(map[string]bool)
 	for index := 0; index < len(args); index++ {
@@ -223,6 +264,10 @@ func parseArgs(args []string) (managerOptions, error) {
 		// A Gateway decides nothing: the placement Manager hands it the group of each Pod.
 		return refusedManagerOption("--policy-file", errors.New("a Gateway reads no policy"))
 	}
+	if _, ok := values["config-file"]; ok && options.gateway {
+		// What a Gateway runs with is what its placement Manager has judged.
+		return refusedManagerOption("--config-file", errors.New("a Gateway reads no config file: it reads the copy that its placement Manager publishes"))
+	}
 	if options.dedicated && values["dedicated-host-user"] == "" {
 		return refusedManagerOption("--dedicated-host-user", errors.New("--dedicated requires --dedicated-host-user"))
 	}
@@ -246,11 +291,17 @@ func parseArgs(args []string) (managerOptions, error) {
 		}
 	}
 	if value, ok := values["host-memory-max-bytes"]; ok {
-		parsed, err := strconv.ParseUint(value, 10, 64)
-		if err != nil || parsed != supervisor.FixedHostMemoryMaxBytes {
-			return refusedManagerOption("--host-memory-max-bytes", fmt.Errorf("--host-memory-max-bytes supports only %d", supervisor.FixedHostMemoryMaxBytes))
+		parsed, err := parseHostMemory(value, options.placement)
+		if err != nil {
+			return managerOptions{}, err
 		}
-		options.hostMemoryMaxBytes = parsed
+		options.hostMemoryArg = &parsed
+	}
+	if value, ok := values["config-file"]; ok {
+		if !validManagerOptionPath(value) {
+			return refusedManagerOption("--config-file", errors.New("--config-file must be a clean absolute path"))
+		}
+		options.configFile = value
 	}
 	for _, user := range []struct {
 		name   string
@@ -336,7 +387,7 @@ func parseArgs(args []string) (managerOptions, error) {
 	}
 	for name := range values {
 		switch name {
-		case "gateway-scope", "runtime-dir", "manager-socket", "supervisor-cgroup-subtree", "cgroup-driver", "cgroup-root", "policy-file", "host-executable", "host-user", "dedicated-host-user", "host-memory-max-bytes", "worker-count", "log", "log-format", "bundle-roots", "stdio-roots", "rootfs-roots", "crio-exits-dir", "dead-delete-timeout", "abandoned-sandbox-after", "host-startup-budget":
+		case "gateway-scope", "runtime-dir", "manager-socket", "supervisor-cgroup-subtree", "cgroup-driver", "cgroup-root", "policy-file", "host-executable", "host-user", "dedicated-host-user", "host-memory-max-bytes", "worker-count", "log", "log-format", "bundle-roots", "stdio-roots", "rootfs-roots", "crio-exits-dir", "dead-delete-timeout", "abandoned-sandbox-after", "host-startup-budget", "config-file":
 		default:
 			return refusedManagerOption("--"+name, fmt.Errorf("unknown option --%s", name))
 		}
@@ -511,48 +562,35 @@ func parsePolicy(data []byte) (managerPolicy, error) {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	if err := expectJSONDelimiter(decoder, '{'); err != nil {
-		return refuse("", err)
-	}
-	fields := make(map[string]bool, 2)
 	var versionOne bool
 	var groupBy string
-	for decoder.More() {
-		keyToken, err := decoder.Token()
-		if err != nil {
-			return refuse("", fmt.Errorf("read policy key: %w", err))
-		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return refuse("", errors.New("malformed policy key"))
-		}
-		if fields[key] {
-			return refuseKey(key, fmt.Errorf("duplicate key %q", key))
-		}
-		fields[key] = true
+	err := readJSONObject(decoder, func(key string) error {
 		switch key {
 		case "version":
-			value, err := decoder.Token()
-			number, isNumber := value.(json.Number)
-			if err != nil || !isNumber || number.String() != "1" {
-				return refuse(key, errors.New("version must be integer 1"))
+			if err := readVersion(decoder); err != nil {
+				return err
 			}
 			versionOne = true
 		case "group_by":
 			value, err := decoder.Token()
 			text, isString := value.(string)
 			if err != nil || !isString {
-				return refuse(key, errors.New("group_by must be a string"))
+				return errors.New("group_by must be a string")
 			}
 			if !manager.ValidGroupBy(text) {
-				return refuse(key, fmt.Errorf("unknown group_by %q", text))
+				return fmt.Errorf("unknown group_by %q", text)
 			}
 			groupBy = text
 		default:
-			return refuseKey(key, fmt.Errorf("unknown key %q", key))
+			return fmt.Errorf("unknown key %q", key)
 		}
+		return nil
+	})
+	var atKey *jsonKeyError
+	if errors.As(err, &atKey) {
+		return refuseKey(atKey.key, atKey.cause)
 	}
-	if err := expectJSONDelimiter(decoder, '}'); err != nil {
+	if err != nil {
 		return refuse("", err)
 	}
 	if !versionOne {
@@ -562,6 +600,53 @@ func parsePolicy(data []byte) (managerPolicy, error) {
 		return refuse("", errors.New("trailing data after the policy"))
 	}
 	return managerPolicy{groupBy: groupBy}, nil
+}
+
+// jsonKeyError is a refusal about one key of an object.
+type jsonKeyError struct {
+	key   string
+	cause error
+}
+
+func (e *jsonKeyError) Error() string { return e.cause.Error() }
+func (e *jsonKeyError) Unwrap() error { return e.cause }
+
+// readJSONObject reads the object that comes next in decoder and calls field for
+// each of its keys, which reads the key's value. A key written twice is refused.
+// A refusal about a key is a *jsonKeyError.
+func readJSONObject(decoder *json.Decoder, field func(key string) error) error {
+	if err := expectJSONDelimiter(decoder, '{'); err != nil {
+		return err
+	}
+	seen := make(map[string]bool)
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return fmt.Errorf("read key: %w", err)
+		}
+		key, ok := token.(string)
+		if !ok {
+			return errors.New("malformed key")
+		}
+		if seen[key] {
+			return &jsonKeyError{key: key, cause: fmt.Errorf("duplicate key %q", key)}
+		}
+		seen[key] = true
+		if err := field(key); err != nil {
+			return &jsonKeyError{key: key, cause: err}
+		}
+	}
+	return expectJSONDelimiter(decoder, '}')
+}
+
+// readVersion reads the value of "version", which is 1 in every file.
+func readVersion(decoder *json.Decoder) error {
+	value, err := decoder.Token()
+	number, isNumber := value.(json.Number)
+	if err != nil || !isNumber || number.String() != "1" {
+		return errors.New("version must be integer 1")
+	}
+	return nil
 }
 
 func expectJSONDelimiter(decoder *json.Decoder, want json.Delim) error {
