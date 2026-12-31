@@ -28,13 +28,14 @@ func startPublished(task *taskRecord) bool {
 }
 
 // shownState is the state a caller is shown for task (State, and the
-// task service's status, which reads STOPPING and FENCING as running). An
-// app task whose Start has not published is never shown running: while a
-// failed or interrupted Start's end completes it stays as it was before the
-// Start (STARTING once an Initialize was written, else CREATED), until its
-// exit makes it STOPPED. The record's own state is not changed.
+// task service's status, which reads STOPPING and FENCING as running). A
+// task whose Start has not published is never shown running: while its end
+// completes (a failed or interrupted Start, or the Delete or fence of an
+// unstarted infra task) it stays as it was before the Start (STARTING once an
+// Initialize was written, else CREATED), until its exit makes it STOPPED. The
+// record's own state is not changed.
 func shownState(task *taskRecord) State {
-	if task.Kind != TaskApp || startPublished(task) {
+	if startPublished(task) {
 		return task.State
 	}
 	switch task.State {

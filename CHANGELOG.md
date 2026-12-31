@@ -43,6 +43,17 @@ upgrade notes of such a version say what is known to have changed.
 
 ### Fixed
 
+- A Manager that was itself held up, on a busy node for example, no longer ends a Host, with all its
+  containers, for an answer that had already reached the Manager, or for a request that the Host can
+  still take. A request that takes more than a second to write no longer ends the Host while the
+  Host keeps making room for more of it. Before, such a Host could be ended.
+- CRI-O can remove the directory of a container without asking runv8 to delete the container, for
+  example when it starts again after a crash. runv8 now looks for this about every 10 seconds. It
+  deletes by itself a container that has ended or was never started, when the directory is missing
+  in two checks in a row, and then the Pod sandbox in the same way. It deletes one that was never
+  started only when the runtime has no request open for that Pod. The check skips containers that
+  run. Before, what runv8 held for them could stay until the Manager or Gateway ended, with the
+  memory set aside for a container that was never started.
 - In the single-Manager layout, a Manager that cannot open the journal of dedicated Hosts when it
   starts now tries again about every 30 seconds. Once it succeeds, it takes dedicated Pods and
   tries to end the dedicated Hosts of the previous start, without a restart. Before, it did not try

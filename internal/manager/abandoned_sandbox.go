@@ -138,9 +138,11 @@ func (m *Manager) startSandboxRetention() {
 		defer timer.Stop()
 		// The orphan sweep walks every sandbox the Manager knows of; it is a
 		// safety net for sandboxes without a lifetime. The sweep of retained
-		// task records reads one bundle per finalized app task. Both run at
-		// most every 10 s.
+		// task records reads one bundle per finalized app task, and that of
+		// gone bundles one per ended or unstarted task with no Delete. All run
+		// at most every 10 s.
 		var orphanSwept time.Time
+		var goneBundles map[hostproto.TaskKey]bool
 		for {
 			m.mu.Lock()
 			if !m.ready || m.poisoned {
@@ -163,6 +165,7 @@ func (m *Manager) startSandboxRetention() {
 			if time.Since(orphanSwept) >= orphanSweepInterval {
 				orphanSwept = time.Now()
 				m.scheduleOrphanSandboxRetirements()
+				goneBundles = m.sweepGoneBundleTasks(goneBundles)
 				m.sweepRetainedRecords()
 			}
 			select {

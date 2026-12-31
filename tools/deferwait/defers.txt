@@ -68,8 +68,8 @@ cmd/runv8-manager/start_empty_linux.go	runv8-manager.ownCgroupPath	"defer file.C
 cmd/runv8-manager/start_empty_linux.go	runv8-manager.eachCgroup	"defer directory.Close()"
 cmd/runv8-manager/start_empty_linux.go	runv8-manager.(*oldCgroup).in	"defer unix.Close(fd)"
 cmd/runv8-manager/start_empty_linux.go	runv8-manager.removeCgroupsBelow	"defer directory.Close()"
-internal/bundle/gone_linux_amd64.go	bundle.Gone	"defer unix.Close(rootFD)"
-internal/bundle/gone_linux_amd64.go	bundle.Gone	"defer unix.Close(dirFD)"
+internal/bundle/gone_linux_amd64.go	bundle.gone	"defer unix.Close(rootFD)"
+internal/bundle/gone_linux_amd64.go	bundle.gone	"defer unix.Close(dirFD)"
 internal/bundle/identity_linux_amd64.go	bundle.ProbeBirthTime	"defer func() { err = errors.Join(err, unix.Close(fd)) }()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
 internal/bundle/identity_linux_amd64.go	bundle.readConfig	"defer func() {\n\tif err != nil {\n\t\terr = errors.Join(err, unix.Close(directoryFD))\n\t\tdirectoryFD = -1\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
 internal/bundle/identity_linux_amd64.go	bundle.readConfig	"defer file.Close()"
@@ -203,6 +203,7 @@ internal/manager/direct_owner.go	manager.(*DirectOwner).finishCall	"defer h.mu.U
 internal/manager/direct_owner.go	manager.(*DirectOwner).unregister	"defer s.wg.Done()"
 internal/manager/direct_owner.go	manager.(*DirectOwner).ownedBy	"defer h.mu.Unlock()"
 internal/manager/exit_confirm.go	manager.(*Manager).receiveHostReceipt	"defer m.mu.Unlock()"
+internal/manager/gone_bundle_tasks.go	manager.(*Manager).sweepGoneBundleTasks	"defer m.mu.Unlock()"
 internal/manager/host_end.go	manager.(*Manager).endHostOnce	"defer cancel()"
 internal/manager/host_end.go	manager.(*Manager).endHostLocked	"defer cancel()"
 internal/manager/host_end.go	manager.(*Manager).endHostLocked	"defer m.mu.Unlock()"

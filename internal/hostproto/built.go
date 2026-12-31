@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"strconv"
 	"time"
@@ -34,7 +33,7 @@ type BuiltRequest struct {
 
 // BuildRequest builds and checks a request as NewRequest does, and encodes it
 // once, as MarshalRequest would with a request ID of the longest length,
-// checked as WriteFrame checks a body.
+// checked as Frame checks a body.
 func BuildRequest(method Method, key TaskKey, payload any) (*BuiltRequest, error) {
 	if method == MethodInitialize || method == MethodInvoke {
 		return nil, fmt.Errorf("%w: %s carries a wire deadline", ErrInvalidRequest, method)
@@ -202,15 +201,13 @@ func (b *BuiltRequest) InputSize() int { return b.inputSize }
 // Size is the encoded request's size without its request ID.
 func (b *BuiltRequest) Size() int { return len(b.head) + len(b.tail) + len(b.seq) + len(b.rest) }
 
-// WriteBuiltFrame writes b as one frame whose request ID is requestID. The
-// request is not encoded or checked again: only the ID is.
-func WriteBuiltFrame(writer io.Writer, b *BuiltRequest, requestID string) error {
+// BuiltFrame is b as one frame whose request ID is requestID, to be written as
+// one. The request is not encoded or checked again: only the ID is.
+func BuiltFrame(b *BuiltRequest, requestID string) (net.Buffers, error) {
 	if !validIdentifier(requestID) {
-		return fmt.Errorf("%w: invalid request_id", ErrInvalidRequest)
+		return nil, fmt.Errorf("%w: invalid request_id", ErrInvalidRequest)
 	}
 	var prefix [4]byte
 	binary.BigEndian.PutUint32(prefix[:], uint32(b.Size()+len(requestID)))
-	buffers := net.Buffers{prefix[:], b.head, []byte(requestID), b.tail, b.seq, b.rest}
-	_, err := buffers.WriteTo(writer)
-	return err
+	return net.Buffers{prefix[:], b.head, []byte(requestID), b.tail, b.seq, b.rest}, nil
 }

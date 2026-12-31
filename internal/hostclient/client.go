@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -56,13 +55,17 @@ const MaxPendingInputBytes = 224 << 20
 // ends only with its response or its stream, so this does not have to cover
 // the calls in flight.
 const recentRequestIDs = 512
-const maxWriteDuration = time.Second
+
+// writePeriod is how long a request's write may go on with none of it taken
+// before the connection is tried once more without waiting (writeWhole).
+const writePeriod = time.Second
 
 // AnswerGrace is how long a written request may stay unanswered past its due
-// point: a control call is due when it was written, an Initialize or Invoke
-// at its wire deadline. A request still unanswered then fails its connection.
-// An Invoke may be answered 30 s after it entered, which its wire deadline
-// bounds.
+// point: a control call is due when its write completed, an Initialize or
+// Invoke at its wire deadline, or when its write completed if that is later.
+// The connection then fails, unless what it holds by then answers every
+// request that late (answerReader). An Invoke may be answered 30 s after it
+// entered, which its wire deadline bounds.
 const AnswerGrace = 40 * time.Second
 
 var (
@@ -234,6 +237,9 @@ type heldInvokes struct {
 // that the read deadline is found without looking at every pending call.
 type dueCalls []*Call
 
+// dueBy reports whether any of the calls had to be answered by t.
+func (d dueCalls) dueBy(t time.Time) bool { return len(d) > 0 && !d[0].due.After(t) }
+
 func (d dueCalls) Len() int           { return len(d) }
 func (d dueCalls) Less(i, j int) bool { return d[i].due.Before(d[j].due) }
 func (d dueCalls) Swap(i, j int) {
@@ -279,9 +285,9 @@ type Call struct {
 	wireDeadline time.Time
 	// inputSize is an Invoke's input's length in bytes; zero for other calls.
 	inputSize int
-	// due is when the written request must have been answered, set under
-	// Client.mu once the write completed; zero before. dueIndex is then the
-	// call's place in its stream's written.
+	// due is when the written request must have been answered, on the
+	// monotonic clock, set under Client.mu once the write completed; zero
+	// before. dueIndex is then the call's place in its stream's written.
 	due      time.Time
 	dueIndex int
 	apply    Applier
@@ -294,7 +300,7 @@ type Call struct {
 	// nil when the context cannot end. The call's resolution stops it.
 	stopWatch func() bool
 	// write is the request's write state: writeQueued -> writeWriting
-	// (writer, by compare-and-swap, before WriteFrame) -> writeWritten
+	// (writer, by compare-and-swap, before it writes) -> writeWritten
 	// (writer, stored after it); writeQueued -> writeWithdrawn (by
 	// compare-and-swap, before the writer took it: the caller's context, an
 	// Initialize's deadline, a stream failure or Close).
@@ -860,16 +866,15 @@ func (c *Client) admitWaitingLocked(s *stream) {
 }
 
 // pastWireDeadline reports whether call is an Initialize whose wire deadline
-// has come at now: not written then, since the Host could only refuse it,
-// and its answer clock would already have run.
+// has come at now: not written then, since the Host could only refuse it.
 func pastWireDeadline(call *Call, now time.Time) bool {
 	return call.method == hostproto.MethodInitialize && !now.Before(call.wireDeadline)
 }
 
 // armClockLocked sets the stream's read deadline to the earliest due point
 // of the requests written on it and still unanswered (none: no deadline). A
-// read that passes it means a request is overdue: the stream has failed. A
-// frame read whole before it is an answer in time.
+// read that passes it has the reader judge whether a request is overdue
+// (answerReader).
 func (c *Client) armClockLocked(s *stream) {
 	var earliest time.Time
 	if len(s.written) > 0 {
@@ -898,12 +903,14 @@ func rememberBoundedID(ids map[string]struct{}, order *[]string, id string) {
 
 func (c *Client) readLoop(s *stream) {
 	defer c.workers.Done()
+	answers := &answerReader{client: c, stream: s}
 	for {
-		body, err := hostproto.ReadFrame(s.conn)
+		answers.frameHandled()
+		body, err := hostproto.ReadFrame(answers)
 		if err != nil {
 			switch {
-			case errors.Is(err, os.ErrDeadlineExceeded):
-				c.failStream(s, fmt.Errorf("%w: %w", ErrConnectionLost, ErrCallOverdue), false)
+			case errors.Is(err, ErrCallOverdue):
+				c.failStream(s, fmt.Errorf("%w: %w", ErrConnectionLost, err), false)
 			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 				c.failStream(s, fmt.Errorf("%w: %v", ErrConnectionLost, err), false)
 			default:
@@ -1078,31 +1085,34 @@ func (c *Client) writeTaken(s *stream, job writeRequest) bool {
 		return true
 	}
 	// From here on the caller's context changes nothing: the frame is written
-	// whole within its own cap, or the stream has failed.
-	if err := s.conn.SetWriteDeadline(time.Now().Add(maxWriteDuration)); err != nil {
-		c.failStream(s, fmt.Errorf("%w: set write deadline: %v", ErrConnectionLost, err), false)
-		return false
-	}
+	// whole, or the stream has failed.
+	var frame net.Buffers
 	var err error
 	if job.built != nil {
-		err = hostproto.WriteBuiltFrame(s.conn, job.built, call.wireRequestID)
+		frame, err = hostproto.BuiltFrame(job.built, call.wireRequestID)
 	} else {
-		err = hostproto.WriteFrame(s.conn, job.body)
+		frame, err = hostproto.Frame(job.body)
 	}
-	_ = s.conn.SetWriteDeadline(time.Time{})
+	if err == nil {
+		err = writeWhole(s.conn, frame)
+		_ = s.conn.SetWriteDeadline(time.Time{})
+	}
 	if err != nil {
 		// A failed write may have left part of a frame: the stream is broken,
 		// a transport failure like any other.
 		c.failStream(s, fmt.Errorf("%w: write failed: %v", ErrConnectionLost, err), false)
 		return false
 	}
+	written := time.Now()
 	c.mu.Lock()
 	if current, ok := c.pending[call.wireRequestID]; ok && current == call {
-		if call.wireDeadline.IsZero() {
-			call.due = time.Now().Add(AnswerGrace)
-		} else {
-			call.due = call.wireDeadline.Add(AnswerGrace)
+		// What is left to the wire deadline, a time of the wall clock, is
+		// counted from here on the monotonic clock.
+		var left time.Duration
+		if !call.wireDeadline.IsZero() {
+			left = max(call.wireDeadline.Sub(written), 0)
 		}
+		call.due = written.Add(left).Add(AnswerGrace)
 		heap.Push(&s.written, call)
 		c.armClockLocked(s)
 	}
