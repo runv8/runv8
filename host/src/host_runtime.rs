@@ -56,10 +56,6 @@ const ERROR_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
 // An answer without a caller deadline is ordered as due this long after its
 // first `selected_deadline()` call.
 const UNDATED_ANSWER_DUE: Duration = Duration::from_secs(1);
-// The stream ends after this many waits of 5 ms in a row, each run to its end,
-// with no progress seen in the send queue: about 1 s. The waits are counted,
-// not timed: time in which the Host itself did not run is not the peer's.
-const PEER_STALL_WAITS: u32 = 200;
 const MANAGED_READY_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
 // How long a Host that a Manager started waits for the two connections, from
 // shortly before its READY. The Manager connects within its startup budget (5 s
@@ -3073,9 +3069,11 @@ fn prepend_ack_frames(host: &Host, group: &mut OutboundGroup) -> io::Result<()> 
     Ok(())
 }
 
-/// Whether the 5 ms ran out. The wait ends before that once the socket can be
-/// written, and when a signal cuts it short.
-fn poll_writable_for_at_most_five_ms(stream: &UnixStream) -> io::Result<bool> {
+/// Waits up to 5 ms for room in a socket that was found full, and fails once it
+/// can no longer be written. The wait ends before that once there is room, and
+/// when a signal cuts it short. A peer that reads nothing does not end the
+/// stream, however long: one that is gone has closed its socket.
+fn poll_writable_for_at_most_five_ms(stream: &UnixStream) -> io::Result<()> {
     let mut descriptor = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLOUT,
@@ -3086,7 +3084,7 @@ fn poll_writable_for_at_most_five_ms(stream: &UnixStream) -> io::Result<bool> {
     if result < 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::Interrupted {
-            return Ok(false);
+            return Ok(());
         }
         return Err(error);
     }
@@ -3096,51 +3094,7 @@ fn poll_writable_for_at_most_five_ms(stream: &UnixStream) -> io::Result<bool> {
             "host response socket is no longer writable",
         ));
     }
-    Ok(result == 0)
-}
-
-/// What a connection's writer has seen of its send queue while the socket takes
-/// nothing more.
-#[derive(Default)]
-struct PeerStall {
-    /// Waits in a row that ran out with no progress seen.
-    waits: u32,
-    /// The send queue's size at the last look, since the last send.
-    queued: Option<usize>,
-}
-
-impl PeerStall {
-    fn sent(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Waits up to 5 ms for room in the socket, which was found full, and fails
-    /// once no progress has been seen in its send queue for too long.
-    fn wait(&mut self, stream: &UnixStream) -> io::Result<()> {
-        // Looked at before the first wait, so what is read during it counts.
-        let before = match self.queued {
-            Some(queued) => queued,
-            None => socket_unread_bytes(stream)?,
-        };
-        self.queued = Some(before);
-        if !poll_writable_for_at_most_five_ms(stream)? {
-            return Ok(());
-        }
-        let queued = socket_unread_bytes(stream)?;
-        if queued < before {
-            self.waits = 0;
-        } else {
-            self.waits += 1;
-        }
-        self.queued = Some(queued);
-        if self.waits >= PEER_STALL_WAITS {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "no progress in the host socket's send queue",
-            ));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 // An accepted request's answer is written, or the stream ends: the Manager
@@ -3150,7 +3104,6 @@ fn write_outbound_step(
     host: &Host,
     stream: &mut UnixStream,
     group: &mut OutboundGroup,
-    stall: &mut PeerStall,
 ) -> io::Result<OutboundStep> {
     group.selected_deadline();
     // No frame is empty, and one is taken off as its last byte goes.
@@ -3169,7 +3122,6 @@ fn write_outbound_step(
         )
     };
     if sent > 0 {
-        stall.sent();
         frame.offset += sent as usize;
         let response_frame_completed =
             matches!(&frame.kind, OutboundFrameKind::Response) && frame.offset == frame.bytes.len();
@@ -3216,7 +3168,7 @@ fn write_outbound_step(
             return Ok(OutboundStep::Pending);
         }
         if error.kind() == io::ErrorKind::WouldBlock {
-            stall.wait(stream)?;
+            poll_writable_for_at_most_five_ms(stream)?;
             return Ok(OutboundStep::Pending);
         }
         Err(error)
@@ -3280,11 +3232,7 @@ fn log_frame(record: LogRecord) -> Option<Vec<u8>> {
 }
 
 /// Writes some of the batch's first frame.
-fn write_log_step(
-    stream: &mut UnixStream,
-    batch: &mut LogBatch,
-    stall: &mut PeerStall,
-) -> io::Result<()> {
+fn write_log_step(stream: &mut UnixStream, batch: &mut LogBatch) -> io::Result<()> {
     let Some(frame) = batch.frames.front_mut() else {
         return Ok(());
     };
@@ -3299,7 +3247,6 @@ fn write_log_step(
         )
     };
     if sent > 0 {
-        stall.sent();
         batch.offset += sent as usize;
         if batch.offset == frame.len() {
             batch.frames.pop_front();
@@ -3316,7 +3263,7 @@ fn write_log_step(
     let error = io::Error::last_os_error();
     match error.kind() {
         io::ErrorKind::Interrupted => Ok(()),
-        io::ErrorKind::WouldBlock => stall.wait(stream),
+        io::ErrorKind::WouldBlock => poll_writable_for_at_most_five_ms(stream),
         _ => Err(error),
     }
 }
@@ -3361,9 +3308,6 @@ fn response_dispatch_loop(
     let mut ready = Vec::<OutboundGroup>::new();
     let mut current = None::<OutboundGroup>;
     let mut logs = None::<LogBatch>;
-    // One for the connection: it goes on across frames and selections, until
-    // something is sent or the send queue is seen to fall.
-    let mut stall = PeerStall::default();
     // Records wait while much of what was sent is still counted as queued
     // (`socket_unread_bytes`).
     let mut logs_held = false;
@@ -3857,13 +3801,13 @@ fn response_dispatch_loop(
             // A frame begun is finished before any other: frames are never
             // interleaved.
             let batch = logs.as_mut().expect("batch exists");
-            if let Err(error) = write_log_step(&mut stream, batch, &mut stall) {
+            if let Err(error) = write_log_step(&mut stream, batch) {
                 logs = None;
                 writer_stop = Some(shutdown(&stream, crate::diag_exit::exit_reason(&error)));
             }
             progressed = true;
         } else if let Some(active) = current.as_mut() {
-            match write_outbound_step(&host, &mut stream, active, &mut stall) {
+            match write_outbound_step(&host, &mut stream, active) {
                 Ok(OutboundStep::Pending) => progressed = true,
                 Ok(OutboundStep::Complete) => {
                     current = None;
@@ -3889,7 +3833,7 @@ fn response_dispatch_loop(
                     logs = LogBatch::take(&host);
                 }
                 if let Some(batch) = logs.as_mut() {
-                    if let Err(error) = write_log_step(&mut stream, batch, &mut stall) {
+                    if let Err(error) = write_log_step(&mut stream, batch) {
                         logs = None;
                         writer_stop =
                             Some(shutdown(&stream, crate::diag_exit::exit_reason(&error)));

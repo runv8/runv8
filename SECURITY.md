@@ -7,7 +7,7 @@ GitHub's "Report a vulnerability" form in this repository's Security tab.
 
 ## Supported versions
 
-Only the latest v0.1.x release receives fixes.
+Only the latest v0.2.x release receives fixes.
 
 ## Out of scope
 

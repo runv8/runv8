@@ -13,8 +13,8 @@ distribution). What `kubectl top` shows of these Pods has limits, above all with
 
 A Manager coordinates tasks and runs, inside its own process, each sandbox's TaskService
 (the container task API) and its Front; Hosts run the tasks' isolates. While a Host runs a Pod's
-task, it accepts new connections to the Front itself; for shared Pods grouped by image the Manager
-accepts them all.
+task, it accepts new connections to the Front itself; for shared Pods grouped by image, and where a
+Host could not take over the Front's socket, the Manager accepts them all.
 
 Pods of `runv8-shared` may share a Host. If one Pod exhausts the Host's memory, all app
 containers running on that Host stop together (see

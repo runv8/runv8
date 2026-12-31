@@ -21,7 +21,11 @@ import (
 // periodSeconds 10), so that a stuck Host is found no later. The longest way
 // takes three of these: a Check that just missed it is answered, the next is
 // asked, that one is answered. It is an aim and not a bound: a Check's wait for
-// its turn to be written, and a late applier, come on top.
+// its turn to be written, a judgement of other requests already under way, a
+// time the Manager is held up, periods added while answers wait to be read and a
+// late applier come on top. It is also how long a request's write may go on with
+// none of it taken (writeWhole), and how much of a request's grace is counted in
+// periods (answerReader).
 const checkTime = 10 * time.Second
 
 // armCheck has a Check asked checkTime from now. There is one such timer or one
