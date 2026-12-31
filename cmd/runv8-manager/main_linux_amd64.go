@@ -54,6 +54,19 @@ func main() {
 		}
 		return
 	}
+	// --check-config=FILE says whether a start would accept the config file, alone and with the
+	// arguments given beside it, and lists the values then in force. It too comes before every step
+	// of a start.
+	if options, requested, err := checkConfigArguments(os.Args[1:]); requested {
+		if err == nil {
+			err = checkConfig(options, os.Stdout)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "runv8-manager: --check-config: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// --leave-crio-exits RUNTIME_DIR EXITS_DIR starts no Manager either: on CRI-O, systemd runs it
 	// after a runv8 service ended, however it ended (ExecStopPost= in deploy/runv8-cri-o.conf).
 	if len(os.Args) == 4 && os.Args[1] == "--leave-crio-exits" {
@@ -89,6 +102,21 @@ func runManager(args []string, logs *managerLog) error {
 	cleanup := managerRunCleanup{}
 	cleanup.stopService = cancelLifetime
 	options, argErr := parseArgs(args)
+	// A Gateway settles its values later, from the copy of its placement Manager.
+	if argErr == nil && !options.gateway {
+		settled, _, err := applySettings(options, false)
+		switch {
+		case err == nil:
+			options = settled
+		case options.configFile == "":
+			argErr = err
+		default:
+			argErr = err
+			// The record of a start failure carries no error text.
+			logs.stage = "config_file"
+			fmt.Fprintf(os.Stderr, "runv8-manager: %v\n", err)
+		}
+	}
 	runErr := runManagerSteps(args, logs, options, argErr, lifetimeCtx, startupCtx, cancelStartup, &cleanup)
 	startupErr := runErr
 	if argErr != nil {
@@ -144,6 +172,20 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	// otherLayout is a single Manager's pass over what the Gateway layout recorded
 	// (the placement Manager has its own, in runPlacement).
 	var otherLayout *dedicatedjournal.Sweeper
+	// publishConfig puts the copy of the config file in the runtime directory,
+	// under the writer lock and before this Manager takes a request. A Gateway
+	// publishes none.
+	publishConfig := func() error {
+		logs.stage = "config_file"
+		if err := publishConfigCopy(writerLock.runtimeDirFD, options.configContent); err != nil {
+			// The record of a start failure carries no error text.
+			err = fmt.Errorf("publish the copy of the config file in %s: %w", options.runtimeDir, err)
+			fmt.Fprintf(os.Stderr, "runv8-manager: %v\n", err)
+			return err
+		}
+		logs.settings(options)
+		return nil
+	}
 	ready := func() error {
 		if err := startupBudgetError(startupCtx, time.Now); err != nil {
 			return fmt.Errorf("manager exceeded its startup budget before serving: %w", err)
@@ -176,6 +218,10 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		return nil
 	}
 	if options.placement {
+		// Before it can start a Gateway, which reads the copy.
+		if err := publishConfig(); err != nil {
+			return err
+		}
 		return runPlacement(lifetimeCtx, startupCtx, options, policy, writerLock, cleanup, logs, ready)
 	}
 	var leases *placement.GatewayLeases
@@ -198,6 +244,18 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		if err := lockCommonRuntimeDir(placementRoot, common, unix.LOCK_SH); err != nil {
 			return commonRuntimeDirRefused(err)
 		}
+		// Read once: what the placement Manager publishes later is for a later start.
+		logs.stage = "config_file"
+		file, err := readConfigCopy(common, placementRoot)
+		if err == nil {
+			options, err = settleSettings(options, file, filepath.Join(placementRoot, configCopyName))
+		}
+		if err != nil {
+			// The record of a start failure carries no error text.
+			fmt.Fprintf(os.Stderr, "runv8-manager: %v\n", err)
+			return err
+		}
+		logs.settings(options)
 		logs.stage = "start_empty"
 		fd, err := privatedir.Open(assignmentsDir, placementRoot)
 		if err != nil {
@@ -220,6 +278,12 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		logs.stage = "runtime_lock"
 		if err := lockCommonRuntimeDir(writerLock.runtimePath, writerLock.runtimeDirFD, unix.LOCK_EX); err != nil {
 			return commonRuntimeDirRefused(err)
+		}
+	}
+	// A single Manager publishes only once no Gateway runs on the directory.
+	if !options.gateway {
+		if err := publishConfig(); err != nil {
+			return err
 		}
 	}
 	logs.stage = "start_empty"
@@ -357,17 +421,16 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	}
 	limits := budgetLimits(options)
 	hostPoolConfig := hostpool.HostPoolConfig{
-		RuntimeDir:         options.runtimeDir,
-		HostExecutable:     options.hostExecutable,
-		HostUser:           options.hostUser,
-		DedicatedHostUser:  options.dedicatedHostUser,
-		ManagerBootID:      bootID,
-		HostMemoryMaxBytes: options.hostMemoryMaxBytes,
-		StartupTimeout:     options.hostStartupBudget,
-		WorkerCount:        options.workerCount,
-		MaxTasksPerHost:    limits.MaxTasksPerHost,
-		Diag:               logs.writer,
-		Correlate:          manager.CorrelateHostCall,
+		RuntimeDir:        options.runtimeDir,
+		HostExecutable:    options.hostExecutable,
+		HostUser:          options.hostUser,
+		DedicatedHostUser: options.dedicatedHostUser,
+		ManagerBootID:     bootID,
+		StartupTimeout:    options.hostStartupBudget,
+		WorkerCount:       options.workerCount,
+		MaxTasksPerHost:   limits.MaxTasksPerHost,
+		Diag:              logs.writer,
+		Correlate:         manager.CorrelateHostCall,
 	}
 	logs.stage = "hostpool_init"
 	hosts, err := hostpool.NewHostPool(hostPoolConfig, processes)

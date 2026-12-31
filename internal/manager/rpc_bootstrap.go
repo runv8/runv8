@@ -145,6 +145,12 @@ func (s *IPCServer) ensureTaskService(ctx context.Context, request BootstrapEnsu
 	if err != nil {
 		return BootstrapEnsureTaskServiceResponse{}, err
 	}
+	limits := loaded.PodLimits
+	if dedicated && loaded.ContainerType == bundle.ContainerTypeSandbox {
+		if limits, err = s.manager.dedicatedPodLimits(limits); err != nil {
+			return BootstrapEnsureTaskServiceResponse{}, err
+		}
+	}
 	if validate != nil {
 		if err := validate(loaded); err != nil {
 			return BootstrapEnsureTaskServiceResponse{}, err
@@ -304,7 +310,7 @@ func (s *IPCServer) ensureTaskService(ctx context.Context, request BootstrapEnsu
 	state.group = group
 	state.byImage = byImage
 	state.dedicated = dedicated
-	state.limits = loaded.PodLimits
+	state.limits = limits
 	state.netns, state.netnsID = netns, netnsID
 	netns = nil
 	s.bootstrap[request.SandboxID] = state
@@ -644,9 +650,31 @@ func retainBootstrapUncertainty(state *taskServiceBootstrapState, err error) err
 	return err
 }
 
+// dedicatedPodLimits takes a dedicated Pod's declared limits, both of them
+// present (validateBootstrap), and cuts the memory limit down to whole pages,
+// as the kernel keeps memory.max. This is the one place that does it: the
+// result is what every memory admission of the Pod reads and what its Host's
+// unit is given. A result too small for the Host and one task is refused, with
+// the declared limits.
+func (m *Manager) dedicatedPodLimits(declared bundle.PodLimits) (bundle.PodLimits, error) {
+	limits := declared
+	limits.MemoryBytes -= limits.MemoryBytes % int64(os.Getpagesize())
+	host, heap := m.cfg.Limits.CommonHostCostBytes, m.cfg.Limits.TaskHeapLimitBytes
+	if limits.MemoryBytes <= 0 || uint64(limits.MemoryBytes) < host || uint64(limits.MemoryBytes)-host < heap {
+		return bundle.PodLimits{}, api.NewRefusal(api.ReasonPodLimitsRequired, "", bundle.PodLimitsRequired{
+			MemoryBytes: declared.MemoryBytes, CPUQuota: declared.CPUQuota, CPUPeriod: declared.CPUPeriod,
+			// The configuration keeps the sum within a Host's memory.
+			NeededBytes: LeastHostMemory(m.cfg.Limits),
+		})
+	}
+	return limits, nil
+}
+
 // ValidateBootstrap applies the startup checks shared by the roles that
 // bootstrap Pods: the role (handlers) must take the Pod's handler, and the
-// Pod's bundle and limits must be ones it can run.
+// Pod's bundle and limits must be ones it can run. It does not ask how much
+// memory a dedicated Pod needs: the Manager that starts its Host does
+// (dedicatedPodLimits).
 func ValidateBootstrap(ctx context.Context, request BootstrapEnsureTaskServiceRequest, roots []string, handlers Handlers) (bundle.Bundle, error) {
 	dedicated, err := handlers.Admit(request.RuntimeHandler)
 	if err != nil {

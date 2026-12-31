@@ -31,6 +31,9 @@ const (
 	// Manager takes (a dedicated Pod at a Manager that starts no dedicated
 	// Host, or a shared Pod at one that takes dedicated Pods alone).
 	ReasonHandlerNotServed = "handler_not_served"
+	// ReasonPodLimitsRequired: a dedicated Pod's limits are not enough for
+	// its Host. The numbers travel beside the reason (RPCError.PodLimits).
+	ReasonPodLimitsRequired = "pod_limits_required"
 
 	// The Pod's cgroup, from the bootstrap's resolver.
 	ReasonPodCgroupInvalid     = "pod_cgroup_invalid"
@@ -77,6 +80,7 @@ var refusals = map[string]refusalInfo{
 	ReasonCleanupUncertain:     {CodeUnavailable, "the failed Create's cleanup is not confirmed yet; the caller can retry"},
 	ReasonTaskIDReclaiming:     {CodeUnavailable, "the previous Create of this task ID failed and is still being cleaned up; a retry can succeed"},
 	ReasonHandlerNotServed:     {CodeFailedPrecondition, "this Manager does not take Pods of the Pod's runtime handler"},
+	ReasonPodLimitsRequired:    {CodeInvalidArgument, "the Pod's limits are not enough for a dedicated Host"},
 	ReasonPodCgroupInvalid:     {CodeInvalidArgument, "the Pod's cgroup location is invalid for the configured cgroup driver"},
 	ReasonPodCgroupConfig:      {CodeFailedPrecondition, "the Manager's Pod cgroup configuration does not fit this Pod"},
 	ReasonPodCgroupOutsideRoot: {CodeFailedPrecondition, "the Pod's cgroup is not below the configured cgroup root"},
@@ -213,6 +217,9 @@ func refusalFromWire(remote *RPCError, base error) error {
 	info, ok := refusals[remote.Reason]
 	if !ok || info.code != remote.Code {
 		return base
+	}
+	if remote.Reason == ReasonPodLimitsRequired && remote.PodLimits != nil {
+		base = *remote.PodLimits
 	}
 	return NewRefusal(remote.Reason, remote.Stage, base)
 }

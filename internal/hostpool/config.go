@@ -17,14 +17,13 @@ type HostPoolConfig struct {
 	// DedicatedHostUser is the user a dedicated Host (one Pod's own) runs as.
 	// It is separate from HostUser, which only the shared Hosts use: setting
 	// one never changes the other. Without it no dedicated Host is started.
-	DedicatedHostUser  *HostUser
-	HostArgs           []string
-	HostEnv            []string
-	WorkingDirectory   string
-	StartupTimeout     time.Duration
-	ManagerBootID      string
-	HostMemoryMaxBytes uint64
-	WorkerCount        uint16
+	DedicatedHostUser *HostUser
+	HostArgs          []string
+	HostEnv           []string
+	WorkingDirectory  string
+	StartupTimeout    time.Duration
+	ManagerBootID     string
+	WorkerCount       uint16
 	// MaxTasksPerHost is the most tasks one Host holds: the Manager's own
 	// bound, which the Host's matches. Each Host client sizes its buffer of
 	// the Host's events from it (hostclient.DialWithLog).

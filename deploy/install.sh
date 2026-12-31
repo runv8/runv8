@@ -1,7 +1,8 @@
 #!/bin/sh
 # Installs what `make` built in bin/ and the files in deploy/ on a single node, for the containerd
 # of k3s (the default) or for CRI-O (--cri-o, under k3s or another Kubernetes).
-# Run as root after `make`; it never builds, and it never overwrites an existing policy.
+# Run as root after `make`; it never builds, it never overwrites an existing policy, and it never writes
+# /etc/runv8/config.json.
 #
 #   sh deploy/install.sh                   one Gateway per range of Pods, placed by the Manager (the default)
 #   sh deploy/install.sh --gateway         the same, named explicitly (kept for older instructions)
@@ -141,6 +142,8 @@ flock -n 9 || refuse "another install.sh is running on this node, or $UNITS cann
 # of 0.1.1 named some .new). Those that a run which was killed left are removed once everything has been
 # checked that can be before a file is written; those of this run, when it ends.
 policy=/etc/runv8/policy.json
+# The config file is the administrator's: there is none unless it was written, and no run puts one there.
+config=/etc/runv8/config.json
 # copy_of <place>: sets copy to where the copy of a file is made (one of those below).
 copy_of() { case "$1" in "$CRIO_DROPIN") copy=$CRIO_DROPIN_COPY ;; *) copy=$1.runv8-new ;; esac; }
 copies="$policy.runv8-new $CRIO_DROPIN_COPY"
@@ -240,8 +243,8 @@ in_list() {
 	known=${known%%"$newline"*}
 }
 # What is in a directory that the services of runv8 have in /run can go when one of them stops, or starts. So
-# the way to a place of this script, to the policy, to a drop-in or to an executable does not lead there, nor
-# through a link there.
+# the way to a place of this script, to the policy, to the config file, to a drop-in or to an executable does
+# not lead there, nor through a link there.
 # is_run_directory <path> <device and inode>: whether it is one of these directories, by its name in /run or,
 # mounted at another place, as the same directory; it sets where to what is said of it.
 is_run_directory() {
@@ -306,6 +309,7 @@ check_ways() {
 		! a_copy "$f" || copies_there="$copies_there$newline${seen##* } $f" left_there="$left_there$newline$seen $f"
 	done
 	outside_run "$policy"
+	outside_run "$config"
 	outside_run "$K3S"
 	drop_ins_there outside_run
 }
@@ -363,7 +367,7 @@ EOF
 check_ways
 
 # may_come: what does not have to be there. SELinux is on where its file is.
-k3s= may_come="$places /sys/fs/selinux/enforce"
+k3s= may_come="$places /sys/fs/selinux/enforce $config"
 k3s_runs() { ! gone "$K3S" -L && case "$seen" in *" regular "*) [ -x "$K3S" ] ;; *) false ;; esac; }
 if k3s_runs; then
 	k3s=yes
@@ -445,6 +449,14 @@ for b in runv8-manager runv8-host containerd-shim-runv8-v2 runv8-image; do
 		refuse "the sources could not be read, so whether bin/$b is up to date is not known"
 	[ -z "$newer" ] || refuse "bin/$b is older than $newer; run make first"
 done
+
+# A config file, where there is one, must be one the new Manager accepts: it is asked here, before a file
+# is put anywhere. A name that is there counts, also one that cannot be read. What the Manager lists for a
+# file that passes is not shown.
+if ! gone "$config"; then
+	check_out=$(bin/runv8-manager --check-config="$config" 2>&1) || refuse "$config is not accepted by this release: $check_out
+  Fix the file (deploy/README.md describes it) and run install.sh again"
+fi
 
 # The policy must be one the new Manager accepts, and the new binary is asked once, here, before a service
 # stops: a Manager that refuses its policy would leave every service down. Nothing is rewritten for the
@@ -617,19 +629,23 @@ place 0644 "$dropin_source" "$dropin"
 [ -n "$drop_ins" ] && unit_dropin_text | cmp -s - "$unit_dropin" && [ -f "$dropin" ] && cmp -s "$copy" "$dropin" ||
 	read -r drop_ins </proc/sys/kernel/random/uuid
 make_copy "$unit_copy" 0644 unit_dropin_text
-# When a Manager starts, its prestart copies the policy to its runtime directory.
-for f in /run/runv8/policy.json /run/runv8-ded/policy.json; do
-	! are_one "$policy" "$f" || refuse "$policy and $f are the same file, and a Manager could not start: runv8 copies the one to the other"
+# When a Manager starts, its prestart copies the policy to its runtime directory, and the Manager puts
+# its copy of the config file there.
+for d in /run/runv8 /run/runv8-ded; do
+	! are_one "$policy" "$d/policy.json" || refuse "$policy and $d/policy.json are the same file, and a Manager could not start: runv8 copies the one to the other"
+	! are_one "$config" "$d/config.json" || refuse "$config and $d/config.json are the same file: a Manager puts its copy of the one in the place of the other"
 done
 check_ways
-# can_change: refuses a file that could not be replaced or removed, or would take the policy with it, as itself or
-# as a link on the way to it. It is asked here, when the directories above these files have all been made and a
-# file that is itself a link can lead to one of them, and again before the first file is replaced.
+# can_change: refuses a file that could not be replaced or removed, or would take the policy or the config file
+# with it, as itself or as a link on the way to it. It is asked here, when the directories above these files have
+# all been made and a file that is itself a link can lead to one of them, and again before the first file is
+# replaced.
 can_change() {
 	changed=
 	for pair in $moves; do replaceable "${pair#*:}" "${pair%%:*}"; done
 	for f in $remove; do replaceable "$f"; done
 	outside_run "$policy" "$changed"
+	outside_run "$config" "$changed"
 }
 can_change
 # The directories that were made can have changed what the drop-ins of the administrator say.
@@ -749,6 +765,8 @@ can_change
 check_copies
 selinux=
 gone /sys/fs/selinux/enforce || selinux=yes
+config_there=
+gone "$config" || config_there=$config
 untouched=$(first_state) || refuse "what is to be replaced first could not be looked at"
 phase=replacing
 for pair in $moves; do mv -fT "${pair%%:*}" "${pair#*:}"; untouched=; done
@@ -757,7 +775,7 @@ rm -f $remove
 labeled=yes
 if [ -n "$selinux" ]; then
 	# with the directories above the files, whether this run made them or one that was cut off
-	labels="${LIBEXEC%/*} $above /etc/runv8 $policy"
+	labels="${LIBEXEC%/*} $above /etc/runv8 $policy $config_there"
 	for pair in $moves; do
 		f=${pair#*:}
 		labels="$labels ${f%/*} $f"

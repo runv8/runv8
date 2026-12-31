@@ -216,8 +216,9 @@ func (c *createCall) checkRequest() error {
 	return nil
 }
 
-// checkLimits checks the heap reservation, the bundle directory and the
-// output paths.
+// checkLimits settles the task's heap and checks it, the bundle directory and
+// the output paths. It runs before the request's fingerprint is taken: an app
+// that names no heap and one that names the Manager's make the same request.
 func (c *createCall) checkLimits() error {
 	m, request := c.m, &c.request
 	if request.TaskKind == TaskApp {
@@ -672,10 +673,10 @@ func (m *Manager) completeLateInfraStart(task *taskRecord, identity FrontIdentit
 }
 
 // hostMemoryMax is what one Host of this Create's owner may hold in all: the
-// fixed Host ceiling for a shared Host, the Pod's own memory limit for a
-// dedicated one (its Host runs inside the Pod's cgroup, so that is where it is
-// killed). Every memory admission of a Create reads it: the heaps through
-// hostHeapFits, the Host's RSS through hostRSSThreshold.
+// configured Host memory for a shared Host, the Pod's own memory limit in whole
+// pages for a dedicated one (its Host runs inside the Pod's cgroup, so that is
+// where it is killed). Every memory admission of a Create reads it: the heaps
+// through hostHeapFits, the Host's RSS through hostRSSThreshold.
 func (c *createCall) hostMemoryMax() uint64 {
 	if c.owner.dedicated {
 		return uint64(c.owner.limits.MemoryBytes)
@@ -693,9 +694,8 @@ func (c *createCall) hostHeapFits(reservedHeaps, heap uint64) bool {
 
 // hostRSSThreshold is the Host RSS at and above which no task is admitted: the
 // configured threshold, but never so high that one more heap would not fit in
-// what the Host may hold (hostMemoryMax). For a shared Host that is the
-// configured threshold itself; for a dedicated Host in a small Pod it is the
-// Pod's limit less the heap.
+// what the Host may hold (hostMemoryMax). Where the Host may hold less than the
+// threshold and a heap, it is what the Host may hold less the heap.
 func (c *createCall) hostRSSThreshold(heap uint64) uint64 {
 	threshold, max := c.m.cfg.Limits.RSSAdmissionThresholdBytes, c.hostMemoryMax()
 	if max < heap {

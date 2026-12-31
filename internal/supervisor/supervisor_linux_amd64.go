@@ -155,7 +155,7 @@ func New(cfg Config) (*Supervisor, error) {
 func newWithHandleKernel(cfg Config, kernel cgroupHandleKernel) (*Supervisor, error) {
 	if cfg.ManagerBootID == "" || len(cfg.ManagerBootID) > 128 ||
 		kernel == nil ||
-		cfg.HostMemoryMaxBytes != FixedHostMemoryMaxBytes || cfg.CleanupTimeout < 0 ||
+		cfg.HostMemoryMaxBytes == 0 || cfg.HostMemoryMaxBytes%uint64(os.Getpagesize()) != 0 || cfg.CleanupTimeout < 0 ||
 		!filepath.IsAbs(cfg.CgroupSubtree) || filepath.Clean(cfg.CgroupSubtree) != cfg.CgroupSubtree ||
 		cfg.CgroupSubtree == string(filepath.Separator) ||
 		!filepath.IsAbs(cfg.RuntimeDir) || filepath.Clean(cfg.RuntimeDir) != cfg.RuntimeDir || cfg.RuntimeDir == string(filepath.Separator) {

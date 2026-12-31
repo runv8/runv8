@@ -164,10 +164,15 @@ after that.
 | CPU and memory (memory at least 192 MiB) | **refused**: `pod_limits_declared` | passes runv8's check |
 
 A refused Pod stays in `ContainerCreating`; the reason is in the `FailedCreatePodSandBox` event
-of `kubectl describe pod`, with the limits the Pod declared and their values. `requests` are
+of `kubectl describe pod`, with the limits the Pod declared and their values and, when it has both
+but too little memory, the least memory limit that is taken (`memory_needed`, in bytes). `requests` are
 not limits and are accepted by both. In a namespace whose `LimitRange` gives every Pod CPU
 and memory limits, use `runv8-dedicated`: a `runv8-shared` Pod is refused there although it
 wrote none, and kubelet keeps retrying it.
+
+The memory of a shared Host, what is counted for a Host itself and the heap of a container can be
+changed in `/etc/runv8/config.json` (see [Settings](deploy/README.md#settings-etcrunv8configjson));
+the figures on this page, such as 192 MiB, are the defaults.
 
 ## Which Pods share a Host
 

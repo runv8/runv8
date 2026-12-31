@@ -274,7 +274,7 @@ var reasons = set(
 	// writer
 	"proc_fallback",
 	// start and exit stages of the Manager
-	"args", "writer_lock", "policy_file", "start_empty", "boot_id", "supervisor_init", "hostpool_init", "front_init",
+	"args", "config_file", "writer_lock", "policy_file", "start_empty", "boot_id", "supervisor_init", "hostpool_init", "front_init",
 	"recovery", "socket_owner", "ipc_bind", "activation_bind", "serve", "log_open", "bundle_filesystems", "pod_cgroup_init",
 	"runtime_lock",
 	// Supervisor deadlines.

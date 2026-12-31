@@ -7,7 +7,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use crate::worker::{
     GatedInitializationEntry, GatedInvokeEntry, TurnInput, UsageBoard, Worker, initialize_v8,
 };
 use answer_room::{AnswerHold, AnswerRoom, TaskRoom};
+use command_queue::{CommandReceiver, CommandSender};
 use runv8_host::wire::{
     self, EndMode, EndResult, EndState, ForgetResult, InitializeResult, InvokeResult,
     LogEventPayload, Method, PreparePayload, PrepareResult, Request, RequestPayload, Response,
@@ -34,13 +35,13 @@ use serde::Serialize;
 use waiting::{TurnOf, WaitingCalls, WorkerShared};
 
 pub(crate) mod answer_room;
+mod command_queue;
 mod waiting;
 
 const DEFAULT_WORKER_COUNT: usize = 2;
 const MAX_WORKER_COUNT: usize = 64;
 const MAX_TASKS: usize = 512;
 const MAX_ACCEPTED_INVOKES_PER_TASK: usize = 65;
-const WORKER_QUEUE_CAPACITY: usize = MAX_TASKS * MAX_ACCEPTED_INVOKES_PER_TASK + 64;
 /// A batch of console records the invoke connection's writer takes at once:
 /// at most this many, or about this many bytes of their messages. Responses
 /// and acknowledgments go first; a batch's frame already begun is the most of
@@ -390,6 +391,9 @@ enum WorkerCommand {
         key: TaskKey,
         scheduled: ScheduledInvoke,
     },
+    /// The turn of an Invoke that a later one replaced. The queue makes it;
+    /// it is never sent.
+    ReplacedInvoke,
     /// Wakes the worker to carry out its reserved destructions.
     Wake,
 }
@@ -502,7 +506,7 @@ impl AckWake {
 }
 
 struct Host {
-    workers: Vec<SyncSender<WorkerCommand>>,
+    workers: Vec<CommandSender>,
     usage: UsageBoard,
     invoke_queues: Vec<SharedInvokeQueue>,
     destroy_lanes: Vec<SharedDestroyLane>,
@@ -534,7 +538,7 @@ impl Host {
     }
 
     fn new_shared(
-        workers: Vec<SyncSender<WorkerCommand>>,
+        workers: Vec<CommandSender>,
         usage: UsageBoard,
         logs: Arc<LogQueue>,
         terminal_receipts: SharedTerminalReceipts,
@@ -575,9 +579,9 @@ impl Host {
 
     /// Admits an Initialize to its task's worker and returns at once. The
     /// task enters Initializing and the command is queued in one hold of the
-    /// lifecycle lock, so a refusal (`worker_busy` for a full worker queue)
-    /// leaves the task as it was. The worker completes the task's state and
-    /// sends the reply; `wake` wakes the connection's writer for it.
+    /// lifecycle lock, so a refusal leaves the task as it was. The worker
+    /// completes the task's state and sends the reply; `wake` wakes the
+    /// connection's writer for it.
     fn admit_initialize(
         &self,
         request_id: String,
@@ -611,7 +615,7 @@ impl Host {
         let worker_id = entry.worker_id;
         let gate = Arc::new(ExecutionStartGate::new());
         let (reply, response) = mpsc::sync_channel(1);
-        self.try_send(
+        self.send(
             worker_id,
             WorkerCommand::Initialize {
                 key,
@@ -762,18 +766,11 @@ impl Host {
             owner_token: token.clone(),
             reply,
         };
-        let send = worker_sender.try_send(command);
-        if let Err(error) = send {
+        if worker_sender.send(command).is_err() {
             registry.tasks.remove(&key);
             registry.pending_owner_operations.remove(&operation_id);
             registry.next_control_operation_id = previous_operation_id;
-            return Err(match error {
-                TrySendError::Full(_) => HostError {
-                    code: "worker_busy",
-                    message: "worker request queue is full",
-                },
-                TrySendError::Disconnected(_) => worker_unavailable(),
-            });
+            return Err(worker_unavailable());
         }
         registry.next_worker = usize::from(worker_id) + 1;
         Ok(ControlAdmission::Pending(ControlResponseTicket {
@@ -1090,9 +1087,7 @@ impl Host {
         let worker = usize::from(entry.worker_id);
         reserve_destruction_on_lane(self.destroy_lanes.get(worker), key, entry);
         if let Some(sender) = self.workers.get(worker) {
-            // Full: the worker has commands queued, and reaches the lane at
-            // its next turn anyway.
-            let _ = sender.try_send(WorkerCommand::Wake);
+            let _ = sender.send(WorkerCommand::Wake);
         }
     }
 
@@ -1220,14 +1215,7 @@ impl Host {
         };
         let send_error = match self.workers.get(usize::from(worker_id)) {
             None => Some(internal_worker_error()),
-            Some(sender) => match sender.try_send(command) {
-                Ok(()) => None,
-                Err(TrySendError::Full(_)) => Some(HostError {
-                    code: "worker_busy",
-                    message: "worker request queue is full",
-                }),
-                Err(TrySendError::Disconnected(_)) => Some(worker_unavailable()),
-            },
+            Some(sender) => sender.send(command).err().map(|_| worker_unavailable()),
         };
         if let Some(error) = send_error
             && let Some(work) = queue.cancel_scheduled(&key, scheduled)
@@ -1467,19 +1455,12 @@ impl Host {
         }
     }
 
-    fn try_send(&self, worker_id: u16, command: WorkerCommand) -> Result<(), HostError> {
+    fn send(&self, worker_id: u16, command: WorkerCommand) -> Result<(), HostError> {
         let sender = self
             .workers
             .get(usize::from(worker_id))
             .ok_or_else(internal_worker_error)?;
-        match sender.try_send(command) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(HostError {
-                code: "worker_busy",
-                message: "worker request queue is full",
-            }),
-            Err(TrySendError::Disconnected(_)) => Err(worker_unavailable()),
-        }
+        sender.send(command).map_err(|_| worker_unavailable())
     }
 }
 
@@ -1614,7 +1595,7 @@ fn finalize_control_operation_on_creator(
 
 fn worker_loop(
     shared: WorkerShared,
-    receiver: Receiver<WorkerCommand>,
+    receiver: CommandReceiver,
     ack_wake: Arc<AckWake>,
     usage: UsageBoard,
     diagnostics: Option<Emitter>,
@@ -1715,6 +1696,18 @@ fn worker_loop(
             }
             WorkerCommand::Invoke { key, scheduled } => {
                 process_scheduled_invoke(&shared, &mut worker, &mut waiting, key, scheduled);
+            }
+            WorkerCommand::ReplacedInvoke => {
+                // Nothing to begin, but the locks of an entry are taken: what an
+                // End does while it holds them is done before the worker's next
+                // command.
+                let _lifecycle = registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _scheduler = shared
+                    .invoke_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
     }
@@ -2191,7 +2184,7 @@ fn host_error_from_engine(error: EngineError) -> HostError {
         },
         EngineError::InvalidHeapSize => HostError {
             code: "invalid_heap_size",
-            message: "heap_bytes must be positive",
+            message: "heap_bytes must be at least 2883584, the least V8 holds a heap to",
         },
         EngineError::TooLarge => HostError {
             code: "too_large",
@@ -2622,8 +2615,7 @@ fn serve_connection(
         // writer goes on until every call has its answer.
         response_wake.reader_ended.store(true, Ordering::Release);
         for worker in &host.workers {
-            // Full: the worker has commands queued, and looks meanwhile.
-            let _ = worker.try_send(WorkerCommand::Wake);
+            let _ = worker.send(WorkerCommand::Wake);
         }
     }
     response_wake.close();
@@ -4178,7 +4170,7 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
     let shared_host = Arc::new(OnceLock::new());
     let answer_room = Arc::new(AnswerRoom::default());
     for worker_id in 0..options.worker_count {
-        let (sender, receiver) = mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
+        let (sender, receiver) = command_queue::channel();
         let shared = WorkerShared {
             worker_id: worker_id as u16,
             registry: Arc::clone(&registry),

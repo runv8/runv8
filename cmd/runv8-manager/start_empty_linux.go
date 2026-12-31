@@ -39,8 +39,8 @@ import (
 // (one that ran out before removing any leaves as many). Those left are given a
 // second to empty; an old Host that did not take
 // the kill, or is still there after that second, can still write into it. The
-// runtime directory itself, the lock file and the policy copy stay, and so does
-// a directory in it that runv8 does not make. Only the
+// runtime directory itself, the lock file and the copies of the policy and of the
+// config file stay, and so does a directory in it that runv8 does not make. Only the
 // listed cgroups are ever killed: the subtree root is where this Manager starts
 // its own Hosts. A cgroup that does not empty in time, or an entry that cannot
 // be removed, is logged and does not fail start_empty. emptying holds, by name,
@@ -159,7 +159,8 @@ func startEmpty(ctx, startup context.Context, options managerOptions, lock *mana
 	// after every other name (removeTasksAndAssignments).
 	later := make(map[string]bool)
 	err = eachName(startup, directory, func(name string) error {
-		if name == managerRuntimeWriterLockName || name == filepath.Base(options.policyFile) {
+		// The copy of the config file is this start's, published before the wipe.
+		if name == managerRuntimeWriterLockName || name == filepath.Base(options.policyFile) || name == configCopyName {
 			return nil
 		}
 		if name == "task-services" || name == "assignments" {
