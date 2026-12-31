@@ -218,7 +218,16 @@ const (
 	// The parent of a Pod's slice could not be made to keep the cpuset
 	// controller enabled for its Pod slices; kubelet may replace runv8 Pods
 	// there while Pods come and go.
-	EventNodeCpusetNotKept     = "node.cpuset_not_kept"
+	EventNodeCpusetNotKept = "node.cpuset_not_kept"
+	// The bundle of certificate authorities the node trusts cannot be read, so
+	// that a new https: connection of a Host's fetch() fails; class and errno
+	// say what was wrong. Once for each Host, until it is read again.
+	EventNodeRootsUnreadable = "node.roots_unreadable"
+	// What a Host checks the peers of its new https: connections against from now on:
+	// source node or built_in; count certificate authorities of the node's
+	// bundle, and left_out those left out as they could not be read as
+	// certificates. Of a bundle that is not PEM all through both are 0.
+	EventFetchRoots            = "fetch.roots"
 	EventLauncherStart         = "launcher.start"
 	EventLauncherDelete        = "launcher.delete"
 	EventLauncherLevelKept     = "launcher.level_kept"
@@ -268,7 +277,7 @@ var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, Even
 	EventHostStart, EventHostReady, EventHostStop, EventHostConfigRefused, EventHostConnectionClosed, EventHostConnectionLost,
 	EventHostSummary, EventHostCallForget, EventIsolateCreated, EventIsolateDestroyed, EventInvokeEntered, EventInvokeExited,
 	EventInvokeRejected, EventExecutionTimeoutClaimed, EventExecutionKilled, EventWireViolation,
-	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerAdmissionClosed)
+	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerAdmissionClosed, EventNodeRootsUnreadable, EventFetchRoots)
 
 // Reason codes. A reason is a stable code from this fixed vocabulary.
 var reasons = set(
@@ -319,6 +328,8 @@ var reasons = set(
 	"bootstrap_refused", "pod_limits_declared", "pod_limits_required", "pod_limits_unknown", "modules_run_outside_pod_slices", "pod_slices_may_lose_cpuset", "delete_refused", "delete_response_invalid", "manager_unreachable", "address_mismatch", "publish_failed", "bundle", "register", "bind",
 	"stdio_open", "waiter_limit", "request_write", "cancel_write",
 	"frame_read", "response_envelope", "event_envelope", "event_payload", "response_identity", "response_unmatched", "response_payload",
+	// node.roots_unreadable, and fetch.roots of a bundle with no authority
+	"https_fetch_fails",
 	// Front and Host
 	"startup_failed", "unexpected_signal", "protocol_frame", "writer_stopped", "worker_panic", "heap_limit", "worker_init_failed", "watchdog_init_failed",
 	// Host wire, admission, and execution.

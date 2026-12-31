@@ -2,11 +2,12 @@
 
 use super::diag_exit::{self, Exit};
 use crate::TaskKey;
+use crate::host_runtime::room::Room;
 use crate::wire::Method;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
 };
@@ -45,9 +46,20 @@ pub(super) enum Event {
         request: Arc<str>,
     },
     Pod(PodEvent),
+    /// What `fetch()` checks its `https:` peers against from now on.
+    Roots(Roots),
     Dropped,
     HostSummary,
     Summary,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Roots {
+    /// The built-in list: the Host was passed no bundle.
+    BuiltIn,
+    /// The node's bundle: the certificate authorities taken from it, and the certificates left
+    /// out as unreadable. With none taken, `https:` fails.
+    Node { taken: usize, left: usize },
 }
 
 /// What the Host says of a Pod whose requests it accepts itself.
@@ -230,6 +242,8 @@ pub(super) struct HostCounters {
     /// to keep that within its room.
     waiting_bytes: AtomicU64,
     waiting_closed: AtomicU64,
+    /// What `fetch()` holds, once a Host has it.
+    fetch_room: OnceLock<Arc<Room>>,
     /// Set once the Host serves: from then on host.summary is reported.
     serving: AtomicBool,
 }
@@ -255,6 +269,11 @@ impl HostCounters {
         self.waiting_closed.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The room of `fetch()`, which host.summary reads.
+    pub(super) fn fetch_room(&self, room: Arc<Room>) {
+        let _ = self.fetch_room.set(room);
+    }
+
     fn record_invoke(&self, event: InvokeEvent) {
         let counter = match event {
             InvokeEvent::QueueFull(_) | InvokeEvent::NoRoom => &self.invoke_rejected,
@@ -276,6 +295,10 @@ impl HostCounters {
     fn append(&self, line: &mut String, dropped: Dropped) {
         let depth = self.queue_depth.load(Ordering::Relaxed);
         let high_water = self.queue_high_water.load(Ordering::Relaxed).max(depth);
+        let (fetch_bytes, fetch_refused) = self
+            .fetch_room
+            .get()
+            .map_or((0, 0), |room| (room.held() as u64, room.refused()));
         line.push_str(r#","scope":"host""#);
         for (key, count) in [
             ("queue_depth", depth),
@@ -298,6 +321,8 @@ impl HostCounters {
                 "waiting_closed",
                 self.waiting_closed.load(Ordering::Relaxed),
             ),
+            ("fetch_bytes", fetch_bytes),
+            ("fetch_refused", fetch_refused),
             ("dropped_rate", dropped.rate),
             ("dropped_queue", dropped.queue),
             ("dropped_write", dropped.write),
@@ -429,6 +454,8 @@ impl Event {
             Self::Forget { .. } => (Level::Debug, "host_call.forget"),
             Self::Invoke { kind, .. } => kind.identity(),
             Self::Pod(event) => event.identity(),
+            Self::Roots(Roots::Node { taken: 0, .. }) => (Level::Warn, "fetch.roots"),
+            Self::Roots(_) => (Level::Info, "fetch.roots"),
             Self::Dropped => (Level::Warn, "diag.dropped"),
             Self::HostSummary => (Level::Info, "host.summary"),
             Self::Summary => (Level::Info, "diag.summary"),
@@ -746,6 +773,10 @@ impl Emitter {
         }));
     }
 
+    pub(super) fn roots(&self, roots: Roots) {
+        self.emit(Event::Roots(roots));
+    }
+
     /// Whether the record was queued: the log's limits may drop it.
     pub(super) fn accept_failed(&self, sandbox: &Arc<str>, code: i32, count: u64) -> bool {
         self.emit(Event::Pod(PodEvent::AcceptFailed {
@@ -765,6 +796,7 @@ impl Emitter {
             Event::WorkerPanic(_)
                 | Event::HeapLimitReached
                 | Event::Pod(_)
+                | Event::Roots(_)
                 | Event::Invoke {
                     kind: InvokeEvent::QueueFull(_)
                         | InvokeEvent::NoRoom
@@ -1000,7 +1032,23 @@ fn write_entry(
             kind.append(&mut line, &task, create_seq, &request);
         }
         Event::Pod(event) => event.append(&mut line),
-        Event::Dropped => line.push_str(r#","scope":"process","next":"none""#),
+        Event::Roots(Roots::BuiltIn) => line.push_str(r#","scope":"host","source":"built_in""#),
+        Event::Roots(Roots::Node { taken, left }) => {
+            let (failed, next) = if taken == 0 {
+                (
+                    r#","result":"failed","reason":"https_fetch_fails""#,
+                    r#","next":"operator""#,
+                )
+            } else {
+                ("", "")
+            };
+            write!(
+                line,
+                r#"{failed},"scope":"host"{next},"source":"node","count":{taken},"left_out":{left}"#
+            )
+            .unwrap();
+        }
+        Event::Dropped =>line.push_str(r#","scope":"process","next":"none""#),
         Event::HostSummary => counters.append(&mut line, stats.dropped),
         Event::Summary => {
             let [info, warn, error, debug] = stats.emitted;

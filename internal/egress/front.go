@@ -26,6 +26,7 @@ package egress
 // Host that does not run its road does not answer its client's Check either, and is ended.
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -441,7 +442,7 @@ func (e *Egress) offer(sandbox string, want wantedFront) {
 		body = binary.LittleEndian.AppendUint16(body, uint16(len(text)))
 		body = append(body, text...)
 	}
-	if err := road.writeMessage(roadListen, 0, number, body, file); err != nil {
+	if err := road.writeMessage(context.Background(), roadListen, 0, number, body, file); err != nil {
 		// Nothing of it was sent: a message of the road goes whole or not at all.
 		// The road stays, unless it has been given up; the next notice of the app
 		// tries again.

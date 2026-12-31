@@ -47,10 +47,10 @@ const MAX_REQUEST_BODY: usize = 512 << 10;
 /// What is read and dropped of a body that is too large, to keep its connection, as `net/http`.
 const MAX_DRAINED: usize = 256 << 10;
 const MAX_INPUT: usize = runv8_host::wire::MAX_JSON_BYTES;
-/// Header lines of a request, and of what `handle` returns. The number is bounded apart from the
-/// size: each try to parse a head takes 64 bytes for every line there may be, and a `HeaderMap`
-/// panics past 24,576 names.
-pub(super) const MAX_HEADERS: usize = 1024;
+/// Header lines of a request, of what `handle` returns, and of what `fetch()` sends and gets. The
+/// number is bounded apart from the size: each try to parse a head takes 64 bytes for every line
+/// there may be, and a `HeaderMap` panics past 24,576 names.
+pub(crate) const MAX_HEADERS: usize = 1024;
 /// `net/http`'s limit of a request head; the returned headers are held to it too.
 pub(super) const MAX_HEAD: usize = (1 << 20) + 4096;
 /// The Manager's seats for the Invokes of one Host. A task's call is admitted while what the
@@ -71,6 +71,9 @@ const BUFFERED_BODY: usize = 2048;
 /// `net/http`'s `rstAvoidanceDelay`: with a body left unread, the time from shutting the write
 /// side to the close, for the client to take the answer in before the close resets it.
 const CLOSE_WAIT: Duration = Duration::from_millis(500);
+/// `SO_RCVBUF` of an accepted connection. The kernel doubles it, to the 128 KiB a socket starts
+/// with, and no longer grows it.
+const RECEIVE_BUFFER: libc::c_int = 64 << 10;
 
 /// What the Host says of the socket of a number.
 pub(super) enum Said {
@@ -462,8 +465,7 @@ fn set_options(stream: &TcpStream) {
         (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 9),
         // What is not yet sent stays here, where it is counted, not in the kernel.
         (libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, 16 << 10),
-        // The kernel doubles it, to the 128 KiB a socket starts with, and no longer grows it.
-        (libc::SOL_SOCKET, libc::SO_RCVBUF, 64 << 10),
+        (libc::SOL_SOCKET, libc::SO_RCVBUF, RECEIVE_BUFFER),
     ] {
         let value: libc::c_int = value;
         // SAFETY: an int of the size given, for a descriptor we hold.
@@ -588,6 +590,17 @@ impl AsyncRead for Timed {
     }
 }
 
+impl Timed {
+    /// A write that took only a part of what `hyper` gave leaves the rest to follow: a 503
+    /// written meanwhile would land within it. All `hyper` writes of a request that is owed its
+    /// answer is a `100 Continue`.
+    fn wrote(&self, written: &Poll<io::Result<usize>>, given: usize) {
+        if matches!(written, Poll::Ready(Ok(taken)) if *taken < given) {
+            self.place.owes_nothing();
+        }
+    }
+}
+
 /// Of a connection chosen to be closed, `hyper` writes and closes nothing more: what the kernel
 /// held as it was chosen is all there is to throw away.
 impl AsyncWrite for Timed {
@@ -599,7 +612,9 @@ impl AsyncWrite for Timed {
         if self.place.weight.chosen() {
             return Poll::Pending;
         }
-        Pin::new(&mut self.stream).poll_write(cx, bytes)
+        let written = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        self.wrote(&written, bytes.len());
+        written
     }
 
     fn poll_write_vectored(
@@ -610,7 +625,9 @@ impl AsyncWrite for Timed {
         if self.place.weight.chosen() {
             return Poll::Pending;
         }
-        Pin::new(&mut self.stream).poll_write_vectored(cx, slices)
+        let written = Pin::new(&mut self.stream).poll_write_vectored(cx, slices);
+        self.wrote(&written, slices.iter().map(|slice| slice.len()).sum());
+        written
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -923,6 +940,11 @@ async fn serve(
             .iter()
             .map(|(name, _)| name.as_str().len())
             .sum::<usize>();
+    // While the answer before is going out, a 503 for this request would land within it.
+    let head_only = parts.method == Method::HEAD;
+    if !before.written.get() {
+        place.owes(head_only);
+    }
     // Of lines that repeat a length, only one is in the map, which has room for all.
     if !place.head(head, copies, room::lines(&parts.headers)) {
         return pending().await;
@@ -933,6 +955,7 @@ async fn serve(
             return pending().await;
         }
         before.answer_handed().await;
+        place.owes(head_only);
         place.body(0);
     }
     if head > MAX_HEAD {

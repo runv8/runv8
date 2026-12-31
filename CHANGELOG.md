@@ -23,23 +23,29 @@ upgrade notes of such a version say what is known to have changed.
 ### Added
 
 - `/etc/runv8/config.json` sets the memory of a shared Host (`host.memory`), the memory counted for a
-  Host itself (`host.overhead`), the heap of a container (`container.heap`) and the resident memory
-  at which a Host takes no further container (`host.rss_admission_limit`). Without the file these
-  stay 16 GiB, 128 MiB, 64 MiB and 5 GiB. `runv8-manager --check-config=<file>` checks a file
-  without starting anything and lists the values then in force, `install.sh` checks an existing file
-  with it before it stops a service, and `manager.ready` names the keys whose values are not the defaults
-  (see `deploy/README.md`).
+  Host itself (`host.overhead`), the heap of a container (`container.heap`), the resident memory at
+  which a Host takes no further container (`host.rss_admission_limit`) and two limits of `fetch()`
+  (`fetch.response_body` and `fetch.requests_per_call`). Without the file these stay 16 GiB,
+  128 MiB, 64 MiB, 5 GiB, 8 MiB and 50. `runv8-manager --check-config=<file>` checks a file without
+  starting anything and lists the values then in force, `install.sh` checks an existing file with it
+  before it stops a service, and `manager.ready` names the keys whose values are not the defaults (see
+  `deploy/README.md`).
 - `--host-memory-max-bytes`, which took only 16 GiB, now takes other values too. A placement Manager
   still takes only 16 GiB.
 - A module written the way Cloudflare Workers are, whose default export is an object with a
   `fetch(request, env, ctx)` method, runs as it is, with `Headers`, `Request` and `Response`, and
   `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` and `queueMicrotask`. A request body
   may hold any bytes (`arrayBuffer()`, `bytes()`); a `Response` body is text. Binary `Response`
-  bodies, streaming bodies, outbound `fetch()`, `URL` and `ctx.waitUntil()` are not there yet (see
+  bodies, streaming bodies, `URL` and `ctx.waitUntil()` are not there yet (see
   `examples/README.md`).
-- Such a `fetch` may wait, with a timer for instance, and the Pod's other calls run meanwhile. A
-  call still has 1 s of running time, and one not answered within 30 s of its start fails with
-  HTTP 504 (503 if another call of the Pod runs out of running time first, which ends the
+- Such a module can send `http://` and `https://` requests with `fetch()`. The connections are made
+  in the Pod's network namespace, and `https:` peers are checked against the certificate authorities
+  of the node. Redirects are not followed, bodies come and go whole rather than as streams, a
+  response body may by default be up to 8 MiB (`fetch.response_body`), and one request may call
+  `fetch()` 50 times (`fetch.requests_per_call`) (see `examples/README.md`).
+- The module's `fetch` may wait, for a timer or for `fetch()`, and the Pod's other calls run
+  meanwhile. A call still has 1 s of running time, and one not answered within 30 s of its start
+  fails with HTTP 504 (503 if another call of the Pod runs out of running time first, which ends the
   container).
 
 ### Fixed
@@ -133,8 +139,10 @@ upgrade notes of such a version say what is known to have changed.
 - While a Host runs a Pod's app container, that Host now accepts new connections to the Pod itself, at
   the same address and port. Before, the Manager or Gateway accepted all of them and passed each
   request on. It still does so for `runv8-shared` Pods with `group_by: image` and while no Host has
-  taken over a Pod's socket, and it keeps the connections it has accepted. This changes some answers
-  (see `Behavior changes`).
+  taken over a Pod's socket, and it keeps the connections it has accepted. In a VM with 4 CPUs
+  (x86_64), measured there with one Pod, the median time of a small request went from 0.85 ms in 0.1.2
+  to 0.52 ms, that of a 64 KiB body sent and returned from 3.1 ms to 1.4 ms, and 16 connections got
+  about 4560 answers a second instead of 3450. This changes some answers (see `Behavior changes`).
 - A Host now takes up to 4064 requests at a time instead of 224, waiting ones included. Their inputs
   may come to about 358 MiB together, counting 34 KiB or more for the connection of each request the
   Host accepted itself, and those of the requests a Manager or Gateway passes on to 224 MiB. The
@@ -177,6 +185,11 @@ upgrade notes of such a version say what is known to have changed.
     sending an answer) may take 224 MiB together in a shared Host, and less in a dedicated Host when
     the memory limit of its Pod is small (see `deploy/README.md`). Beyond that, the Host closes
     connections of the Pod whose connections take the most, first the one that has waited longest.
+    For a request whose head has arrived and whose answer is not yet being sent, the Host tries to
+    send HTTP 503 before it closes the connection. It sends none while the answer to an earlier
+    request on the connection is still going out or something it sent has not been acknowledged. A
+    client that is still sending may see the connection reset. Other connections are closed without
+    an answer.
   - When the client leaves, a request that has not started is not run, and a waiting `fetch` runs no
     further timers. JavaScript that is running goes on.
   - A request may have at most 1024 header lines; one with more gets HTTP 431, and an answer with
@@ -207,8 +220,11 @@ upgrade notes of such a version say what is known to have changed.
   file. Without it the Manager starts, but it and its Gateways run with the defaults. Do not add it
   for `runv8-gw@.service`: a Gateway refuses it.
 - A Host now starts only where it may hold 524288 open files, a descriptor for each connection. The
-  units of runv8 set this (`LimitNOFILE=524288`). If a drop-in of your own sets less, take that out
-  before you upgrade.
+  units that run shared Hosts set this (`LimitNOFILE=524288` in `runv8-gw@.service`, and in
+  `runv8-manager.service` of the single-Manager layout), and a dedicated Host is given it with its own
+  unit. If `install.sh` reads a smaller hard limit for the unit that runs your shared Hosts in a
+  drop-in, it names the drop-in and stops before it stops a service or replaces a file: take that line
+  out, or set 524288 or more there, and run it again. It reads decimal numbers and `infinity`.
 - Replace the executables and the units together, as `install.sh` does. A Host of this version does not
   start under a Manager of 0.1.2, nor the other way round.
 - To go back to 0.1.2, first take `--config-file`, and a `--host-memory-max-bytes` other than 16 GiB,
@@ -216,6 +232,24 @@ upgrade notes of such a version say what is known to have changed.
   as before. Putting back only the executables is not enough: a Manager of 0.1.2 does not start with
   the `--config-file` of the new units. 0.1.2 does not read `/etc/runv8/config.json`, so every value
   is the default again.
+
+### Known limits
+
+- A Host and its Manager can still take each other for stopped, which ends the Host and all app
+  containers on it: the Host, when much waits to be sent and the Manager takes none of it for about a
+  second; the Manager, when a request does not fit what the Host has yet to read and the Host makes no
+  room for one to two seconds. It takes large requests or answers that go through the Manager, as with
+  `group_by: image`. 0.1.2 has this limit too, for the requests of all Pods.
+- With containerd, a container can go on running after containerd has given it up, if its request to
+  delete it never reaches the Manager, for example because the Manager does not answer in time. Requests
+  to the Pod get HTTP 503 while a new container of the Pod runs beside it, and deleting the Pod may
+  not succeed. 0.1.2 has this limit too.
+- What the kernel still has to deliver on a connection that a Host has closed uses the memory of the
+  Host but is not counted against the 224 MiB for connections. Many clients that ask for answers and
+  do not read them can bring a Host closer to its memory limit in this way. In 0.1.2 it was the Manager
+  or Gateway that closed these connections.
+- One thread of a Host carries the connections of all its Pods, with the TLS of `fetch()`. How much a
+  Pod that opens many `https:` connections slows the others down has not been measured.
 
 ## 0.1.2 - 2026-12-30
 

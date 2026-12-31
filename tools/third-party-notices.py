@@ -12,6 +12,9 @@ What is generated, and what is typed here:
   - Rust crates: the normal (not build-only, not proc-macro) dependencies of host/ from
     `cargo metadata`, with the license files in their crate directories and below; the Rust standard
     library and its own third-party crates from the toolchain's COPYRIGHT-library.html.
+  - Code that runv8's own sources take from another project is no module or crate: TAKEN below is
+    a table written by hand, of the files that hold it and of what was changed, with the license
+    files taken from the upstream repository at the commit the code was taken from.
   - The prebuilt V8 archive (rusty_v8) is not a list the tools can read: UPSTREAM below is
     a table written by hand. It names what the archive links in, with the license files taken
     from the upstream repositories at the commits that rusty_v8 pins for its version (the
@@ -115,6 +118,27 @@ UPSTREAM = [
     ("Dragonbox", DRAGONBOX_SHA[:12], "Apache-2.0 WITH LLVM-exception OR BSL-1.0",
      [gs("external/github.com/jk-jeon/dragonbox", DRAGONBOX_SHA, p)
       for p in ("LICENSE-Apache2-LLVM", "LICENSE-Boost")], r"jkj::dragonbox::"),
+]
+
+WORKERD_SHA = "d414dccaea47e4ce00b4e9019739efab0c1120f6"
+
+# (name, commit, SPDX expression, repository, copyright line, [license file URLs],
+# [(file here, file there, what it holds and what was changed)]). The name has no space: it is read
+# back from the "Used by" lines.
+TAKEN = [
+    ("workerd", WORKERD_SHA, "Apache-2.0", "https://github.com/cloudflare/workerd",
+     "Copyright (c) 2017-2026 Cloudflare, Inc.",
+     [gh("cloudflare/workerd", WORKERD_SHA, "LICENSE")],
+     [("host/src/net/workerd.rs", "src/rust/cxx/kj-hyper/client.rs",
+       ["The transport of a connection of a pooled HTTP/1.1 client, the resending of a request and",
+        "a response's reason phrase. Changed: the Host's own pool of idle connections; the kj types",
+        "and the WebSocket, CONNECT, proxy and tunnel paths are left out; bodies are whole; other",
+        "limits of a response head; the transport counts the memory the connection holds."]),
+      ("host/src/net/workerd_tls.rs", "src/rust/cxx/kj-hyper/tls.rs",
+       ["The TLS client configuration and handshake. Changed: one configuration for the process,",
+        "with the node's certificate authorities or those of webpki-roots; no platform verifier,",
+        "client certificates, extra trust or server side; no session resumption; ring alone",
+        "verifies signatures; HTTP/1.1 only."])]),
 ]
 
 # What a V8 build can link in (some of it from the same repositories) and this archive does not:
@@ -323,14 +347,34 @@ def fetch(url, cache):
         return f.read().decode("utf-8", "replace")
 
 
+def license_files(urls, cache):
+    return {url.split("?")[0].rsplit("/", 1)[1]: fetch(url, cache) for url in urls}
+
+
 def upstream_components(cache):
-    components = []
-    for name, version, spdx, urls, _ in UPSTREAM:
-        files = {}
-        for url in urls:
-            files[url.split("?")[0].rsplit("/", 1)[1]] = fetch(url, cache)
-        components.append((name, version, spdx, files))
-    return components
+    return [(name, version, spdx, license_files(urls, cache)) for name, version, spdx, urls, _ in UPSTREAM]
+
+
+def taken_components(cache):
+    return [(name, sha[:12], spdx, license_files(urls, cache)) for name, sha, spdx, _, _, urls, _ in TAKEN]
+
+
+def taken_section():
+    """What is said of the code in TAKEN, between the component list and the license texts."""
+    out = [
+        "CODE TAKEN INTO RUNV8'S OWN SOURCES",
+        "",
+        "These files of runv8-host hold code of another project, changed for runv8. The header of each",
+        "lists the changes in full. The license texts are below.",
+    ]
+    for name, sha, spdx, repository, copyright_line, _, files in TAKEN:
+        out += ["", "%s, %s, commit %s  [%s]" % (name, repository, sha, spdx), copyright_line]
+        for here, there, what in files:
+            if not os.path.isfile(os.path.join(ROOT, here)):
+                die("TAKEN names %s, which is not there: update the table in this script" % here)
+            out += ["", "  %s, from %s" % (here, there)]
+            out += ["    " + line for line in what]
+    return "\n".join(out)
 
 
 def normalize(text):
@@ -361,7 +405,7 @@ def render(components):
         "",
     ]
     out += [component_line(c) for c in sorted(components, key=lambda c: (c[0], c[1]))]
-    out.append("")
+    out += ["", taken_section(), ""]
     for key in sorted(texts, key=lambda k: (sorted(users[k])[0][0], sorted(users[k])[0][2], k)):
         out += ["", RULE, "", "Used by:"]
         out += ["  %s %s (%s)" % u for u in sorted(users[key])]
@@ -372,7 +416,8 @@ def render(components):
 def parse(text):
     """The component lines and the (users, text) blocks of a THIRD_PARTY_NOTICES."""
     head, *blocks = text.split("\n" + RULE + "\n\nUsed by:\n")
-    lines = set(head.split("\nCOMPONENTS\n\n", 1)[1].strip("\n").split("\n"))
+    # The list ends at the first empty line.
+    lines = set(head.split("\nCOMPONENTS\n\n", 1)[1].split("\n\n", 1)[0].strip("\n").split("\n"))
     parsed = []
     for block in blocks:
         listing, body = block.split("\n" + THIN + "\n", 1)
@@ -386,14 +431,19 @@ def parse(text):
 
 def check_local(components):
     """The committed file against what the tree and the toolchain give now: the whole component list
-    (the V8 table's rows included) and the license texts of the Go modules and Rust crates."""
+    (the rows of the two tables included), what is said of the taken code, and the license texts of
+    the Go modules and Rust crates."""
     with open(os.path.join(ROOT, "THIRD_PARTY_NOTICES")) as f:
-        lines, blocks = parse(f.read())
-    # The rows of the V8 table too (name, version, license), but not their texts: those need the network.
+        text = f.read()
+    lines, blocks = parse(text)
+    # The rows of the tables too (name, version, license), but not their texts: those need the network.
     expected = {component_line(c) for c in components} | {component_line((n, v, s, None)) for n, v, s, _, _ in UPSTREAM}
+    expected |= {component_line((row[0], row[1][:12], row[2], None)) for row in TAKEN}
     actual = {line for line in lines if line.strip()}
-    problems = ["listed but not in the tree or the V8 table now: " + l.strip() for l in sorted(actual - expected)]
-    problems += ["in the tree or the V8 table but not listed: " + l.strip() for l in sorted(expected - actual)]
+    problems = ["listed but not in the tree or the tables now: " + l.strip() for l in sorted(actual - expected)]
+    problems += ["in the tree or the tables but not listed: " + l.strip() for l in sorted(expected - actual)]
+    if "\n\n" + taken_section() + "\n\n" not in text:
+        problems.append("what is said of the code taken into runv8's own sources differs from the file")
     for name, version, _, files in components:
         for filename, text in files.items():
             if not any((name, version, filename) in users and body == normalize(text) for users, body in blocks):
@@ -437,7 +487,7 @@ def main():
     if args.check_local:
         check_local(go_components() + rust_components())
         return
-    components = go_components() + rust_components() + upstream_components(args.cache)
+    components = go_components() + rust_components() + upstream_components(args.cache) + taken_components(args.cache)
     text = render(components)
     target = os.path.join(ROOT, "THIRD_PARTY_NOTICES")
     if args.check:

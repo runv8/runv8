@@ -86,6 +86,7 @@ The installer stops before it replaces any file if one of these conditions appli
 - For containerd: `/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.overlayfs` or a directory above it is a symbolic link. runv8 follows no link on the way to the images, so no container could be created. To keep the data elsewhere, mount that storage at `/var/lib/rancher`, for example. (`install.sh` supports only the default data directory of k3s, `/var/lib/rancher/k3s`.)
 - The service of the runtime you install for (`k3s.service` or `crio.service`) already uses a different file named `60-runv8-placement.conf`, in another directory (`/run/systemd/system/crio.service.d/`, for example). The one that `install.sh` installs would hide it.
 - `/etc/runv8/policy.json` is, through a bind mount for example, the same file as `/run/runv8/policy.json` or `/run/runv8-ded/policy.json`, the copies that the services make of it when they start. The same applies to `/etc/runv8/config.json` and the `config.json` of those two directories.
+- A drop-in leaves the unit that runs the layout's shared Hosts (`runv8-gw@.service`, or `runv8-manager.service` with `--single-manager`) a hard limit of open files (`LimitNOFILE=`) below 524288: a Host does not start with less. `install.sh` names the unit, the drop-in and the value. A lower soft limit alone is no reason: a Host raises it to the hard one. For this it reads the `.conf` drop-ins of that unit (of `runv8-gw@.service`, also those of each Gateway instance that has a directory of its own), and those for all `runv8-*` services or all services (`runv8-.service.d`, `service.d`), in `systemd/system/` under `/etc`, `/run`, `/usr/local/lib` and `/usr/lib`. It reads decimal numbers and `infinity`, and takes another form (`0x80000`, for example) as enough: a Host with too low a limit then does not start.
 - The path to `/etc/runv8/policy.json` or `/etc/runv8/config.json` passes through a symbolic link that the installer replaces or removes. The installer also stops if one of these files is the same file as one it replaces or removes, for example through a bind mount or a hard link. The installer checks only these two files for these dependencies. Make sure your other symbolic links do not depend on files or links that the installer replaces or removes.
 
 Keep installation directories, configuration files, runtime executables and all paths leading to them outside runv8's runtime directories (`/run/runv8*`). This includes files referenced by your drop-ins, such as files specified by `EnvironmentFile=`. The installer does not check those files. This rule also applies to bind mounts of these directories and their contents. A runv8 service can delete files there when it stops, and a Manager can delete them when it starts, even after the installer has completed its checks.
@@ -249,7 +250,7 @@ In both, with the default restart policy, kubelet recreates the containers of th
 
 ## Settings (`/etc/runv8/config.json`)
 
-The memory of Hosts and containers can be set in `/etc/runv8/config.json`. `install.sh` neither creates nor changes this file. Without it every value is the default, and only what it writes changes:
+The memory of Hosts and containers, and two limits of `fetch()`, can be set in `/etc/runv8/config.json`. `install.sh` neither creates nor changes this file. Without it every value is the default, and only what it writes changes:
 
 ```json
 {"version":1,"host":{"memory":"8Gi"},"container":{"heap":"128Mi"}}
@@ -269,12 +270,16 @@ If a drop-in of your own replaces the `ExecStart=` of `runv8-manager.service` or
 | `host.overhead` | `128Mi` | The memory counted for a Host itself, besides the heaps of its app containers |
 | `container.heap` | `64Mi` | The V8 heap limit of each app container, and the memory counted for it |
 | `host.rss_admission_limit` | `5Gi` | A Host takes no further app container while its resident memory is at or above this, or at or above `host.memory` less `container.heap` if that is lower (for a dedicated Host, the Pod's memory limit less `container.heap`). It may be larger than `host.memory` |
+| `fetch.response_body` | `8Mi` | The most the body of one response of `fetch()` may have |
+| `fetch.requests_per_call` | `50` | The most times one call of a module may call `fetch()`. A whole number, not a string |
 
 Limits of the values:
 
 - `container.heap` is at least 2883584 bytes, because V8 cannot hold a heap to less. V8 is given it cut down to whole pages of 256 KiB.
 - `host.memory` is cut down to whole memory pages, as the kernel does, and must then hold `host.overhead` plus one `container.heap`. A shared Host takes at most as many app containers as fit this way, and never more than 512.
 - A dedicated Pod needs a memory limit of at least `host.overhead` plus `container.heap`, rounded up to whole pages: 192 MiB with the defaults. The requests, answers and connections of the Pod are held in this memory too, so give a Pod that takes many large ones at a time more than the least. The connections on which no request is with the module may take a third of what the limit leaves beside these two values, but at least about 35 MiB (which is what a limit below about 298 MiB gives with the defaults) and at most 224 MiB. 35 MiB is room for 65 bodies of 512 KiB that are being received, when their headers are small and nothing else is waiting; beyond it the Host closes connections.
+- `fetch.response_body` is at most `108Mi`. The `fetch()` requests of a Host share one room of memory, 224 MiB on a shared Host, and a container takes more of it only while what it then holds is no more than what is free, so allow twice `fetch.response_body` for a body that comes without a length: its buffer grows by doubling. A dedicated Host's room is a third of what the Pod's limit leaves beside `host.overhead` and `container.heap`, at most 224 MiB, and at least twice `fetch.response_body` plus 8 MiB: 24 MiB with the default. A larger `response_body` raises that least, also for a Pod whose limit is too small to hold it.
+- `fetch.requests_per_call` is from 1 to 4294967295. Requests beyond the six that may be without a response wait to be sent. A body given as bytes is copied when `fetch()` is called, and the copies (at most 512 KiB each) are outside the V8 heap limit, so a larger number lets waiting requests take more memory.
 
 **Take care when you make `host.memory` or `host.overhead` smaller.** Only the heaps reserved for the containers and `host.overhead` are counted against a Host's memory. Modules, connections, the inputs of requests, answers that are not sent yet and queued log records are not counted, and `host.overhead` is an estimate that nothing enforces. When a Host runs out of memory, all app containers on it end together.
 

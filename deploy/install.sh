@@ -366,6 +366,73 @@ EOF
 }
 check_ways
 
+# A shared Host takes the limit of open files of the unit that runs it, and does not start with less
+# than that unit sets: a drop-in can set less. systemd cannot be asked for the value that will be in
+# effect: until the new units are in place it answers for the old ones, and it lists no drop-in of a
+# unit that it does not have. So the drop-ins are read as systemd takes them: of those with one name the
+# one in the first of these directories, there the unit's before its template's and the prefix's, and
+# those of all services last; then in the order of the names. This script's own are replaced or removed.
+unit_roots="$UNITS /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system"
+take_drop_in() {
+	case " $cri_o_dropins " in *" $1 "*) return 0 ;; esac
+	case "$newline$drop_ins_of" in *"$newline${1##*/}/"*) return 0 ;; esac
+	drop_ins_of="$drop_ins_of${1##*/}/$1$newline"
+}
+# check_limit <unit> [<its template>]: refuses when the drop-ins leave the hard limit below $need. The
+# Host raises its soft limit to the hard one.
+check_limit() {
+	drop_ins_of= short=
+	for root in $unit_roots; do
+		for of in "$1" ${2+"$2"} runv8-.service; do found_in take_drop_in "$root/$of.d" '[!.]*.conf' '-maxdepth 1'; done
+	done
+	for root in $unit_roots; do found_in take_drop_in "$root/service.d" '[!.]*.conf' '-maxdepth 1'; done
+	drop_ins_of=$(sort -t/ -k1,1 <<EOF
+$drop_ins_of
+EOF
+	) || refuse "the drop-ins of $1 could not be put in order"
+	while IFS= read -r line; do
+		f=${line#*/}
+		# an empty line, or a drop-in that is turned off
+		[ -n "$line" ] && [ ! "$f" -ef /dev/null ] || continue
+		[ -f "$f" ] && said=$(awk -v need="$need" '
+			function count(s) { return s == "infinity" || s ~ /^(0|[1-9][0-9]*)$/ }
+			/^[ \t]*\[/ { service = /^[ \t]*\[Service\][ \t\r]*$/; next }
+			service && /^[ \t]*LimitNOFILE[ \t]*=/ {
+				sub(/^[^=]*=[ \t]*/, "")
+				sub(/[ \t\r]+$/, "")
+				if ($0 == "") next # systemd ignores an empty value
+				n = split($0, part, ":")
+				# systemd ignores a line with a blank before the colon or before infinity
+				if (n == 2 && (part[1] ~ /[ \t]$/ || part[2] ~ /^[ \t]+infinity$/)) next
+				if (n == 2) sub(/^[ \t]+/, "", part[2])
+				# Another form counts as enough: a Host refuses a low limit itself, and no sound node is refused.
+				if (n > 2 || !count(part[1]) || !count(part[n])) { hard = "infinity"; next }
+				# systemd ignores a soft limit above the hard one
+				if (part[n] != "infinity" && (part[1] == "infinity" || part[1] + 0 > part[n] + 0)) next
+				hard = part[n]
+			}
+			END { if (hard != "") print (hard == "infinity" || hard + 0 >= need + 0 ? "enough" : hard) }' "$f") ||
+			refuse "$f could not be read"
+		case "$said" in
+		'') ;;
+		enough) short= ;;
+		*) short=$said short_in=$f ;;
+		esac
+	done <<EOF
+$drop_ins_of
+EOF
+	[ -z "$short" ] || refuse "$short_in sets the hard limit of open files (LimitNOFILE) of $1 to $short, and runv8 needs $need. Remove that line, or set $need or more there, and run install.sh again"
+}
+# check_instance_limit <path>: the same for a Gateway that has a drop-in directory of its own. The
+# Manager names its Gateways with 32 lowercase hexadecimal digits.
+check_instance_limit() {
+	id=${1##*/runv8-gw@}
+	id=${id%.service.d}
+	case "$id" in *[!0-9a-f]*) return 0 ;; esac
+	[ "${#id}" = 32 ] || return 0
+	gone "$1" -L || case "$seen" in *" directory "*) check_limit "runv8-gw@$id.service" runv8-gw@.service ;; esac
+}
+
 # may_come: what does not have to be there. SELinux is on where its file is.
 k3s= may_come="$places /sys/fs/selinux/enforce $config"
 k3s_runs() { ! gone "$K3S" -L && case "$seen" in *" regular "*) [ -x "$K3S" ] ;; *) false ;; esac; }
@@ -456,6 +523,21 @@ done
 if ! gone "$config"; then
 	check_out=$(bin/runv8-manager --check-config="$config" 2>&1) || refuse "$config is not accepted by this release: $check_out
   Fix the file (deploy/README.md describes it) and run install.sh again"
+fi
+
+# Only the drop-ins of the unit that runs this layout's shared Hosts are looked at, for the number in
+# its file. A Host of a dedicated Pod is given its limit with its own unit.
+case "$mode" in
+gateway) limit_source=deploy/runv8-gw@.service ;;
+single) limit_source=deploy/single/runv8-manager.service ;;
+esac
+need=$(sed -n 's/^LimitNOFILE=\([0-9][0-9]*\)$/\1/p' "$limit_source") && [ -n "$need" ] ||
+	refuse "LimitNOFILE could not be read from $limit_source"
+if [ "$mode" = gateway ]; then
+	check_limit runv8-gw@.service
+	for root in $unit_roots; do found_in check_instance_limit "$root" 'runv8-gw@?*.service.d' '-maxdepth 1'; done
+else
+	check_limit runv8-manager.service
 fi
 
 # The policy must be one the new Manager accepts, and the new binary is asked once, here, before a service

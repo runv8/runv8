@@ -75,7 +75,8 @@ struct HostError {
 
 enum WorkerResult {
     Unit,
-    Initialized(u16),
+    /// The task's worker, and whether its module may use `fetch()`.
+    Initialized(u16, bool),
     Output(String),
 }
 
@@ -602,10 +603,19 @@ impl Host {
         else {
             return;
         };
+        let host = Arc::downgrade(self);
         net::open(
             road,
+            self.workers.len(),
             front::FrontHost::new(Arc::downgrade(self)),
             self.rooms,
+            Box::new(move |worker| {
+                if let Some(host) = host.upgrade()
+                    && let Some(sender) = host.workers.get(usize::from(worker))
+                {
+                    sender.nudge();
+                }
+            }),
             asked,
         );
     }
@@ -1769,13 +1779,15 @@ fn worker_loop(
         waiting::end_overdue(&shared, &mut worker, &mut waiting);
         carry_out_reserved_destructions(&mut worker, &mut waiting, &shared, &ack_wake);
         let command = if waiting.is_empty() {
+            // What still comes for calls that are over.
+            net::discard(worker_id);
             let Ok(command) = receiver.recv() else {
                 break;
             };
             command
         } else {
-            // One due timer, then one command: neither holds up the other.
-            let ran = waiting::run_due_timer(&shared, &mut worker, &mut waiting);
+            // One due turn, then one command: neither holds up the other.
+            let ran = waiting::run_due_turn(&shared, &mut worker, &mut waiting);
             match receiver.try_recv() {
                 Ok(command) => command,
                 Err(mpsc::TryRecvError::Disconnected) => break,
@@ -1828,7 +1840,7 @@ fn worker_loop(
                     terminal_receipts,
                     log_sink,
                 );
-                let initialized = matches!(reply.result, Ok(WorkerResult::Initialized(_)));
+                let initialized = matches!(reply.result, Ok(WorkerResult::Initialized(..)));
                 complete_initialization(
                     &key,
                     &gate,
@@ -1920,11 +1932,11 @@ fn process_prepared_initialization(
     let result = match attempt {
         Some(GatedInitializationEntry::Entered(entered)) => worker
             .initialize_after_entry(key, entered)
-            .map(|_| WorkerResult::Initialized(worker_id))
+            .map(|_| WorkerResult::Initialized(worker_id, worker.fetches(key)))
             .map_err(host_error_from_engine),
         Some(GatedInitializationEntry::Rejected(rejected)) => worker
             .reject_prepared_initialization(key, rejected)
-            .map(|_| WorkerResult::Initialized(worker_id))
+            .map(|_| WorkerResult::Initialized(worker_id, worker.fetches(key)))
             .map_err(host_error_from_engine),
         None => {
             drop(pending);
@@ -2245,7 +2257,7 @@ fn carry_out_reserved_destructions(
             .get(&request.key)
             .is_some_and(|entry| entry.phase == TaskPhase::Terminating);
         let destroyed = pending.then(|| {
-            waiting.end_task(&request.key);
+            waiting.end_task(worker, &request.key);
             worker.destroy_idle(&request.key)
         });
         let mut lifecycle = registry
@@ -2500,7 +2512,7 @@ struct DescriptorReader<'a> {
 impl io::Read for DescriptorReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let (read, passed) = net::receive_message(self.stream.as_raw_fd(), buffer, 0)?;
-        if let Some(passed) = passed {
+        if let net::Passed::Descriptor(passed) = passed {
             *self.passed = Some(passed);
         }
         Ok(read)
@@ -3629,11 +3641,12 @@ fn response_dispatch_loop(
             };
             let ticket = pending_initialize.remove(index);
             let response = match reply.result {
-                Ok(WorkerResult::Initialized(actual)) if actual == ticket.worker_id => {
+                Ok(WorkerResult::Initialized(actual, fetch)) if actual == ticket.worker_id => {
                     success_response(
                         &ticket.request_id,
                         &InitializeResult {
                             worker_id: ticket.worker_id,
+                            fetch,
                         },
                     )
                     .unwrap_or_else(|error| failure_response(&ticket.request_id, error))
@@ -4008,6 +4021,7 @@ struct StartupOptions {
     // unless the starter names others (--managed-listeners=CONTROL,INVOKE).
     managed_listener_fds: (libc::c_int, libc::c_int),
     rooms: net::Sizes,
+    fetch: net::FetchLimits,
     debug: bool,
 }
 
@@ -4033,7 +4047,7 @@ fn parse_managed_listener_fds(value: &str) -> io::Result<(libc::c_int, libc::c_i
 }
 
 const STARTUP_ARGS_EXPECTED: &str =
-    "expected socket paths, room bytes, optional worker count, log level, and managed fd 3";
+    "expected socket paths, room bytes, fetch limits, optional worker count, log level, and managed fd 3";
 
 fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<StartupOptions> {
     let mut control = None;
@@ -4043,6 +4057,7 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
     let mut managed_listeners = false;
     let mut managed_listener_fds = DEFAULT_MANAGED_LISTENER_FDS;
     let mut rooms = None;
+    let mut fetch = None;
     let mut debug = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -4084,7 +4099,22 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
                         .ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::InvalidInput,
-                                "room bytes must be three sizes: input,answer,waiting",
+                                "room bytes must be four sizes: input,answer,waiting,fetch",
+                            )
+                        })?,
+                );
+            }
+            Some("--fetch-limits") if fetch.is_none() => {
+                let value = args.next();
+                fetch = Some(
+                    value
+                        .as_deref()
+                        .and_then(|value| value.to_str())
+                        .and_then(net::FetchLimits::parse)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "fetch limits must be two numbers from 1: response_body,requests_per_call",
                             )
                         })?,
                 );
@@ -4138,6 +4168,8 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
     }
     let rooms = rooms
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "room bytes are required"))?;
+    let fetch = fetch
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "fetch limits are required"))?;
     Ok(StartupOptions {
         control_path,
         invoke_path,
@@ -4146,6 +4178,7 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
         managed_listeners,
         managed_listener_fds,
         rooms,
+        fetch,
         debug: debug.unwrap_or(false),
     })
 }
@@ -4462,6 +4495,7 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
     // Given to the workers once the Host is made.
     let shared_host = Arc::new(OnceLock::new());
     let answer_room = Room::new(options.rooms.answer);
+    net::set_fetch_limits(options.fetch);
     for worker_id in 0..options.worker_count {
         let (sender, receiver) = command_queue::channel();
         let shared = WorkerShared {

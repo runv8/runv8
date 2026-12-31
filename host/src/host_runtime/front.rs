@@ -26,7 +26,7 @@ use super::{
     worker_unavailable,
 };
 use crate::deadline::ExecutionStartGate;
-use crate::diag_log::HostCounters;
+use crate::diag_log::{Emitter, HostCounters};
 use crate::host_runtime::room::Seats;
 
 /// Set on the sequence of a call the Host admitted for a connection of its own, so that the
@@ -263,6 +263,11 @@ impl FrontHost {
                 .as_ref()
                 .is_some_and(|log| log.accept_failed(sandbox, code, count))
         })
+    }
+
+    /// The log of a Host that records.
+    pub(crate) fn diagnostics(&self) -> Option<Emitter> {
+        self.0.upgrade()?.diagnostics.clone()
     }
 
     /// The counters of `host.summary`, of a Host that reports.

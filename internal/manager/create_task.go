@@ -755,7 +755,8 @@ func (c *createCall) placeApp() (bool, error) {
 	}
 	// The heap of this task is all that is known of as the Host starts.
 	groupHost := hostpool.GroupHost{SingleSandbox: group == task.SandboxID, Pod: dedicatedPod,
-		RoomBytes: hostRooms(dedicatedPod, request.HeapBytes, m.cfg.Limits.CommonHostCostBytes)}
+		RoomBytes: hostRooms(dedicatedPod, request.HeapBytes, m.cfg.Limits.CommonHostCostBytes, m.cfg.Fetch.ResponseBodyBytes),
+		Fetch:     m.cfg.Fetch}
 	startup, hostIdentity, backend, hostErr := m.joinHostStartupLocked(createCtx, group, groupHost)
 	m.unlockRPC()
 	if startup != nil {

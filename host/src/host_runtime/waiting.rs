@@ -19,6 +19,7 @@ use super::{
 use crate::deadline::ExecutionStartGate;
 use crate::diag_log::CompletedInvoke;
 use crate::log_queue::LogQueue;
+use crate::net;
 use crate::reason;
 use crate::worker::{OPERATION_LIMIT, TurnInput, Turned, Worker};
 use crate::workers::{Answer, Output, Own, Ran};
@@ -179,7 +180,9 @@ impl WaitingCalls {
     }
 
     /// Ends a task's waiting calls, before the task is destroyed.
-    pub(super) fn end_task(&mut self, key: &TaskKey) {
+    pub(super) fn end_task(&mut self, worker: &Worker, key: &TaskKey) {
+        // A call's requests end before the call is answered.
+        worker.end_fetches(key);
         for call in self.0.remove(key).unwrap_or_default() {
             call.work.gate.record_completed(
                 key,
@@ -198,8 +201,8 @@ pub(super) enum TurnOf {
         work: QueuedInvoke,
         entered: Instant,
     },
-    /// A timer of the waiting call of this number.
-    Timer(u64),
+    /// A timer, or the results of requests, of the waiting call of this number.
+    Later(u64),
 }
 
 /// Ends a turn that was entered.
@@ -231,7 +234,7 @@ pub(super) fn end_turn(
             call = Some((work, entered));
             owner
         }
-        TurnOf::Timer(number) => {
+        TurnOf::Later(number) => {
             let Some(owner) = waiting.get_mut(key, number) else {
                 return;
             };
@@ -529,17 +532,37 @@ pub(super) fn end_overdue(shared: &WorkerShared, worker: &mut Worker, waiting: &
     }
 }
 
-/// Runs the earliest timer that is due, as a turn of its call. False: none was due.
-pub(super) fn run_due_timer(
+/// Runs, as a turn of its call, what is due first: the earliest timer, or what came for the
+/// requests of a call. False: nothing was due.
+pub(super) fn run_due_turn(
     shared: &WorkerShared,
     worker: &mut Worker,
     waiting: &mut WaitingCalls,
 ) -> bool {
-    let Some((key, number)) = waiting.earliest_due(Instant::now()) else {
+    let timer = waiting.earliest_due(Instant::now());
+    let arrived = net::oldest(shared.worker_id).filter(|at| {
+        timer.as_ref().is_none_or(|(key, number)| {
+            waiting
+                .get_mut(key, *number)
+                .and_then(|call| call.next)
+                .is_none_or(|due| *at <= due)
+        })
+    });
+    let mut events = Vec::new();
+    let (key, number) = if arrived.is_some() {
+        events = net::take_call(shared.worker_id);
+        let Some(first) = events.first() else {
+            return false;
+        };
+        (first.key.clone(), first.call)
+    } else if let Some(timer) = timer {
+        timer
+    } else {
         return false;
     };
+    // What came for a call that no longer waits is dropped here.
     let Some(call) = waiting.get_mut(&key, number) else {
-        return false;
+        return true;
     };
     let left = OPERATION_LIMIT.saturating_sub(call.used);
     let gate = Arc::new(ExecutionStartGate::new());
@@ -592,8 +615,11 @@ pub(super) fn run_due_timer(
                     let unsent = Arc::clone(&entry.unsent_bytes);
                     Some((prepared, TaskRoom::new(&shared.answer_room, unsent)))
                 }
-                // Nothing ran: the timer stays due.
-                Ok(None) => return true,
+                // Nothing ran: the timer stays due, and what came waits.
+                Ok(None) => {
+                    net::put_back(shared.worker_id, events);
+                    return true;
+                }
                 Err(_) => {
                     call.next = None;
                     return true;
@@ -601,10 +627,13 @@ pub(super) fn run_due_timer(
             }
         }
     };
+    let input = if events.is_empty() {
+        TurnInput::Timer(number)
+    } else {
+        TurnInput::Responses(number, &mut events)
+    };
     let turned = match prepared {
-        Some((prepared, answers)) => {
-            worker.run_turn(&key, TurnInput::Timer(number), prepared, &answers)
-        }
+        Some((prepared, answers)) => worker.run_turn(&key, input, prepared, &answers),
         // Nothing left of its running time: the task ends as for a turn past its deadline.
         None => {
             call.work.gate.record_expired(&key, call.entered.elapsed());
@@ -616,6 +645,9 @@ pub(super) fn run_due_timer(
                 })
         }
     };
-    end_turn(shared, worker, waiting, &key, TurnOf::Timer(number), turned);
+    // What came is the isolate's now, in its heap or, for the bytes of a body, in an ArrayBuffer
+    // of its own: what `fetch()` held of the room is given back.
+    drop(events);
+    end_turn(shared, worker, waiting, &key, TurnOf::Later(number), turned);
     true
 }

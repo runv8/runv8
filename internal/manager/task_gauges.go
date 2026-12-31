@@ -16,7 +16,7 @@ func (m *Manager) setGroupUsageLocked(group string, usage hostUsage) {
 }
 
 func (m *Manager) retainTaskLocked(task *taskRecord) {
-	m.removeTaskLocked(task.Key)
+	m.unindexTaskLocked(task.Key)
 	m.tasks[task.Key] = task
 	if m.sandboxTasks == nil {
 		m.sandboxTasks = make(map[string]map[hostproto.TaskKey]*taskRecord)
@@ -29,6 +29,36 @@ func (m *Manager) retainTaskLocked(task *taskRecord) {
 }
 
 func (m *Manager) removeTaskLocked(key hostproto.TaskKey) {
+	m.endFetchesLocked(m.tasks[key])
+	m.unindexTaskLocked(key)
+}
+
+// endFetchesLocked closes what is left of a task's requests of fetch().
+func (m *Manager) endFetchesLocked(task *taskRecord) {
+	if task != nil && task.fetches && m.deps.Egress != nil {
+		m.deps.Egress.TaskEnded(task.Key)
+	}
+}
+
+// EgressTask tells, of a task that still runs, the sandbox it is of and its
+// bundle: what its requests of fetch() go through.
+func (m *Manager) EgressTask(key hostproto.TaskKey) (sandboxID, bundleDir string, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task := m.tasks[key]
+	if task == nil || fetchesOver(task) {
+		return "", "", false
+	}
+	return task.SandboxID, task.BundleDir, true
+}
+
+// fetchesOver reports whether a task's module runs no more: what its requests
+// left open, idle connections included, is closed then.
+func fetchesOver(task *taskRecord) bool {
+	return task.Finalized || task.State == StateStopped || task.State == StateDeleted
+}
+
+func (m *Manager) unindexTaskLocked(key hostproto.TaskKey) {
 	task := m.tasks[key]
 	if task == nil {
 		return
@@ -63,6 +93,9 @@ func (m *Manager) setTaskLifecycleLocked(task *taskRecord, state State, finalize
 	}
 	task.State, task.Finalized = state, finalized
 	m.markFrontLocked(task.SandboxID)
+	if fetchesOver(task) {
+		m.endFetchesLocked(task)
+	}
 	if task.Kind == TaskInfra && (state == StateDeleted || finalized) {
 		m.noteInfraGoneLocked(task.SandboxID, task.SandboxIncarnation)
 	}

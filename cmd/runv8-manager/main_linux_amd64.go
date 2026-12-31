@@ -29,6 +29,7 @@ import (
 	"github.com/runv8/runv8/internal/diaglog"
 	"github.com/runv8/runv8/internal/egress"
 	"github.com/runv8/runv8/internal/hostpool"
+	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/launchsvc"
 	"github.com/runv8/runv8/internal/manager"
 	"github.com/runv8/runv8/internal/placement"
@@ -469,6 +470,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		AbandonedSandboxAfter: options.abandonedSandboxAfter,
 		HostMemoryMaxBytes:    options.hostMemoryMaxBytes,
 		Limits:                limits,
+		Fetch:                 hostpool.FetchLimits{ResponseBodyBytes: options.fetchResponseBodyBytes, RequestsPerCall: uint32(options.fetchRequestsPerCall)},
 		RuntimeDir:            options.runtimeDir,
 		ManagerSocket:         options.managerSocket,
 		StartupTimeout:        supervisor.MaxStartupTimeout,
@@ -489,11 +491,20 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 			stdioRoots: options.stdioRoots, rootfsRoots: options.rootfsRoots, publicationRoot: placementRoot, gatewayLeases: leases,
 		},
 	}
+	var egressTasks atomic.Pointer[manager.Manager]
 	managerDependencies.Egress = egress.New(egress.Config{
+		Task: func(key hostproto.TaskKey) (string, string, bool) {
+			if managed := egressTasks.Load(); managed != nil {
+				return managed.EgressTask(key)
+			}
+			return "", "", false
+		},
+		NetNS: sandboxes.PodNetNS,
 		Front: func(sandboxID, runID string) (egress.FrontSocket, bool) {
 			socket := sandboxes.FrontSocket(sandboxID, runID)
 			return socket, socket != nil
 		},
+		Diag: logs.writer,
 	})
 	if leases != nil {
 		managerConfig.TaskServiceRuntimeDir = placementRoot
@@ -545,6 +556,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		return fmt.Errorf("recover manager state: %w", err)
 	}
 	dumpManager.Store(managed)
+	egressTasks.Store(managed)
 	cleanup.beginManagerClose = managed.BeginClose
 	cleanup.waitManagerClose = waitForManagerClose(managed.Close)
 	logs.stage = "socket_owner"

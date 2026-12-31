@@ -3,11 +3,12 @@
 Run JavaScript tasks in V8 on Linux x86-64 as Kubernetes Pods. A Pod with
 `runtimeClassName: runv8-shared` is served by a V8 isolate: the Pod's own HTTP endpoint (the
 Front, port 8080) calls the module's `handle` function, or the `fetch` method of its default export
-as [Cloudflare Workers write it](examples/README.md#modules-written-the-way-cloudflare-workers-are)
-(text bodies only so far). Kubernetes places, restarts and exposes (Service) these Pods like any
-other, and `kubectl` shows their logs and events. runv8 is installed on a single node, for the
-containerd that k3s brings or for CRI-O (under k3s or another Kubernetes distribution). What
-`kubectl top` shows of these Pods has limits, above all with CRI-O
+as [Cloudflare Workers write it](examples/README.md#modules-written-the-way-cloudflare-workers-are),
+which can also [`fetch()`](examples/README.md#fetch) from other servers over HTTP and HTTPS (the
+responses a module returns are text only so far). Kubernetes places, restarts and exposes (Service)
+these Pods like any other, and `kubectl` shows their logs and events. runv8 is installed on a single
+node, for the containerd that k3s brings or for CRI-O (under k3s or another Kubernetes
+distribution). What `kubectl top` shows of these Pods has limits, above all with CRI-O
 (see [`deploy/README.md`](deploy/README.md)).
 
 A Manager coordinates tasks and runs, inside its own process, each sandbox's TaskService
@@ -125,7 +126,8 @@ if `/usr/local/bin/k3s` is an executable file. No policy setting is needed.
   tasks the Host takes: its heaps and the Host's own cost must fit in it.
 - Both limits are required. A Pod without a CPU limit or without a memory limit is
   refused, and so is one whose memory limit is below 192 MiB (the Host's own cost plus one
-  task's heap).
+  task's heap). The Host has 5 seconds to start within these limits, so with a very small
+  CPU limit the Pod may never run.
 - A refused Pod stays in `ContainerCreating`. `kubectl describe pod` shows a
   `FailedCreatePodSandBox` event whose message carries the reason: `pod_limits_required`
   for the limits above. `handler_not_served` means the Manager that took the Pod does not
@@ -269,7 +271,9 @@ The build produces `runv8-manager`, `containerd-shim-runv8-v2`, `runv8-image`
 (built with `-trimpath`) and `runv8-host` (a release build) in `bin/`.
 Deployment requires systemd 254 or later (checked with 255, 257 and 262), cgroup v2 with
 `cgroup.kill` (Linux 5.14 or later), runtime directories and a policy file. A Host needs to be allowed
-524288 open files, which the units of runv8 set (`LimitNOFILE=`), and does not start with less. The Managers and the
+524288 open files and does not start with less. The units that run shared Hosts set this
+(`LimitNOFILE=` in `runv8-gw@.service`, and in `runv8-manager.service` of the single-Manager layout),
+and a dedicated Host is given it with its own unit. The Managers and the
 Gateways run as root on the node itself, not in a container; dedicated Hosts, and the Hosts of a
 Gateway, run as UID/GID 61001. In the single-Manager layout a shared Host runs as root too. A service
 that starts Hosts needs the memory controller for its cgroup, and first tries what else it needs there:

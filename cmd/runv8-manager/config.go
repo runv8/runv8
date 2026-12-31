@@ -35,6 +35,7 @@ const emptyConfig = `{"version":1}`
 // configFile is what a config file sets; a nil value is one it does not write.
 type configFile struct {
 	hostMemory, hostOverhead, containerHeap, rssLimit *uint64
+	fetchResponseBody, fetchRequests                  *uint64
 	// data is what was read of the file, nil where none was.
 	data []byte
 }
@@ -60,6 +61,8 @@ func changedSettings(options managerOptions) string {
 		{"host.overhead", options.hostOverheadBytes, defaults.hostOverheadBytes},
 		{"container.heap", options.containerHeapBytes, defaults.containerHeapBytes},
 		{"host.rss_admission_limit", options.rssAdmissionThresholdBytes, defaults.rssAdmissionThresholdBytes},
+		{"fetch.response_body", options.fetchResponseBodyBytes, defaults.fetchResponseBodyBytes},
+		{"fetch.requests_per_call", options.fetchRequestsPerCall, defaults.fetchRequestsPerCall},
 	} {
 		if setting.value != setting.byDefault {
 			names = append(names, setting.name)
@@ -84,6 +87,40 @@ func (f configFile) apply(options *managerOptions) {
 	if f.rssLimit != nil {
 		options.rssAdmissionThresholdBytes = *f.rssLimit
 	}
+	if f.fetchResponseBody != nil {
+		options.fetchResponseBodyBytes = *f.fetchResponseBody
+	}
+	if f.fetchRequests != nil {
+		options.fetchRequestsPerCall = *f.fetchRequests
+	}
+}
+
+// configValue is one key of the config file: how its value is read and where it
+// goes.
+type configValue struct {
+	read func(any) (uint64, error)
+	into **uint64
+}
+
+// responseBodySize reads fetch.response_body: a size from 1 to what one
+// container can take of the room of fetch() of a shared Host.
+func responseBodySize(value any) (uint64, error) {
+	size, err := byteSize(value)
+	if err == nil && (size == 0 || size > manager.MaxFetchResponseBody) {
+		err = fmt.Errorf("want 1 to %d bytes (%d MiB), not %d: the room of fetch() of a shared Host is 224 MiB, and a body that comes without a length can need twice this setting there", manager.MaxFetchResponseBody, manager.MaxFetchResponseBody>>20, size)
+	}
+	return size, err
+}
+
+// requestCount reads fetch.requests_per_call: a whole number from 1 that fits
+// the 32 bits it is passed to the Host in.
+func requestCount(value any) (uint64, error) {
+	if number, ok := value.(json.Number); ok {
+		if count, err := strconv.ParseUint(number.String(), 10, 32); err == nil && count > 0 {
+			return count, nil
+		}
+	}
+	return 0, fmt.Errorf("want a whole number from 1 to %d", uint32(math.MaxUint32))
 }
 
 func wholePages(size uint64) uint64 { return size - size%uint64(os.Getpagesize()) }
@@ -102,10 +139,11 @@ func parseConfig(data []byte) (configFile, error) {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	// section reads the object of the sizes of one group of keys.
-	section := func(name string, sizes map[string]**uint64) error {
+	size := func(into **uint64) configValue { return configValue{byteSize, into} }
+	// section reads the object of one group of keys.
+	section := func(name string, values map[string]configValue) error {
 		err := readJSONObject(decoder, func(key string) error {
-			target, known := sizes[key]
+			target, known := values[key]
 			if !known {
 				return errors.New("unknown key")
 			}
@@ -113,11 +151,11 @@ func parseConfig(data []byte) (configFile, error) {
 			if err != nil {
 				return err
 			}
-			size, err := byteSize(value)
+			read, err := target.read(value)
 			if err != nil {
 				return err
 			}
-			*target = &size
+			*target.into = &read
 			return nil
 		})
 		var atKey *jsonKeyError
@@ -138,9 +176,11 @@ func parseConfig(data []byte) (configFile, error) {
 			versionOne = true
 			return readVersion(decoder)
 		case "host":
-			return section(key, map[string]**uint64{"memory": &config.hostMemory, "overhead": &config.hostOverhead, "rss_admission_limit": &config.rssLimit})
+			return section(key, map[string]configValue{"memory": size(&config.hostMemory), "overhead": size(&config.hostOverhead), "rss_admission_limit": size(&config.rssLimit)})
 		case "container":
-			return section(key, map[string]**uint64{"heap": &config.containerHeap})
+			return section(key, map[string]configValue{"heap": size(&config.containerHeap)})
+		case "fetch":
+			return section(key, map[string]configValue{"response_body": {responseBodySize, &config.fetchResponseBody}, "requests_per_call": {requestCount, &config.fetchRequests}})
 		}
 		return fmt.Errorf("unknown key %q", key)
 	})
@@ -407,7 +447,7 @@ func checkConfig(options managerOptions, out io.Writer) error {
 	row := func(name string, value uint64, from string) {
 		fmt.Fprintf(table, "%s\t%d\t%s\n", name, value, from)
 	}
-	fmt.Fprint(table, "SETTING\tBYTES\tFROM\n")
+	fmt.Fprint(table, "SETTING\tVALUE\tFROM\n")
 	from := func(written bool) string {
 		if written {
 			return "file"
@@ -428,6 +468,8 @@ func checkConfig(options managerOptions, out io.Writer) error {
 	row("host.overhead", settled.hostOverheadBytes, from(file.hostOverhead != nil))
 	row("container.heap", settled.containerHeapBytes, from(file.containerHeap != nil))
 	row("host.rss_admission_limit", settled.rssAdmissionThresholdBytes, from(file.rssLimit != nil))
+	row("fetch.response_body", settled.fetchResponseBodyBytes, from(file.fetchResponseBody != nil))
+	row("fetch.requests_per_call", settled.fetchRequestsPerCall, from(file.fetchRequests != nil))
 	row("RSS at which a shared Host takes no container", min(settled.rssAdmissionThresholdBytes, settled.hostMemoryMaxBytes-settled.containerHeapBytes),
 		"formula: min(host.rss_admission_limit, host.memory - container.heap)")
 	row("least memory limit of a dedicated Pod", manager.LeastHostMemory(budgetLimits(settled)),

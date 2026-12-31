@@ -12,6 +12,7 @@ use crate::diag_log::{CompletedInvoke, Emitter, IsolateEvent};
 use crate::host_runtime::room::TaskRoom;
 use crate::json::{NotJson, Unsent};
 use crate::module;
+use crate::net;
 use crate::reason;
 use crate::workers;
 use crate::{DestroyAck, DestroyCause, DestroyExecutionKind, EngineError, TaskKey};
@@ -179,6 +180,8 @@ pub(crate) enum TurnInput<'a> {
     Call { input: &'a [u8], answer_by: Instant },
     /// The earliest timer of the waiting call of this number.
     Timer(u64),
+    /// What came for the requests of the waiting call of this number.
+    Responses(u64, &'a mut [net::Event]),
 }
 
 /// A turn that was entered.
@@ -455,6 +458,10 @@ impl Worker {
         module::reset_dynamic_import_marker();
         self.begin_call_state(key, token.deadline());
         let mut failure = None;
+        // Dropped with the isolate, which ends the requests of the task's calls.
+        if let Some(isolate) = slot.isolate.as_mut() {
+            isolate.set_slot(net::TaskFetches::new(key.clone(), self.id));
+        }
         let result = slot.create_empty_context().and_then(|_| {
             slot.initialize_module(
                 module.code_utf8.as_bytes(),
@@ -685,6 +692,26 @@ impl Worker {
             invoke_sequence,
         );
         Ok(())
+    }
+
+    /// Whether the task's module is one with `fetch`, which may use `fetch()`.
+    pub(crate) fn fetches(&self, key: &TaskKey) -> bool {
+        self.tasks
+            .get(key)
+            .and_then(|slot| slot.globals.as_ref())
+            .is_some_and(|globals| globals.fetcher.is_some())
+    }
+
+    /// Ends what the task's calls fetch, ahead of a destruction that answers its calls first.
+    pub(crate) fn end_fetches(&self, key: &TaskKey) {
+        if let Some(fetches) = self
+            .tasks
+            .get(key)
+            .and_then(|slot| slot.isolate.as_ref())
+            .and_then(|isolate| isolate.get_slot::<net::TaskFetches>())
+        {
+            fetches.end_all();
+        }
     }
 
     /// Lets go of a call that stopped waiting without an answer. A task that is gone took its
@@ -1388,6 +1415,10 @@ impl IsolateSlot {
                 let fetcher = globals.fetcher.as_mut().ok_or(EngineError::UnknownTask)?;
                 return fetcher.fire(context_scope, &mut turn, number);
             }
+            TurnInput::Responses(number, events) => {
+                let fetcher = globals.fetcher.as_mut().ok_or(EngineError::UnknownTask)?;
+                return fetcher.deliver(context_scope, &mut turn, number, events);
+            }
         };
         // In both forms, a scope releases the Host's temporary handles, to the input and to
         // what the module returned or threw, before the queued jobs run.
@@ -1401,9 +1432,9 @@ impl IsolateSlot {
                 let input = crate::json::parse_input(try_catch, input, reflect_own_keys, deadline)?;
                 check_operation_deadline(deadline)?;
                 let env = v8::Local::new(try_catch, env);
-                fetcher.enter(try_catch, &mut turn, input, env)
+                fetcher.enter(try_catch, &mut turn, input, env, answer_by)
             };
-            return fetcher.finish(context_scope, &mut turn, called, answer_by);
+            return fetcher.finish(context_scope, &mut turn, called);
         }
         // Only the answer leaves the scope.
         let (answer, syntax_error) = {

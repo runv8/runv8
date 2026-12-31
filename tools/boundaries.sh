@@ -67,6 +67,7 @@ cmd/runv8-manager -> internal/diag
 cmd/runv8-manager -> internal/diaglog
 cmd/runv8-manager -> internal/egress
 cmd/runv8-manager -> internal/hostpool
+cmd/runv8-manager -> internal/hostproto
 cmd/runv8-manager -> internal/keylock
 cmd/runv8-manager -> internal/launchsvc
 cmd/runv8-manager -> internal/manager
@@ -88,6 +89,8 @@ internal/diag -> internal/api
 internal/diag -> internal/bundle
 internal/diaglog -> internal/diag
 internal/diaglog -> internal/version
+internal/egress -> internal/diag
+internal/egress -> internal/diaglog
 internal/egress -> internal/grant
 internal/egress -> internal/hostproto
 internal/fsguard -> internal/api

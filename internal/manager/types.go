@@ -256,9 +256,11 @@ type Config struct {
 	BundleRoots []string
 	// ExitNotices tells the container runtime of the exits it would not learn
 	// of; nil when it needs none.
-	ExitNotices           criruntime.ExitNotices
-	HostMemoryMaxBytes    uint64
-	Limits                BudgetLimits
+	ExitNotices        criruntime.ExitNotices
+	HostMemoryMaxBytes uint64
+	Limits             BudgetLimits
+	// Fetch is what each Host is started with of fetch().
+	Fetch                 hostpool.FetchLimits
 	RuntimeDir            string
 	TaskServiceRuntimeDir string
 	ManagerSocket         string
@@ -288,8 +290,11 @@ type PodCgroupController interface {
 	KeepCpuset(ctx context.Context, cgroupsPath, parent string) (string, error)
 }
 
-// Egress passes a Pod's listening socket to the Host that then accepts on it. No method waits.
+// Egress passes a Pod's listening socket to the Host that then accepts on it, and carries the
+// fetch() of the Hosts' Workers modules. No method waits.
 type Egress interface {
+	// Road opens and serves the road of a Host, if it is not already.
+	Road(host RoadOpener)
 	// Front says which app of the sandbox's Pod, on which Host, the socket of the sandbox's
 	// Front is for: the one a Host has prepared or runs, with the Front's run, the Host's spawn
 	// ID and the word of the Host's table that names the app's tasks. A nil Host says there is
@@ -300,6 +305,8 @@ type Egress interface {
 	// FrontEnding is the end of the Front of that run, told before its listener closes. The
 	// channel it returns is closed once no Host has its socket; a nil one says that none has.
 	FrontEnding(sandboxID, runID string) <-chan struct{}
+	// TaskEnded closes what is left of a task's requests.
+	TaskEnded(key hostproto.TaskKey)
 }
 
 // RoadOpener is a Host's client, which makes its road once, fails with it, and has the table of
@@ -312,7 +319,7 @@ type RoadOpener = interface {
 }
 
 type Dependencies struct {
-	// Egress has the roads to the Hosts, by which the Pods' sockets go.
+	// Egress has the roads to the Hosts, by which the Pods' sockets and the Hosts' fetch() go.
 	// Nil: the Fronts accept every request themselves.
 	Egress     Egress
 	Hosts      HostPool
