@@ -51,7 +51,7 @@ pub fn exit_reason(error: &io::Error) -> &'static str {
     kind_reason(error.kind())
 }
 
-fn errno_name(code: i32) -> &'static str {
+pub(super) fn errno_name(code: i32) -> &'static str {
     match code {
         libc::EPERM => "EPERM",
         libc::ENOENT => "ENOENT",
@@ -65,6 +65,8 @@ fn errno_name(code: i32) -> &'static str {
         libc::ENOTDIR => "ENOTDIR",
         libc::EINVAL => "EINVAL",
         libc::EMFILE => "EMFILE",
+        libc::ENFILE => "ENFILE",
+        libc::ENOBUFS => "ENOBUFS",
         libc::ENOSPC => "ENOSPC",
         libc::EROFS => "EROFS",
         libc::EPIPE => "EPIPE",

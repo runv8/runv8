@@ -73,6 +73,11 @@ func (m *Manager) fenceSandboxAfterTaskServiceLossOnce(ctx context.Context, sand
 		m.mu.Unlock()
 		return ErrManagerNotReady
 	}
+	// This hold asks every app's end: no Host admits a request of theirs once an end asked, or
+	// a fence this hold raises, is recorded.
+	for _, task := range m.sandboxTasks[sandboxID] {
+		m.revokeFrontLocked(task)
+	}
 	m.markSandboxTaskServiceLostLocked(sandboxID, time.Now())
 	for _, owner := range m.owners {
 		if owner.sandbox != sandboxID || owner.expired {

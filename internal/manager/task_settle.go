@@ -324,6 +324,8 @@ func (m *Manager) wantTaskEndLocked(task *taskRecord, cause string, want taskEnd
 	if want <= end.want {
 		return
 	}
+	// Before the end asked is recorded: no request sent from then on is admitted.
+	m.revokeFrontLocked(task)
 	// A delete launcher's Delete does not wait for a term under way: it asks
 	// row 6's kill early. The deadline is the one that row 6 would set.
 	if cause == endCauseDeleted && end.want == endTerm && task.settle == settleEnding && end.receipt == nil {
@@ -978,6 +980,8 @@ func (m *Manager) receiveTaskReceiptLocked(task *taskRecord, identity supervisor
 	}
 	receipt := r
 	end.receipt = &receipt
+	// Before the commit of the receipt, which this hold may reach, is recorded.
+	m.revokeFrontLocked(task)
 	if !task.WorkerAssigned {
 		task.WorkerID, task.WorkerAssigned = r.WorkerID, true
 	}
@@ -998,9 +1002,19 @@ func (m *Manager) checkReceiptLocked(task *taskRecord, r hostproto.DestroyAck) e
 	if r.Key != task.Key || r.Validate() != nil || task.HostWorkerCount == 0 || r.WorkerID >= task.HostWorkerCount {
 		return errReceiptFit
 	}
-	if task.WorkerAssigned && task.WorkerID != r.WorkerID || !receiptFitsInitialize(task, r) ||
-		r.ExecutionKind == hostproto.DestroyExecutionInvoke && invokeCorrelationIndex(task, r.InvokeSequence) < 0 {
+	if task.WorkerAssigned && task.WorkerID != r.WorkerID || !receiptFitsInitialize(task, r) {
 		return errReceiptFit
+	}
+	if r.ExecutionKind == hostproto.DestroyExecutionInvoke {
+		// A call the Host admitted itself has no record here; the task it names must have
+		// been named to the Host.
+		if r.InvokeSequence&hostInvokeSequence != 0 {
+			if !task.frontGranted {
+				return errReceiptFit
+			}
+		} else if invokeCorrelationIndex(task, r.InvokeSequence) < 0 {
+			return errReceiptFit
+		}
 	}
 	written := task.end.written
 	if task.end.out == hostproto.MethodEnd {
@@ -1090,6 +1104,8 @@ func (m *Manager) raiseTaskHostDoubtLocked(task *taskRecord, cause, stage string
 	if cause == "host_answer_impossible" && !errors.Is(err, errHostAnswerImpossible) {
 		err = fmt.Errorf("%w: %w", errHostAnswerImpossible, err)
 	}
+	// The Host admits no more requests of its own once the doubt is recorded.
+	m.closeHostGateLocked(task.Host)
 	// A doubted Host is asked nothing again: its end settles the task.
 	m.noteTaskEndFailureLocked(task, hostproto.Method(stage), err, false)
 	m.raiseHostDoubtLocked(task.Host, task.Group, cause)

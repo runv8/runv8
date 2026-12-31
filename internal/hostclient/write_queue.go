@@ -47,6 +47,17 @@ func (q *writeQueue) pop() (writeRequest, bool) {
 	return write, true
 }
 
+// closeRoads closes the Host's end of a road still queued, for a stream whose writer will take
+// nothing more. Under Client.mu, as pop, so that the writer or this closes it, once.
+func (q *writeQueue) closeRoads() {
+	for i := q.head; i < len(q.items); i++ {
+		if road := q.items[i].road; road != nil {
+			_ = road.Close()
+			q.items[i] = writeRequest{}
+		}
+	}
+}
+
 // drop empties the item at place, if it was not taken yet. A place of zero,
 // of a request never queued, drops nothing.
 func (q *writeQueue) drop(place uint64) {

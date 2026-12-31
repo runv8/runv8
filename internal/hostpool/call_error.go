@@ -46,8 +46,8 @@ func (e *CallError) Unwrap() error {
 // cancellation never cuts a write.
 // The client signals the transport failure before it wakes any caller, so a
 // caller woken by the failure sees it here. An error answer the Host gave
-// stays the Host's answer even when a stream fails after it, and a call the
-// gate refused (ErrHostRefused) sent nothing: neither is this call's failed
+// stays the Host's answer even when a stream fails after it, and a call
+// refused with ErrHostRefused sent nothing: neither is this call's failed
 // stream.
 func StreamFailed(err error, backend Backend) bool {
 	var answer *CallError

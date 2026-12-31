@@ -16,6 +16,9 @@ DelegateSubgroup=manager
 # the Manager has ended. A Host that stayed would keep the unit's cgroup, with the memory controller
 # delegated, and systemd 258 and later could not start the unit in it again.
 KillMode=mixed
+# A Host accepts its Pods' connections itself, each a descriptor, and does not start unless it can
+# hold this many. The Hosts the Manager starts inherit the limit.
+LimitNOFILE=524288
 # The directories of the container runtime that the Manager trusts: k3s's containerd here. On a
 # CRI-O node a drop-in replaces them (deploy/runv8-cri-o.conf). The prestart reads the first two.
 Environment=RUNV8_BUNDLE_ROOTS=/run/k3s/containerd/io.containerd.runtime.v2.task

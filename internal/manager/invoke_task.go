@@ -23,6 +23,15 @@ type invokeOutcome struct {
 	err    error
 }
 
+// invokeAdmitsLocked is the record's part of the test an Invoke passes in the
+// hold that writes it: a live record whose Start published, with no
+// Initialize out, no end wanted and no receipt held.
+func (m *Manager) invokeAdmitsLocked(task *taskRecord) bool {
+	end := &task.end
+	return task.Kind == TaskApp && startPublished(task) && task.settle == settleLive && !end.initOut && end.want == endNone &&
+		end.receipt == nil && !task.Finalized && m.tasks[task.Key] == task
+}
+
 // writeTaskInvokeLocked is the event Invoke requested on the record. Only a
 // live record whose Start published, with no Initialize out, no end wanted
 // and no receipt held, that passes admitHostWriteLocked (its caller still
@@ -34,12 +43,10 @@ type invokeOutcome struct {
 // hold, so only its sequence is written here (Backend.CallBuilt, which
 // never waits). The outcome comes on the returned channel.
 func (m *Manager) writeTaskInvokeLocked(ctx context.Context, task *taskRecord, request InvokeRequest, built *hostproto.InvokeBuild) (<-chan invokeOutcome, error) {
-	end := &task.end
 	switch {
 	case m.poisoned || m.lifecycleContext().Err() != nil:
 		return nil, ErrManagerNotReady
-	case task.Kind != TaskApp || !startPublished(task) || task.settle != settleLive || end.initOut || end.want != endNone ||
-		end.receipt != nil || task.Finalized || m.tasks[task.Key] != task:
+	case !m.invokeAdmitsLocked(task):
 		return nil, ErrFailedPrecondition
 	}
 	if request.InvokeSequence == 0 {
@@ -47,6 +54,9 @@ func (m *Manager) writeTaskInvokeLocked(ctx context.Context, task *taskRecord, r
 	}
 	if request.InvokeSequence <= task.InvokeHighWater {
 		return nil, ErrResultUnknown
+	}
+	if request.InvokeSequence >= hostInvokeSequence {
+		return nil, ErrFailedPrecondition
 	}
 	if len(task.InvokeCorrelations) >= maxInvokeCorrelations {
 		return nil, ErrResourceExhausted
@@ -106,7 +116,9 @@ type invokeDecoded struct {
 // (deadline_exceeded, task_killed) is the task's end: the receipt is received
 // and its commit settles the correlation. An invokeAnswerFailed response
 // retires the correlation without reporting the task's end. An unwritten Invoke
-// also retires it if the receipt held does not name that Invoke. A failed
+// also retires it if the receipt held does not name that Invoke; one refused
+// because its Host takes no call any more (ErrHostRefused) is a failed
+// precondition. A failed
 // stream, the client's close, and any other answer leave its outcome unknown; a
 // failed stream with the gate open, and an answer outside the table, are a
 // doubt about the Host.
@@ -139,6 +151,11 @@ func (m *Manager) applyInvokeResultLocked(task *taskRecord, life *hostLife, sequ
 		}
 		if errors.Is(result.Cause, hostpool.ErrTooManyPending) {
 			return retire(result.Cause, ErrResourceExhausted)
+		}
+		// The Host takes no call any more: the answer is the one an Invoke
+		// gets that finds its Host's gate closed before its write.
+		if errors.Is(result.Cause, hostpool.ErrHostRefused) {
+			return retire(result.Cause, fmt.Errorf("%w: %w", ErrFailedPrecondition, hostpool.ErrHostRefused))
 		}
 		return retire(result.Cause, fmt.Errorf("%w: %v", ErrResultUnknown, result.Cause))
 	case hostpool.CallStreamFailed:

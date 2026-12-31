@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/runv8/runv8/internal/grant"
 	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/logbuf"
 )
@@ -22,7 +24,8 @@ import (
 // MaxPendingRequests is how many seats each stream has, the control stream
 // (Prepare, End, Forget, Stats) and the invoke stream (Initialize, Invoke)
 // apart, matching the requests the Host keeps in flight on each of its
-// connections: Invokes that fill their stream do not keep a control call
+// connections, which leaves one more for the client's Check (check.go), that
+// takes no seat: Invokes that fill their stream do not keep a control call
 // from being written. On the invoke stream Invokes take at most
 // MaxPendingRequests-InitializeSeats seats, and their inputs come to at most
 // MaxPendingInputBytes. A task's Invoke is admitted only while what the task
@@ -65,7 +68,9 @@ const writePeriod = time.Second
 // Invoke at its wire deadline, or when its write completed if that is later.
 // The connection then fails, unless what it holds by then answers every
 // request that late (answerReader). An Invoke may be answered 30 s after it
-// entered, which its wire deadline bounds.
+// entered, which its wire deadline bounds. A Check alone has its own time
+// (checkTime); it carries AnswerGrace to the Host, for the calls the Host
+// accepted itself past their entry deadline.
 const AnswerGrace = 40 * time.Second
 
 var (
@@ -81,13 +86,19 @@ var (
 	// nothing of it.
 	ErrNotSent = errors.New("host request was not sent")
 	// ErrCallOverdue marks a connection failed because a request written on
-	// it was not answered within AnswerGrace of its due point. It comes
-	// wrapped with ErrConnectionLost.
+	// it was not answered within AnswerGrace of its due point (a Check: within
+	// checkTime of its write), or because a Check was answered that a call the
+	// Host accepted itself is overdue. It comes wrapped with
+	// ErrConnectionLost.
 	ErrCallOverdue = errors.New("host request was not answered in time")
 	// ErrDeadlineBeforeWrite marks an Initialize never written because its
 	// wire deadline came first, while it waited for a seat or for the
 	// writer: the Host saw nothing of it.
 	ErrDeadlineBeforeWrite = errors.New("host request's deadline passed before it was written")
+	// ErrHostRefused marks a call refused before anything of it was written
+	// because its Host is ending or has failed: here an Invoke asked of a
+	// banned client, and in hostpool a call its gate refused.
+	ErrHostRefused = errors.New("host call refused: the Host incarnation is ending or its transport failed")
 )
 
 // Outcome is how a call ended. Every call ends in exactly one.
@@ -179,6 +190,13 @@ type Client struct {
 	sessionID         string
 	sequence          atomic.Uint64
 	closed            bool
+	roadOpened        bool // under mu: the road was made
+	// grants is the table of words this Host reads, nil until asked for; banned is that no
+	// word of it may count any more, also when it is made later, and that no further Invoke
+	// is admitted. Both under mu. banSignal is closed in the hold that sets banned.
+	grants    *grant.Table
+	banned    bool
+	banSignal chan struct{}
 
 	// The apply queue, under applyMu (taken after mu when both are held):
 	// results in the order their calls were resolved, run by one goroutine
@@ -212,8 +230,8 @@ type stream struct {
 	failOnce sync.Once
 	errMu    sync.RWMutex
 	err      error
-	// pending counts the calls admitted on this stream and not yet
-	// resolved, but for those waiting, under Client.mu; waiting holds the
+	// pending counts the calls admitted on this stream and not yet resolved,
+	// but for a Check and those waiting, under Client.mu; waiting holds the
 	// writes of the Initializes waiting for a seat, the longest waiting
 	// first; invokes counts the Invokes among the pending calls, inputBytes
 	// their inputs' bytes, and taskInvokes both by task, with no entry for a
@@ -266,13 +284,13 @@ func (d *dueCalls) Pop() any {
 // admission until it is resolved, also after its caller stopped waiting:
 // once its request is written the Host owes the answer, and a waiting
 // Initialize is pending in the client alone. It holds one of its stream's
-// MaxPendingRequests seats while it is pending, but for an Initialize while
-// it waits for a seat. Its removal from pending under Client.mu is its
-// resolution: whoever removes it (the reader with its answer, the failure or
-// close of its stream, or the withdrawal of a request not yet written)
-// queues its Result for its applier in the same hold, so no call is resolved
-// twice and none is left unresolved. A seat it frees is given to a waiting
-// Initialize only after its Result is queued.
+// MaxPendingRequests seats while it is pending, but for a Check, which takes
+// none, and an Initialize while it waits for a seat. Its removal from pending
+// under Client.mu is its resolution: whoever removes it (the reader with its
+// answer, the failure or close of its stream, or the withdrawal of a request
+// not yet written) queues its Result for its applier in the same hold, so no
+// call is resolved twice and none is left unresolved. A seat it frees is given
+// to a waiting Initialize only after its Result is queued.
 type Call struct {
 	client          *Client
 	stream          *stream
@@ -357,6 +375,9 @@ type writeRequest struct {
 	built *hostproto.BuiltRequest
 	ctx   context.Context
 	call  *Call
+	// road, when set, is the Host's end of the road (road.go); the rest is then
+	// unset.
+	road *os.File
 }
 
 // DialWithLog connects to a Host's control and invoke sockets and logs its calls with hostCalls.
@@ -415,6 +436,7 @@ func newClient(controlConn, invokeConn net.Conn, eventCapacity int) (*Client, er
 		events:           make(chan hostproto.Event, eventCapacity),
 		transportFailure: make(chan struct{}),
 		done:             make(chan struct{}),
+		banSignal:        make(chan struct{}),
 	}
 	client.applyIdle = sync.NewCond(&client.applyMu)
 	client.logs = logbuf.NewAdmitted(LogLimits, client.admitLog)
@@ -570,7 +592,14 @@ func (c *Client) queue(ctx context.Context, s *stream, call *Call, write writeRe
 		c.Refuse(c.loggedApply(call), err)
 		return nil
 	}
+	invoke := call.method == hostproto.MethodInvoke
 	c.mu.Lock()
+	// Ban takes the same lock: an Invoke is admitted before the ban or refused
+	// by it, also while its stream still takes writes.
+	if invoke && c.banned {
+		c.mu.Unlock()
+		return refuse(ErrHostRefused)
+	}
 	if c.closed {
 		c.mu.Unlock()
 		return refuse(ErrConnectionClosed)
@@ -587,7 +616,6 @@ func (c *Client) queue(ctx context.Context, s *stream, call *Call, write writeRe
 		c.mu.Unlock()
 		return refuse(ErrDuplicateRequestID)
 	}
-	invoke := call.method == hostproto.MethodInvoke
 	if invoke && !s.roomForInvokeLocked(call) {
 		c.mu.Unlock()
 		return refuse(ErrTooManyPending)
@@ -817,9 +845,15 @@ func (c *Client) removeLocked(call *Call) bool {
 	if !call.due.IsZero() {
 		heap.Remove(&s.written, call.dueIndex)
 	}
+	s.writes.drop(call.place)
+	// A Check holds no seat, and no caller's ID: that of a caller's call may
+	// be the same as its wire ID, and stays as it is.
+	if call.method == hostproto.MethodCheck {
+		rememberBoundedID(c.recentWireIDs, &c.recentWireOrder, call.wireRequestID)
+		return false
+	}
 	delete(c.activeCallerIDs, call.callerRequestID)
 	c.rememberRequestIDsLocked(call.callerRequestID, call.wireRequestID)
-	s.writes.drop(call.place)
 	if call.waiting {
 		call.waiting = false
 		for i := range s.waiting {
@@ -977,7 +1011,8 @@ func (c *Client) deliverEvent(s *stream, event hostproto.Event) error {
 }
 
 // deliverResponse resolves the call the answer is for. An answer the call
-// cannot have is the stream's failure, which resolves the call instead.
+// cannot have is the stream's failure, which resolves the call instead, and so
+// is a Check's answer that a call is overdue.
 // invoked, when not nil, is response's result already decoded and checked as an
 // Invoke's (hostproto.DecodeInvokeAnswer): a call of another method decodes
 // the result as its own.
@@ -1015,6 +1050,12 @@ func (c *Client) deliverResponse(s *stream, response hostproto.Response, invoked
 		} else if ended, ok := decoded.(hostproto.EndResult); ok && ended.Receipt != nil && ended.Receipt.Key != call.taskKey {
 			c.mu.Unlock()
 			return fmt.Errorf("%w: End answered the receipt of another task", ErrProtocolViolation)
+		} else if checked, ok := decoded.(hostproto.CheckResult); ok && checked.Overdue {
+			// The reader fails the stream with it at once, so that no end of the
+			// stream read after this answer takes the reason's place. The Check
+			// is still pending and ends with the stream.
+			c.mu.Unlock()
+			return fmt.Errorf("%w: %w: a call the Host accepted itself", ErrConnectionLost, ErrCallOverdue)
 		}
 	} else if !hostproto.ErrorCodeOf(call.method, response.Error.Code) {
 		c.mu.Unlock()
@@ -1058,6 +1099,12 @@ func (c *Client) writeLoop(s *stream) {
 			if !queued {
 				break
 			}
+			if job.road != nil {
+				if !c.writeRoad(s, job.road) {
+					return
+				}
+				continue
+			}
 			// One without a call ended while it was queued.
 			if job.call != nil && !c.writeTaken(s, job) {
 				return
@@ -1094,7 +1141,7 @@ func (c *Client) writeTaken(s *stream, job writeRequest) bool {
 		frame, err = hostproto.Frame(job.body)
 	}
 	if err == nil {
-		err = writeWhole(s.conn, frame)
+		err = writeWhole(s.conn, frame, nil)
 		_ = s.conn.SetWriteDeadline(time.Time{})
 	}
 	if err != nil {
@@ -1112,7 +1159,11 @@ func (c *Client) writeTaken(s *stream, job writeRequest) bool {
 		if !call.wireDeadline.IsZero() {
 			left = max(call.wireDeadline.Sub(written), 0)
 		}
-		call.due = written.Add(left).Add(AnswerGrace)
+		grace := AnswerGrace
+		if call.method == hostproto.MethodCheck {
+			grace = checkTime
+		}
+		call.due = written.Add(left).Add(grace)
 		heap.Push(&s.written, call)
 		c.armClockLocked(s)
 	}
@@ -1123,16 +1174,19 @@ func (c *Client) writeTaken(s *stream, job writeRequest) bool {
 	return true
 }
 
-// failStream ends the stream once, with cause, and resolves every call
-// pending on it: NotWritten for a request the writer had not taken, and for
-// the others Closed when the client's Close ends the stream (deliberate) and
-// StreamFailed otherwise. Only a failure that is not deliberate signals
+// failStream ends the stream once, with cause, closes a road still queued on
+// it, and resolves every call pending on it: NotWritten for a request the writer
+// had not taken, and for the others Closed when the client's Close ends the
+// stream (deliberate) and StreamFailed otherwise. Only a failure that is not
+// deliberate signals
 // TransportFailure, before any call is resolved.
 func (c *Client) failStream(s *stream, cause error, deliberate bool) {
 	s.failOnce.Do(func() {
 		s.errMu.Lock()
 		s.err = cause
 		s.errMu.Unlock()
+		// Before anyone is told of the failure.
+		c.Ban()
 		if !deliberate {
 			c.signalTransportFailure()
 		}
@@ -1143,6 +1197,7 @@ func (c *Client) failStream(s *stream, cause error, deliberate bool) {
 			ended = StreamFailed
 		}
 		c.mu.Lock()
+		s.writes.closeRoads()
 		for _, call := range c.pending {
 			if call.stream != s {
 				continue
@@ -1185,8 +1240,8 @@ func (c *Client) Events() <-chan hostproto.Event {
 }
 
 // TransportFailure is closed once when a stream ends through a transport or
-// protocol failure, or a request overdue past AnswerGrace, before any call is
-// resolved by that failure. The client's own Close does not signal it, and a
+// protocol failure, or a request or call that is overdue (ErrCallOverdue),
+// before any call is resolved by that failure. The client's own Close does not signal it, and a
 // caller's cancellation never ends a stream. The Manager treats it only as a
 // cleanup trigger and obtains process-exit authority from Supervisor.
 func (c *Client) TransportFailure() <-chan struct{} {

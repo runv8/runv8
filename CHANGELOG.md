@@ -37,7 +37,7 @@ upgrade notes of such a version say what is known to have changed.
   `queueMicrotask`. Binary and streaming bodies, outbound `fetch()`, `URL` and `ctx.waitUntil()`
   are not there yet (see `examples/README.md`).
 - Such a `fetch` may wait, with a timer for instance, and the Pod's other calls run meanwhile. A
-  call still has 1 s of running time, and one that is still waiting 30 s after its start fails with
+  call still has 1 s of running time, and one not answered within 30 s of its start fails with
   HTTP 504 (503 if another call of the Pod runs out of running time first, which ends the
   container).
 
@@ -124,12 +124,18 @@ upgrade notes of such a version say what is known to have changed.
 
 ### Improved
 
-- A Host now takes up to 4064 requests at a time instead of 224, waiting ones included. Their
-  inputs may come to 224 MiB together, and so may the answers it has not sent yet. A container
-  still takes up to 65 requests. When its Host is short of room, a container that holds much may be
-  refused sooner than one that holds little: a request it has no room for gets HTTP 503, and an
-  answer it has no room for is dropped and the request gets HTTP 502. The Manager reports such a
-  request as `RESULT_TOO_LARGE`, even when its answer is under 1 MiB.
+- While a Host runs a Pod's app container, that Host now accepts new connections to the Pod itself, at
+  the same address and port. Before, the Manager or Gateway accepted all of them and passed each
+  request on. It still does so for `runv8-shared` Pods with `group_by: image` and while no Host has
+  taken over a Pod's socket, and it keeps the connections it has accepted. This changes some answers
+  (see `Behavior changes`).
+- A Host now takes up to 4064 requests at a time instead of 224, waiting ones included. Their inputs
+  may come to about 358 MiB together, counting 34 KiB or more for the connection of each request the
+  Host accepted itself, and those of the requests a Manager or Gateway passes on to 224 MiB. The
+  answers it has not sent yet may come to 224 MiB. A container still takes up to 65 requests. When its
+  Host is short of room, a container that holds much may be refused sooner than one that holds little:
+  a request it has no room for gets HTTP 503, and an answer it has no room for is dropped and the
+  request gets HTTP 502.
 - A Host that has just started takes much less memory, and is ready sooner: it no longer sets aside
   room for a full queue of commands for each of its JavaScript threads when it starts. On an 8-CPU
   x86_64 test machine, a Host with no Pods yet used this much resident memory: with 1 thread,
@@ -150,6 +156,30 @@ upgrade notes of such a version say what is known to have changed.
   start, for the start of an app container from the end of the time that start may take, and for
   the Manager's other calls to the Host from when they are sent. All app containers on the Host
   stop, as before.
+- These hold for the connections that a Host has accepted itself:
+  - When the Host ends, they are closed, and a request under way gets no answer. Before, it got HTTP
+    502.
+  - For a Host that has stopped responding, the Manager asks about every 10 seconds whether a call is
+    still without a result 40 seconds after the time it had to start. Until the Manager has ended the
+    Host, new and open connections to its Pods may wait without an answer. If the Manager stops before it
+    has ended a dedicated Host in this state, new connections may wait until the next Manager has
+    ended it.
+  - When the Manager ends a Host because no container uses it any more, connections still open to a
+    Pod that stays, one whose container is waiting to be restarted for example, are closed.
+  - Those on which no request is with the module (idle ones, and those that are receiving a request or
+    sending an answer) may take 224 MiB together in a shared Host, and less in a dedicated Host when
+    the memory limit of its Pod is small (see `deploy/README.md`). Beyond that, the Host closes
+    connections of the Pod whose connections take the most, first the one that has waited longest.
+  - When the client leaves, a request that has not started is not run, and a waiting `fetch` runs no
+    further timers. JavaScript that is running goes on.
+  - A request may have at most 1024 header lines; one with more gets HTTP 431, and an answer with
+    more becomes HTTP 502. The request target must be shorter than 65,535 bytes.
+  - `CONNECT` gets HTTP 501. Before, it was passed to the module.
+  - A header folded over two lines, `HTTP/2.0` in the request line and an unknown
+    `Transfer-Encoding` without `chunked` get HTTP 400. A connection that ends within the head of a
+    request is closed without an answer.
+  - What follows a `#` in the request line is dropped. `%23` is passed on as before.
+  - An answer's `Trailer` header, and values after its body, are not sent.
 - The memory limit of a `runv8-dedicated` Pod is now cut down to whole pages, as the kernel does,
   before the Manager checks whether an app container fits. With a limit that is not a whole number
   of pages, a container that fitted by less than one page can now be refused.
@@ -169,6 +199,11 @@ upgrade notes of such a version say what is known to have changed.
   `runv8-dedicated.service`, add `--config-file=/etc/runv8/config.json` to it before you use the config
   file. Without it the Manager starts, but it and its Gateways run with the defaults. Do not add it
   for `runv8-gw@.service`: a Gateway refuses it.
+- A Host now starts only where it may hold 524288 open files, a descriptor for each connection. The
+  units of runv8 set this (`LimitNOFILE=524288`). If a drop-in of your own sets less, take that out
+  before you upgrade.
+- Replace the executables and the units together, as `install.sh` does. A Host of this version does not
+  start under a Manager of 0.1.2, nor the other way round.
 - To go back to 0.1.2, first take `--config-file`, and a `--host-memory-max-bytes` other than 16 GiB,
   out of your own drop-ins, then run the `install.sh` of 0.1.2 with its own files and the same options
   as before. Putting back only the executables is not enough: a Manager of 0.1.2 does not start with

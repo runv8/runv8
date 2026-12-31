@@ -104,6 +104,9 @@ pub struct ExecutionStartGate {
 struct StartGateState {
     kill_pending: bool,
     cancelled: bool,
+    /// The call ended because its caller left: cancelled before entry for that, or let go of
+    /// as it waited.
+    ended_by_leaving: bool,
     entered: bool,
     token: Option<DeadlineToken>,
 }
@@ -233,6 +236,10 @@ impl ExecutionStartGate {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::cancel(&mut state)
+    }
+
+    fn cancel(state: &mut StartGateState) -> bool {
         if state.entered || state.kill_pending {
             return false;
         }
@@ -243,6 +250,33 @@ impl ExecutionStartGate {
         }
         state.cancelled = true;
         true
+    }
+
+    /// `cancel_before_entry` for a caller that has left. A call the Host had cancelled already
+    /// did not end for that.
+    pub(crate) fn cancel_for_leaving(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.cancelled && Self::cancel(&mut state) {
+            state.ended_by_leaving = true;
+        }
+    }
+
+    /// Says that an entered call was let go of because its caller left.
+    pub(crate) fn let_go_for_leaving(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ended_by_leaving = true;
+    }
+
+    pub(crate) fn ended_by_leaving(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ended_by_leaving
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -893,14 +927,23 @@ impl<T> PerTaskInvokeQueue<T> {
         expired
     }
 
-    pub fn cancel_waiting(&mut self) -> Vec<T> {
-        if let Some(counters) = &self.counters {
-            counters.dequeue(self.waiting.len());
+    /// Takes out the waiting work `of` names; the rest keeps its order.
+    pub fn cancel_waiting(&mut self, of: impl Fn(&T) -> bool) -> Vec<T> {
+        let mut cancelled = Vec::new();
+        for _ in 0..self.waiting.len() {
+            let Some(pending) = self.waiting.pop_front() else {
+                break;
+            };
+            if of(&pending.value) {
+                cancelled.push(pending.value);
+            } else {
+                self.waiting.push_back(pending);
+            }
         }
-        self.waiting
-            .drain(..)
-            .map(|pending| pending.value)
-            .collect()
+        if let Some(counters) = &self.counters {
+            counters.dequeue(cancelled.len());
+        }
+        cancelled
     }
 
     fn is_reclaimable(&self) -> bool {
@@ -1187,32 +1230,42 @@ impl<T> WorkerInvokeQueue<T> {
             .is_some_and(|queue| queue.scheduled.is_some() || !queue.waiting.is_empty())
     }
 
-    /// The task's work that has not entered: its reservation scheduled to the
-    /// worker but not begun (the worker then finds its command cancelled)
-    /// and its waiting work. Whether the worker's reservation was freed is
-    /// returned with it: another task's work may be scheduled then.
-    pub fn cancel_not_entered(&mut self, key: &TaskKey) -> (Vec<T>, bool) {
+    /// The task's work that has not entered and that `of` names: its
+    /// reservation scheduled to the worker but not begun (the worker then
+    /// finds its command cancelled) and its waiting work. Whether the
+    /// worker's reservation was freed is returned with it: other work may be
+    /// scheduled then.
+    pub fn cancel_not_entered(
+        &mut self,
+        key: &TaskKey,
+        of: impl Fn(&T) -> bool,
+    ) -> (Vec<T>, bool) {
         let mut cancelled = Vec::new();
         let scheduled = self
-            .scheduled
-            .as_ref()
-            .filter(|(scheduled_key, _)| scheduled_key == key)
-            .map(|(_, ticket)| *ticket);
+            .queues
+            .get(key)
+            .and_then(|queue| queue.scheduled.as_ref())
+            .filter(|entry| of(&entry.pending.value))
+            .map(|entry| entry.ticket);
         let freed = scheduled
             .and_then(|ticket| self.cancel_scheduled(key, ticket))
             .map(|value| cancelled.push(value))
             .is_some();
-        cancelled.extend(self.cancel_waiting(key));
+        cancelled.extend(self.cancel_waiting(key, of));
         (cancelled, freed)
     }
 
-    pub fn cancel_waiting(&mut self, key: &TaskKey) -> Vec<T> {
+    /// Takes out the task's waiting work `of` names. A task with work left keeps its place among
+    /// the ready ones.
+    pub fn cancel_waiting(&mut self, key: &TaskKey, of: impl Fn(&T) -> bool) -> Vec<T> {
         let Some(queue) = self.queues.get_mut(key) else {
             return Vec::new();
         };
-        let cancelled = queue.cancel_waiting();
-        self.ready.retain(|ready| ready != key);
-        self.ready_set.remove(key);
+        let cancelled = queue.cancel_waiting(of);
+        if queue.waiting_len() == 0 {
+            self.ready.retain(|ready| ready != key);
+            self.ready_set.remove(key);
+        }
         cancelled
     }
 

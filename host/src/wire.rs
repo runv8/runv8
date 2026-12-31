@@ -14,7 +14,11 @@ pub const MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
 pub const MAX_CODE_BYTES: usize = 1 << 20;
 pub const MAX_JSON_BYTES: usize = 1 << 20;
 pub const MAX_LOG_MESSAGE_BYTES: usize = 16 << 10;
-pub const MAX_IN_FLIGHT_REQUEST_IDS: usize = 4096;
+/// The requests the Manager keeps pending on a connection at most (`MaxPendingRequests`).
+const MAX_PENDING_REQUESTS: usize = 4096;
+/// The requests of a connection that may be unanswered at once: those, and the Manager's Check,
+/// which takes none of their seats and of which there is one at most.
+pub const MAX_IN_FLIGHT_REQUEST_IDS: usize = MAX_PENDING_REQUESTS + 1;
 const COMPLETED_REQUEST_ID_WINDOW: usize = 1024;
 
 #[derive(Debug, Error)]
@@ -72,6 +76,8 @@ pub enum Method {
     End,
     Forget,
     Stats,
+    /// Asks the net thread, and names no task.
+    Check,
 }
 
 impl Method {
@@ -83,6 +89,7 @@ impl Method {
             "End" => Some(Self::End),
             "Forget" => Some(Self::Forget),
             "Stats" => Some(Self::Stats),
+            "Check" => Some(Self::Check),
             _ => None,
         }
     }
@@ -95,6 +102,7 @@ impl Method {
             Self::End => "End",
             Self::Forget => "Forget",
             Self::Stats => "Stats",
+            Self::Check => "Check",
         }
     }
 }
@@ -107,9 +115,15 @@ pub struct Request {
 }
 
 /// A request read from either Host connection.
+// One lives at a time, on its way from the reader to its use.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ControlRequest {
     Task(Request),
+    /// The frame that carries the Manager's end of the road.
+    RoadChannel,
 }
+
+const ROAD_CHANNEL_FRAME: &[u8] = br#"{"version":1,"event":"road_channel"}"#;
 
 pub enum RequestPayload {
     Prepare(PreparePayload),
@@ -118,6 +132,7 @@ pub enum RequestPayload {
     End(EndPayload),
     /// A Forget that names the receipt it releases.
     ForgetReceipt(DestroyAck),
+    Check(CheckPayload),
     Empty,
 }
 
@@ -218,6 +233,21 @@ struct ForgetPayload {
     receipt: DestroyAck,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckPayload {
+    /// How long past its entry deadline a call the Host accepted itself may be owed its
+    /// worker's reply.
+    pub answer_grace_ms: u64,
+}
+
+/// A Check's answer.
+#[derive(Serialize)]
+pub struct CheckResult {
+    /// A call the Host accepted itself is overdue.
+    pub overdue: bool,
+}
+
 #[derive(Serialize)]
 pub struct PrepareResult {
     pub prepared: bool,
@@ -285,7 +315,11 @@ impl Request {
             task_id: raw.task_id,
             generation: raw.generation,
         };
-        validate_key(&key)?;
+        if method != Method::Check {
+            validate_key(&key)?;
+        } else if !is_no_task(&key) {
+            return Err(WireError::InvalidRequest);
+        }
         let payload = match method {
             Method::Prepare => {
                 let payload: PreparePayload = decode_payload(&raw.payload)?;
@@ -325,6 +359,7 @@ impl Request {
                 let _: EmptyPayload = decode_payload(&raw.payload)?;
                 RequestPayload::Empty
             }
+            Method::Check => RequestPayload::Check(decode_payload(&raw.payload)?),
         };
         Ok(Self {
             request_id: raw.request_id,
@@ -411,6 +446,14 @@ fn valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The empty task, which a request that names none carries.
+fn is_no_task(key: &TaskKey) -> bool {
+    key.task_id.is_empty()
+        && key.generation.boot_id.is_empty()
+        && key.generation.owner_session.is_empty()
+        && key.generation.create_sequence == 0
+}
+
 fn validate_key(key: &TaskKey) -> Result<(), WireError> {
     if !valid_identifier(&key.task_id)
         || !valid_identifier(&key.generation.boot_id)
@@ -428,10 +471,12 @@ pub(crate) fn read_connection_frame<R: Read>(
     let Some(body) = read_frame_body(reader)? else {
         return Ok(None);
     };
-    Ok(Some((
-        ControlRequest::Task(Request::decode(&body)?),
-        4 + body.len(),
-    )))
+    let request = if body == ROAD_CHANNEL_FRAME {
+        ControlRequest::RoadChannel
+    } else {
+        ControlRequest::Task(Request::decode(&body)?)
+    };
+    Ok(Some((request, 4 + body.len())))
 }
 
 // EOF between frames is clean. Once any prefix byte has arrived, read_exact

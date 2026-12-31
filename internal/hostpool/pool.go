@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/fsguard"
+	"github.com/runv8/runv8/internal/grant"
 	"github.com/runv8/runv8/internal/hostclient"
 	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/logbuf"
@@ -152,7 +154,7 @@ func NewHostPool(config HostPoolConfig, processes Processes) (*Pool, error) {
 }
 
 func reservedHostArgument(value string) bool {
-	for _, name := range []string{"--control-socket", "--invoke-socket", "--managed-ready-fd", "--managed-listeners", "--worker-count", "--log-level"} {
+	for _, name := range []string{"--control-socket", "--invoke-socket", "--managed-ready-fd", "--managed-listeners", "--worker-count", "--room-bytes", "--log-level"} {
 		if value == name || strings.HasPrefix(value, name+"=") {
 			return true
 		}
@@ -171,6 +173,10 @@ type GroupHost struct {
 	// the start refuses with ErrInvalidConfig: a dedicated Host never runs as
 	// root.
 	Pod *supervisor.DedicatedPod
+	// RoomBytes is the sizes of the Host's three rooms, which every Host is
+	// started with: the input of the calls, the answers and the connections that
+	// wait.
+	RoomBytes [3]uint64
 }
 
 // workers is the Host's worker count: one for a Host that serves one sandbox
@@ -206,7 +212,7 @@ func (p *Pool) ReadyForGroup(ctx context.Context, sharingGroup string, host Grou
 	p.groups[sharingGroup] = startup
 	p.mu.Unlock()
 
-	p.startGroup(ctx, sharingGroup, startup, host.Pod)
+	p.startGroup(ctx, sharingGroup, startup, host.Pod, host.RoomBytes)
 	return startup.identity, startup.backend, startup.err
 }
 
@@ -219,7 +225,7 @@ func waitForHostStartup(ctx context.Context, startup *hostStartup) (supervisor.P
 	}
 }
 
-func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartup, dedicated *supervisor.DedicatedPod) {
+func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartup, dedicated *supervisor.DedicatedPod, rooms [3]uint64) {
 	startupCtx, cancel := context.WithTimeout(ctx, p.config.StartupTimeout)
 	defer cancel()
 	startupDeadline, hasStartupDeadline := startupCtx.Deadline()
@@ -248,6 +254,7 @@ func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartu
 		"--invoke-socket", invokePath,
 		"--managed-ready-fd=3",
 		"--worker-count", strconv.Itoa(int(startup.workers)),
+		"--room-bytes", fmt.Sprintf("%d,%d,%d", rooms[0], rooms[1], rooms[2]),
 	)
 	if p.config.Diag.Debug() {
 		args = append(args, "--log-level", "debug")
@@ -338,6 +345,7 @@ func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartu
 	}
 	backend := &hostBackend{client: client, workerCount: startup.workers}
 	backend.gate.failed = client.TransportFailure()
+	backend.gate.closing = client.Ban
 	p.finishGroup(group, startup, identity, backend, nil, true)
 }
 
@@ -394,8 +402,12 @@ func (b *hostBackend) Logs() *logbuf.Buffer[hostproto.TaskKey] {
 func (b *hostBackend) SetLogAdmit(admit func(hostproto.TaskKey) (bool, error)) {
 	b.client.SetLogAdmit(admit)
 }
-func (b *hostBackend) WorkerCount() uint16 { return b.workerCount }
-func (b *hostBackend) Close() error        { return b.client.Close() }
+func (b *hostBackend) OpenRoad() (*os.File, error)   { return b.client.OpenRoad() }
+func (b *hostBackend) RoadLost(cause error)          { b.client.RoadLost(cause) }
+func (b *hostBackend) Grants() (*grant.Table, error) { return b.client.Grants() }
+func (b *hostBackend) Banned() <-chan struct{}       { return b.client.Banned() }
+func (b *hostBackend) WorkerCount() uint16           { return b.workerCount }
+func (b *hostBackend) Close() error                  { return b.client.Close() }
 func (b *hostBackend) TransportFailure() <-chan struct{} {
 	return b.client.TransportFailure()
 }

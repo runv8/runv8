@@ -339,6 +339,15 @@ func (m *Manager) requestHostEndLocked(life *hostLife, reason hostEndReason, cau
 	ticket.start(func() { m.runHostEnd(life) })
 }
 
+// closeHostGateLocked closes the gate of the incarnation identity names, which bans the words
+// its Host reads. It is for a hold that records something of a doubt before it raises it, and
+// raises it in the same hold (requestHostEndLocked, which closes the gate again).
+func (m *Manager) closeHostGateLocked(identity supervisor.ProcessIdentity) {
+	if life := m.hostLifeOfLocked(identity); life != nil && life.backend != nil {
+		life.backend.CallGate().Close()
+	}
+}
+
 // raiseHostDoubtLocked raises a doubt about the incarnation identity names,
 // closing group too when set. It reports whether the incarnation has a
 // record; one already gone is not in doubt.
@@ -640,6 +649,11 @@ func (m *Manager) endHostLocked(lifecycle context.Context, life *hostLife) (stri
 			identity = life.identity
 		}
 		life.step = hostStepExitProven
+		// Ahead of ReleaseIncarnation, and in the hold that records the proof: from then on no
+		// publication names this Host.
+		if m.deps.Egress != nil && identity.SpawnID != "" {
+			m.deps.Egress.HostExited(identity.SpawnID)
+		}
 		m.mu.Unlock()
 	}
 
@@ -787,6 +801,12 @@ func hostEndRowOf(life *hostLife) hostEndRow {
 // this hold (raiseIfTransportFailedLocked), which begins its end.
 func (m *Manager) hostGateOpenLocked(task *taskRecord, cause string, backend hostpool.Backend) bool {
 	m.raiseIfTransportFailedLocked(task, cause, backend)
+	return m.hostLiveLocked(task)
+}
+
+// hostLiveLocked reports whether the task's Host life is live, its exit not
+// proven. It changes nothing.
+func (m *Manager) hostLiveLocked(task *taskRecord) bool {
 	life := m.hostLifeOfLocked(task.Host)
 	return life != nil && life.state == hostLive && life.step < hostStepExitProven
 }

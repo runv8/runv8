@@ -11,7 +11,9 @@ containerd that k3s brings or for CRI-O (under k3s or another Kubernetes distrib
 (see [`deploy/README.md`](deploy/README.md)).
 
 A Manager coordinates tasks and runs, inside its own process, each sandbox's TaskService
-(the container task API) and its Front; Hosts run the tasks' isolates.
+(the container task API) and its Front; Hosts run the tasks' isolates. While a Host runs a Pod's
+task, it accepts new connections to the Front itself; for shared Pods grouped by image the Manager
+accepts them all.
 
 Pods of `runv8-shared` may share a Host. If one Pod exhausts the Host's memory, all app
 containers running on that Host stop together (see
@@ -266,7 +268,8 @@ make
 The build produces `runv8-manager`, `containerd-shim-runv8-v2`, `runv8-image`
 (built with `-trimpath`) and `runv8-host` (a release build) in `bin/`.
 Deployment requires systemd 254 or later (checked with 255, 257 and 262), cgroup v2 with
-`cgroup.kill` (Linux 5.14 or later), runtime directories and a policy file. The Managers and the
+`cgroup.kill` (Linux 5.14 or later), runtime directories and a policy file. A Host needs to be allowed
+524288 open files, which the units of runv8 set (`LimitNOFILE=`), and does not start with less. The Managers and the
 Gateways run as root on the node itself, not in a container; dedicated Hosts, and the Hosts of a
 Gateway, run as UID/GID 61001. In the single-Manager layout a shared Host runs as root too. A service
 that starts Hosts needs the memory controller for its cgroup, and first tries what else it needs there:

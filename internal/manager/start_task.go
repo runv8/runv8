@@ -182,6 +182,13 @@ func (m *Manager) decideStartLocked(ctx context.Context, task *taskRecord) (bool
 		task.InitializeCompleted = true
 		m.setTaskLifecycleLocked(task, StateRunning, task.Finalized)
 		task.UpdatedAt = time.Now().UTC()
+		// A second app of the Pod takes the Pod's requests from the first: before its
+		// start is recorded.
+		for _, other := range m.sandboxTasks[task.SandboxID] {
+			if other != task {
+				m.revokeFrontLocked(other)
+			}
+		}
 		m.taskChangedLocked(task)
 		m.closeStartLocked(task, nil)
 		return true, nil
@@ -342,6 +349,8 @@ func (m *Manager) applyInitializeAnswerLocked(task *taskRecord, response hostpro
 		code, err = answer.Code, initializeFailure(class, answer.Code, nil)
 		switch {
 		case class == initHostFailure:
+			// Before the end asked for it is recorded.
+			m.closeHostGateLocked(task.Host)
 			failed(err)
 			m.raiseTaskHostDoubtLocked(task, "host_answer_impossible", string(method), fmt.Errorf("%s answered %s", method, answer.Code))
 			return
@@ -365,6 +374,7 @@ func (m *Manager) applyInitializeAnswerLocked(task *taskRecord, response hostpro
 			decodeErr = errReceiptFit
 		}
 		if decodeErr != nil {
+			m.closeHostGateLocked(task.Host)
 			failed(initializeFailure(initHostFailure, "", decodeErr))
 			m.raiseTaskHostDoubtLocked(task, "host_answer_impossible", string(method), decodeErr)
 			return

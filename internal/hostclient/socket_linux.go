@@ -81,15 +81,16 @@ func (r *answerReader) frameHandled() {
 
 // writeWhole writes frame on conn, a writePeriod at a time for as long as each
 // puts some of it in. A period that puts none in is followed by one send that
-// does not wait, and the write fails if that puts none in either. It leaves
+// does not wait, and the write fails if that puts none in either. rights, when
+// not nil, are control messages that go with the first send that puts any of
+// the frame in, and with none after it; conn is then a *net.UnixConn. It leaves
 // conn's write deadline set.
-func writeWhole(conn net.Conn, frame net.Buffers) error {
+func writeWhole(conn net.Conn, frame net.Buffers, rights []byte) error {
 	for {
 		if err := conn.SetWriteDeadline(time.Now().Add(writePeriod)); err != nil {
 			return fmt.Errorf("set write deadline: %w", err)
 		}
-		// WriteTo takes what it wrote off frame.
-		n, err := frame.WriteTo(conn)
+		n, err := writeSome(conn, &frame, &rights)
 		switch {
 		case err == nil:
 			return nil
@@ -98,17 +99,47 @@ func writeWhole(conn net.Conn, frame net.Buffers) error {
 		case n > 0:
 			continue
 		}
-		sent, err := sendNow(conn, frame)
+		sent, err := sendNow(conn, frame, rights)
 		if err != nil {
 			return fmt.Errorf("no room for more of the frame: %w", err)
 		}
 		if sent == 0 {
 			return io.ErrShortWrite
 		}
+		rights = nil
 		if frame = unsent(frame, sent); len(frame) == 0 {
 			return nil
 		}
 	}
+}
+
+// writeSome writes frame on conn until its write deadline, takes what it wrote
+// off frame and reports how much that was. rights go with the first send, and
+// are nil once that has put some of the frame in.
+func writeSome(conn net.Conn, frame *net.Buffers, rights *[]byte) (int64, error) {
+	var first int
+	if *rights != nil {
+		unixConn, ok := conn.(*net.UnixConn)
+		if !ok {
+			return 0, fmt.Errorf("a %T cannot pass a descriptor", conn)
+		}
+		// One send, which waits for room until the deadline.
+		n, _, err := unixConn.WriteMsgUnix((*frame)[0], *rights, nil)
+		if err == nil && n == 0 {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			return 0, err
+		}
+		first, *rights = n, nil
+		if *frame = unsent(*frame, n); len(*frame) == 0 {
+			// WriteTo looks at the deadline even with nothing to write.
+			return int64(first), nil
+		}
+	}
+	// WriteTo takes what it wrote off frame.
+	n, err := frame.WriteTo(conn)
+	return int64(first) + n, err
 }
 
 // unsent is frame without its first sent bytes.
@@ -136,10 +167,11 @@ func receiveNow(conn net.Conn, p []byte) (int, error) {
 	})
 }
 
-// sendNow writes what of frame conn takes without waiting.
-func sendNow(conn net.Conn, frame net.Buffers) (int, error) {
+// sendNow writes what of frame conn takes without waiting, with rights when
+// not nil.
+func sendNow(conn net.Conn, frame net.Buffers, rights []byte) (int, error) {
 	return onSocket(conn, func(fd int) (int, error) {
-		return unix.SendmsgBuffers(fd, frame, nil, nil, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
+		return unix.SendmsgBuffers(fd, frame, rights, nil, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
 	})
 }
 

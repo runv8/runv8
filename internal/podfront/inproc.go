@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"sync"
 
 	"github.com/runv8/runv8/internal/bundle"
 	"github.com/runv8/runv8/internal/rolerun"
@@ -33,6 +34,31 @@ type FrontConfig struct {
 	// NetNSPath; it receives the identity to check, which is zero for a Pod
 	// trusted by its name.
 	ListenPodHTTP func(sandboxID, netns string, want NetNSIdentity) (net.Listener, error)
+	// Listening, when set, is told of the listener while the Front serves; the
+	// returned function is called as it stops.
+	Listening func(net.Listener) (done func())
+	// Ending is called once, as a started Front ends, stopped or by itself, before its
+	// listener and connections close. The Front returns only once the channel it
+	// returns, unless nil, is closed. It may be called before the Front is ready.
+	Ending func(rolerun.Identity) <-chan struct{}
+}
+
+// endingListener runs the Front's end before net/http learns that the accepting has failed:
+// Serve closes its listener as it returns.
+type endingListener struct {
+	net.Listener
+	end func() <-chan struct{}
+}
+
+func (l *endingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		// Every error that net/http does not try again.
+		if failure, ok := err.(net.Error); !ok || !failure.Temporary() {
+			l.end()
+		}
+	}
+	return conn, err
 }
 
 // awaitFrontEnd is a started Front's body after it is ready: it returns nil
@@ -73,14 +99,18 @@ func closeServing(server io.Closer, served <-chan error) {
 // still be running, marked stopping: the caller settles its end with Stop (the
 // Runner's shutdown joins it otherwise) before it reports the Front as ended.
 func StartFront(ctx context.Context, cfg FrontConfig) (*rolerun.Handle, error) {
-	if cfg.Runner == nil || cfg.Invoke == nil || bundle.ValidateID(cfg.SandboxID) != nil ||
+	if cfg.Runner == nil || cfg.Invoke == nil || cfg.Ending == nil || bundle.ValidateID(cfg.SandboxID) != nil ||
 		cfg.NetNSPath != "" && !filepath.IsAbs(cfg.NetNSPath) {
 		return nil, errInvalidFront
 	}
 	handle, err := cfg.Runner.Launch(ctx, rolerun.RoleFront, cfg.SandboxID, func(ctx context.Context, identity rolerun.Identity, ready func()) error {
+		// end is the one way a Front ends, stopped or by itself, ahead of anything of it
+		// that closes.
+		end := sync.OnceValue(func() <-chan struct{} { return cfg.Ending(identity) })
 		// accepting ends only with the HTTP accepting: a nil channel never
 		// receives, so a Front without a listener ends only when it is stopped.
 		var accepting <-chan error
+		var closing io.Closer
 		if cfg.NetNSPath != "" {
 			var listener net.Listener
 			var err error
@@ -98,14 +128,31 @@ func StartFront(ctx context.Context, cfg FrontConfig) (*rolerun.Handle, error) {
 			if listener == nil {
 				return errors.New("pod HTTP listener is nil")
 			}
-			server, served := serveHTTPWith(&reportingListener{Listener: listener, runs: cfg.Runner, identity: identity, every: acceptReportInterval},
+			socket := newSocket(listener)
+			socket.run, socket.end = identity.RunID, end
+			if cfg.Listening != nil {
+				done := cfg.Listening(socket)
+				defer done()
+			}
+			reporting := &reportingListener{Listener: socket, runs: cfg.Runner, identity: identity, every: acceptReportInterval}
+			server, served := serveHTTPWith(&endingListener{Listener: reporting, end: end},
 				&httpFront{sandboxID: cfg.SandboxID, direct: cfg.Invoke})
-			accepting = served
+			accepting, closing = served, server
 			// The run ends only after the accepting has ended.
 			defer closeServing(server, served)
 		}
 		ready()
-		return awaitFrontEnd(ctx, accepting)
+		ended := awaitFrontEnd(ctx, accepting)
+		// Stopped, or ended by itself, in which case end has run already.
+		released := end()
+		if closing != nil {
+			_ = closing.Close()
+		}
+		// Not ended by ctx: a run that has ended says that no Host has the socket.
+		if released != nil {
+			<-released
+		}
+		return ended
 	}, nil)
 	if err != nil {
 		return nil, err
