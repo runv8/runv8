@@ -6,9 +6,9 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,9 @@ use crate::diag_log::{
 };
 use crate::log_queue::{LogQueue, LogRecord};
 use crate::worker::{
-    GatedInitializationEntry, GatedInvokeEntry, UsageBoard, Worker, initialize_v8,
+    GatedInitializationEntry, GatedInvokeEntry, TurnInput, UsageBoard, Worker, initialize_v8,
 };
+use answer_room::{AnswerHold, AnswerRoom, TaskRoom};
 use runv8_host::wire::{
     self, EndMode, EndResult, EndState, ForgetResult, InitializeResult, InvokeResult,
     LogEventPayload, Method, PreparePayload, PrepareResult, Request, RequestPayload, Response,
@@ -30,6 +31,10 @@ use runv8_host::wire::{
 };
 use runv8_host::{DestroyAck, DestroyCause, DestroyExecutionKind, EngineError, TaskKey};
 use serde::Serialize;
+use waiting::{TurnOf, WaitingCalls, WorkerShared};
+
+pub(crate) mod answer_room;
+mod waiting;
 
 const DEFAULT_WORKER_COUNT: usize = 2;
 const MAX_WORKER_COUNT: usize = 64;
@@ -107,6 +112,8 @@ struct WorkerReply {
     error_publication: Option<ErrorPublication>,
     /// The receipt of the task this call ended, recorded by this call.
     receipt: Option<DestroyAck>,
+    /// The room its output takes until the answer is written or dropped.
+    held: Option<AnswerHold>,
 }
 
 impl WorkerReply {
@@ -115,6 +122,15 @@ impl WorkerReply {
             result,
             error_publication: None,
             receipt: None,
+            held: None,
+        }
+    }
+
+    /// A call's output, with the room it took as it was made.
+    fn output(output: String, held: AnswerHold) -> Self {
+        Self {
+            held: Some(held),
+            ..Self::plain(Ok(WorkerResult::Output(output)))
         }
     }
 
@@ -126,6 +142,7 @@ impl WorkerReply {
                 classified_at,
             )),
             receipt: None,
+            held: None,
         }
     }
 
@@ -231,17 +248,22 @@ impl QueuedInvoke {
 // `pending` is set while a Wake is queued, and the loop clears it when it
 // takes that Wake, before it polls its tickets. A reply sent before the clear
 // is found by that poll; one sent after it queues a new Wake. So the queue
-// holds one Wake beside one work item per request in flight, and its room
-// for both is never taken by Wakes. The sender is dropped when the reader
-// ends, so a queued invoke holding this never keeps the loop from seeing the
-// connection's senders close.
+// holds one Wake beside one work item per request in flight. The sender is
+// dropped when the reader ends, so a queued invoke holding this never keeps
+// the loop from seeing the connection's senders close.
 #[derive(Clone)]
 struct ResponseWake {
     pending: Arc<AtomicBool>,
-    sender: Arc<Mutex<Option<SyncSender<ConnectionResponseWork>>>>,
+    sender: Arc<Mutex<Option<mpsc::Sender<ConnectionResponseWork>>>>,
+    /// The connection's reader has ended: nobody waits for what is not answered yet.
+    reader_ended: Arc<AtomicBool>,
 }
 
 impl ResponseWake {
+    fn reader_ended(&self) -> bool {
+        self.reader_ended.load(Ordering::Acquire)
+    }
+
     fn wake(&self) {
         if !self.pending.swap(true, Ordering::AcqRel) {
             let sender = self
@@ -250,14 +272,11 @@ impl ResponseWake {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let queued = sender
                 .as_ref()
-                .is_some_and(|sender| sender.try_send(ConnectionResponseWork::Wake).is_ok());
+                .is_some_and(|sender| sender.send(ConnectionResponseWork::Wake).is_ok());
             if !queued {
                 // Closed: the loop has ended, or its reader has and the loop
-                // polls on its own until its tickets are answered. Full does
-                // not happen: each queued request holds one of the
-                // connection's in-flight ids (a request refused one ends the
-                // connection unqueued), so with this one Wake the queue holds
-                // at most its room. No Wake is queued either way.
+                // polls on its own until its tickets are answered. No Wake
+                // is queued.
                 self.pending.store(false, Ordering::Release);
             }
         }
@@ -278,6 +297,10 @@ struct InvokeResponseTicket {
     deadline: Option<Instant>,
     ticket: InvokeTicket,
     sequence: u64,
+    /// The writer has seen the Invoke entered. That does not change back, and
+    /// nothing is left for the writer to do by the clock: a pass over many
+    /// waiting calls asks each only for its reply.
+    entered: bool,
 }
 
 // An Initialize admitted to its task's worker: the worker completes it, task
@@ -389,16 +412,23 @@ struct TaskEntry {
     active_gate: Option<Arc<ExecutionStartGate>>,
     invoke_gates: Vec<Arc<ExecutionStartGate>>,
     accepted_invokes: usize,
-    /// An Invoke of the task runs on its worker: set at its entry and cleared
-    /// as its run ends, both by the worker in the lifecycle hold. Its gate
+    /// A turn of an Invoke of the task runs on its worker: set at its entry and
+    /// cleared as it ends, both by the worker in the lifecycle hold. Its gate
     /// and count stay until its answer is completed on the connection.
     invoke_running: bool,
+    /// The gate of the running turn, when that is a waiting Invoke's timer.
+    turn_gate: Option<Arc<ExecutionStartGate>>,
+    /// Its worker holds Invokes of the task that wait for a timer or for
+    /// another call of the task.
+    waiting: bool,
     phase_version: u64,
     owner_operation: Option<ControlOperationToken>,
     /// Set by a kill asked of the task; a reserved destruction reads it when
     /// it chooses its receipt's cause. A receipt published by the run that a
     /// kill or a deadline ends takes its cause from that run.
     kill_override: Arc<AtomicBool>,
+    /// The output bytes of the task's answers not yet written (AnswerRoom).
+    unsent_bytes: Arc<AtomicUsize>,
 }
 
 struct Registry {
@@ -715,9 +745,12 @@ impl Host {
                 invoke_gates: Vec::new(),
                 accepted_invokes: 0,
                 invoke_running: false,
+                turn_gate: None,
+                waiting: false,
                 phase_version,
                 owner_operation: Some(token.clone()),
                 kill_override: Arc::new(AtomicBool::new(false)),
+                unsent_bytes: Arc::default(),
             },
         );
         let (reply, response) = mpsc::sync_channel(1);
@@ -756,7 +789,9 @@ impl Host {
     /// the lifecycle and receipt locks: `ended` with a copy of the task's
     /// receipt if it exists, else `accepted`, which means a receipt will
     /// exist: an idle task's destruction is reserved before the answer. A
-    /// running one's is reserved by the worker as its last run ends there;
+    /// running one's is reserved by the worker as its last run ends there, a
+    /// term's once no Invoke of it waits either; a kill does not wait for the
+    /// waiting ones, which the worker ends before the destruction;
     /// when a term leaves accepted Invokes to enter, by the worker as the
     /// last of them ends there, or, if that one never reaches the worker, by
     /// its completion on the connection. A
@@ -792,6 +827,7 @@ impl Host {
                 .active_gate
                 .iter()
                 .chain(entry.invoke_gates.iter())
+                .chain(entry.turn_gate.iter())
                 .cloned()
                 .collect()
         } else {
@@ -891,6 +927,7 @@ impl Host {
         // as accepted; their completions leave the reservation as it is.
         let invokes_ended = entry.phase == TaskPhase::Invoking
             && !entry.invoke_running
+            && (kill || !entry.waiting)
             && !queue.has_unentered(&key);
         if idle || initialize_held_off || invokes_ended {
             // End answers at once; the receipt follows at the worker's next
@@ -1576,45 +1613,58 @@ fn finalize_control_operation_on_creator(
 }
 
 fn worker_loop(
-    worker_id: u16,
+    shared: WorkerShared,
     receiver: Receiver<WorkerCommand>,
-    log_sink: Arc<LogQueue>,
-    terminal_receipts: SharedTerminalReceipts,
-    registry: SharedRegistry,
-    invoke_queue: SharedInvokeQueue,
-    destroy_lane: SharedDestroyLane,
     ack_wake: Arc<AckWake>,
     usage: UsageBoard,
     diagnostics: Option<Emitter>,
     ready: SyncSender<()>,
 ) {
+    let worker_id = shared.worker_id;
+    let registry = &shared.registry;
+    let terminal_receipts = &shared.terminal_receipts;
+    let destroy_lane = &shared.destroy_lane;
+    let log_sink = &shared.log_sink;
     let mut worker = Worker::new(worker_id);
     worker.set_diagnostics(diagnostics);
     worker.set_usage_board(usage);
+    let mut waiting = WaitingCalls::default();
     let _ = ready.send(());
     loop {
         // A reserved destruction is carried out at the worker's next turn,
         // before the next command. The worker reads its lane before it waits,
         // since a destruction it reserved itself comes with no Wake, and again
         // once it has taken a command, before running it: a destruction
-        // reserved while it waited goes ahead of that command.
-        carry_out_reserved_destructions(
-            &mut worker,
-            &destroy_lane,
-            &registry,
-            &terminal_receipts,
-            &ack_wake,
-        );
-        let Ok(command) = receiver.recv() else {
-            break;
+        // reserved while it waited goes ahead of that command. Ending a waiting
+        // call can reserve one too, so it comes first.
+        waiting::end_overdue(&shared, &mut worker, &mut waiting);
+        carry_out_reserved_destructions(&mut worker, &mut waiting, &shared, &ack_wake);
+        let command = if waiting.is_empty() {
+            let Ok(command) = receiver.recv() else {
+                break;
+            };
+            command
+        } else {
+            // One due timer, then one command: neither holds up the other.
+            let ran = waiting::run_due_timer(&shared, &mut worker, &mut waiting);
+            match receiver.try_recv() {
+                Ok(command) => command,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) if ran => continue,
+                Err(mpsc::TryRecvError::Empty) => {
+                    let Some(until) = waiting.until() else {
+                        continue;
+                    };
+                    let wait = until.saturating_duration_since(Instant::now());
+                    match receiver.recv_timeout(wait) {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
         };
-        carry_out_reserved_destructions(
-            &mut worker,
-            &destroy_lane,
-            &registry,
-            &terminal_receipts,
-            &ack_wake,
-        );
+        carry_out_reserved_destructions(&mut worker, &mut waiting, &shared, &ack_wake);
         match command {
             WorkerCommand::Wake => {}
             WorkerCommand::Prepare {
@@ -1629,7 +1679,7 @@ fn worker_loop(
                     .prepare(key, code_utf8, heap_bytes, env)
                     .map(|_| WorkerResult::Unit)
                     .map_err(host_error_from_engine);
-                let result = finalize_control_operation_on_creator(&owner_token, result, &registry);
+                let result = finalize_control_operation_on_creator(&owner_token, result, registry);
                 let _ = reply.send(WorkerReply::plain(result));
             }
             WorkerCommand::Initialize {
@@ -1645,18 +1695,18 @@ fn worker_loop(
                     &key,
                     deadline,
                     &gate,
-                    &registry,
-                    &terminal_receipts,
-                    &log_sink,
+                    registry,
+                    terminal_receipts,
+                    log_sink,
                 );
                 let initialized = matches!(reply.result, Ok(WorkerResult::Initialized(_)));
                 complete_initialization(
                     &key,
                     &gate,
                     initialized,
-                    &registry,
-                    &terminal_receipts,
-                    &destroy_lane,
+                    registry,
+                    terminal_receipts,
+                    destroy_lane,
                 );
                 let _ = reply_to.send(reply);
                 if let Some(wake) = &wake {
@@ -1664,17 +1714,7 @@ fn worker_loop(
                 }
             }
             WorkerCommand::Invoke { key, scheduled } => {
-                process_scheduled_invoke(
-                    worker_id,
-                    &mut worker,
-                    key,
-                    scheduled,
-                    &registry,
-                    &invoke_queue,
-                    &terminal_receipts,
-                    &destroy_lane,
-                    &log_sink,
-                );
+                process_scheduled_invoke(&shared, &mut worker, &mut waiting, key, scheduled);
             }
         }
     }
@@ -1765,22 +1805,30 @@ enum EntryAttemptFailure {
 }
 
 fn process_scheduled_invoke(
-    worker_id: u16,
+    shared: &WorkerShared,
     worker: &mut Worker,
+    waiting: &mut WaitingCalls,
     key: TaskKey,
     scheduled: ScheduledInvoke,
-    registry: &SharedRegistry,
-    invoke_queue: &SharedInvokeQueue,
-    terminal_receipts: &SharedTerminalReceipts,
-    destroy_lane: &SharedDestroyLane,
-    log_sink: &LogQueue,
 ) {
+    let WorkerShared {
+        worker_id,
+        registry,
+        invoke_queue,
+        terminal_receipts,
+        destroy_lane,
+        log_sink,
+        ..
+    } = shared;
+    let worker_id = *worker_id;
     // This is the only scheduled-invoke entry transaction. Its lock order is
     // lifecycle, scheduler, then the deadline/gate locks acquired below.
     // Worker preparation only arms/publishes the token and crosses the entry
     // gate; user JavaScript and isolate destruction run after both locks drop.
     let mut prepared = None;
     let mut failure = None;
+    // The count of the task's output not yet written.
+    let mut unsent = None;
     let outcome = {
         let mut lifecycle = registry
             .lock()
@@ -1819,6 +1867,7 @@ fn process_scheduled_invoke(
                     // either not entered or running.
                     if let Some(task) = lifecycle.tasks.get_mut(&key) {
                         task.invoke_running = true;
+                        unsent = Some(Arc::clone(&task.unsent_bytes));
                     }
                     true
                 }
@@ -1836,7 +1885,7 @@ fn process_scheduled_invoke(
 
     match outcome {
         BeginOutcome::Started(pending) => {
-            let work = pending.value;
+            let mut work = pending.value;
             let replaced = work
                 .entered_reservation
                 .lock()
@@ -1846,46 +1895,27 @@ fn process_scheduled_invoke(
                 replaced.is_none(),
                 "an invoke can publish only one entered reservation"
             );
-            let result = worker
-                .invoke_after_entry(
-                    &key,
-                    work.input_json.as_bytes(),
-                    prepared.expect("owner entry published before scheduler activation"),
-                )
-                .map_err(host_error_from_engine)
-                .and_then(|output| {
-                    String::from_utf8(output)
-                        .map(WorkerResult::Output)
-                        .map_err(|_| HostError {
-                            code: "internal_error",
-                            message: "host worker returned invalid JSON bytes",
-                        })
-                });
-            let receipt = record_worker_terminal_acks(worker, terminal_receipts, &key);
-            end_scheduled_invoke(
+            let prepared = prepared.expect("owner entry published before scheduler activation");
+            let entered = prepared.entry_time();
+            let answers = TaskRoom::new(&shared.answer_room, unsent.unwrap_or_default());
+            let turned = worker.run_turn(
                 &key,
-                &work.gate,
-                true,
-                registry,
-                invoke_queue,
-                terminal_receipts,
-                destroy_lane,
+                TurnInput::Call {
+                    input: work.input_json.as_bytes(),
+                    answer_by: waiting::answer_by(entered),
+                },
+                prepared,
+                &answers,
             );
-            let error_publication = active_timeout_publication(
-                &result,
-                &work.gate,
-                terminal_receipts,
+            // The request is not read again, however long the call waits.
+            work.input_json = String::new();
+            waiting::end_turn(
+                shared,
+                worker,
+                waiting,
                 &key,
-                work.invoke_sequence,
-            );
-            emit_console_logs(worker, log_sink, &key);
-            work.send_reply(
-                WorkerReply {
-                    result,
-                    error_publication,
-                    receipt: None,
-                }
-                .with_receipt(receipt),
+                TurnOf::Call { work, entered },
+                turned,
             );
         }
         BeginOutcome::Expired(work) => {
@@ -1893,7 +1923,6 @@ fn process_scheduled_invoke(
             end_scheduled_invoke(
                 &key,
                 &work.gate,
-                false,
                 registry,
                 invoke_queue,
                 terminal_receipts,
@@ -1938,7 +1967,6 @@ fn process_scheduled_invoke(
             end_scheduled_invoke(
                 &key,
                 &work.gate,
-                false,
                 registry,
                 invoke_queue,
                 terminal_receipts,
@@ -1951,18 +1979,11 @@ fn process_scheduled_invoke(
     }
 }
 
-/// A scheduled Invoke has ended on its worker, run or refused at its entry,
-/// before its reply is sent. If the task was asked to end and none of its
-/// accepted work may still enter, nothing of it runs again: its destruction
-/// is reserved here, on this worker's lane, carried out at the worker's next
-/// turn before any other command. The answer's completion on the
-/// connection then finds the task Terminating, or Terminated once the
-/// destruction is carried out, or no longer holding its gate, and leaves
-/// the phase to the destruction.
+/// A scheduled Invoke was refused at its entry on its worker, before its reply
+/// is sent.
 fn end_scheduled_invoke(
     key: &TaskKey,
     gate: &Arc<ExecutionStartGate>,
-    ran: bool,
     registry: &SharedRegistry,
     invoke_queue: &SharedInvokeQueue,
     terminal_receipts: &SharedTerminalReceipts,
@@ -1980,10 +2001,29 @@ fn end_scheduled_invoke(
     }) else {
         return;
     };
-    if ran {
-        entry.invoke_running = false;
-    }
-    if entry.phase != TaskPhase::Invoking || entry.termination.is_none() || entry.invoke_running {
+    reserve_if_over(key, entry, invoke_queue, terminal_receipts, destroy_lane);
+}
+
+/// Something of the task's ended on its worker. If the task was asked to end,
+/// none of its accepted work may still enter and none of it waits, nothing of
+/// it runs again: its destruction is reserved here, on this worker's lane, in
+/// the caller's lifecycle hold, and carried out at the worker's next turn
+/// before any other command. The completion of the answer on the connection
+/// then finds the task Terminating, or Terminated once the destruction is
+/// carried out, or no longer holding its gate, and leaves the phase to the
+/// destruction.
+fn reserve_if_over(
+    key: &TaskKey,
+    entry: &mut TaskEntry,
+    invoke_queue: &SharedInvokeQueue,
+    terminal_receipts: &SharedTerminalReceipts,
+    destroy_lane: &SharedDestroyLane,
+) {
+    if entry.phase != TaskPhase::Invoking
+        || entry.termination.is_none()
+        || entry.invoke_running
+        || entry.waiting
+    {
         return;
     }
     // Its run destroyed the task (a kill or a deadline): the receipt is
@@ -2033,11 +2073,16 @@ fn record_worker_terminal_acks(
 /// hold overrides a term.
 fn carry_out_reserved_destructions(
     worker: &mut Worker,
-    lane: &SharedDestroyLane,
-    registry: &SharedRegistry,
-    terminal_receipts: &SharedTerminalReceipts,
+    waiting: &mut WaitingCalls,
+    shared: &WorkerShared,
     ack_wake: &AckWake,
 ) {
+    let WorkerShared {
+        destroy_lane: lane,
+        registry,
+        terminal_receipts,
+        ..
+    } = shared;
     loop {
         let Some(request) = lane
             .lock()
@@ -2054,7 +2099,10 @@ fn carry_out_reserved_destructions(
             .tasks
             .get(&request.key)
             .is_some_and(|entry| entry.phase == TaskPhase::Terminating);
-        let destroyed = pending.then(|| worker.destroy_idle(&request.key));
+        let destroyed = pending.then(|| {
+            waiting.end_task(&request.key);
+            worker.destroy_idle(&request.key)
+        });
         let mut lifecycle = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2305,11 +2353,13 @@ fn serve_connection(
 ) -> io::Result<()> {
     let mut reader = stream.try_clone()?;
     let request_ids = Arc::new(Mutex::new(wire::RequestIdTracker::default()));
-    let (response_sender, response_receiver) =
-        mpsc::sync_channel(wire::MAX_IN_FLIGHT_REQUEST_IDS + 1);
+    // Unbounded, so that nothing is set aside for requests not yet sent: the
+    // request ids bound what is queued.
+    let (response_sender, response_receiver) = mpsc::channel();
     let response_wake = ResponseWake {
         pending: Arc::new(AtomicBool::new(false)),
         sender: Arc::new(Mutex::new(Some(response_sender.clone()))),
+        reader_ended: Arc::new(AtomicBool::new(false)),
     };
     let loop_wake = Arc::clone(&response_wake.pending);
     if !control_connection {
@@ -2412,7 +2462,7 @@ fn serve_connection(
                 match admission {
                     Ok(ControlAdmission::Direct { response, deadline }) => {
                         response_sender
-                            .try_send(ConnectionResponseWork::Direct {
+                            .send(ConnectionResponseWork::Direct {
                                 request_id,
                                 method,
                                 response,
@@ -2424,14 +2474,14 @@ fn serve_connection(
                             })?;
                     }
                     Ok(ControlAdmission::Pending(ticket)) => response_sender
-                        .try_send(ConnectionResponseWork::Control(ticket))
+                        .send(ConnectionResponseWork::Control(ticket))
                         .map_err(|_| {
                             io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped")
                         })?,
                     Err(error) => {
                         let response = failure_response(&request_id, error);
                         response_sender
-                            .try_send(ConnectionResponseWork::Direct {
+                            .send(ConnectionResponseWork::Direct {
                                 request_id,
                                 method,
                                 response,
@@ -2457,7 +2507,7 @@ fn serve_connection(
                             },
                         );
                         response_sender
-                            .try_send(ConnectionResponseWork::Direct {
+                            .send(ConnectionResponseWork::Direct {
                                 request_id,
                                 method,
                                 response,
@@ -2482,21 +2532,15 @@ fn serve_connection(
                     Some(response_wake.clone()),
                 ) {
                     Ok(ticket) => response_sender
-                        .try_send(ConnectionResponseWork::Invoke(InvokeResponseTicket {
+                        .send(ConnectionResponseWork::Invoke(InvokeResponseTicket {
                             request_id,
                             deadline: response_deadline,
                             ticket,
                             sequence: 0,
+                            entered: false,
                         }))
-                        .map_err(|error| {
-                            let work = match error {
-                                mpsc::TrySendError::Full(ConnectionResponseWork::Invoke(work))
-                                | mpsc::TrySendError::Disconnected(
-                                    ConnectionResponseWork::Invoke(work),
-                                ) => Some(work),
-                                _ => None,
-                            };
-                            if let Some(work) = work {
+                        .map_err(|mpsc::SendError(work)| {
+                            if let ConnectionResponseWork::Invoke(work) = work {
                                 let _ = host.complete_invoke(
                                     work.ticket,
                                     WorkerReply::plain(Err(worker_unavailable())),
@@ -2507,7 +2551,7 @@ fn serve_connection(
                     Err(InvokeAdmissionError::Host(error)) => {
                         let response = failure_response(&request_id, error);
                         response_sender
-                            .try_send(ConnectionResponseWork::InvokeDirect {
+                            .send(ConnectionResponseWork::InvokeDirect {
                                 request_id,
                                 response,
                                 deadline: response_deadline,
@@ -2520,7 +2564,7 @@ fn serve_connection(
                     Err(InvokeAdmissionError::QueueExpired(publication)) => {
                         let response = failure_response(&request_id, publication.error());
                         response_sender
-                            .try_send(ConnectionResponseWork::InvokeDirect {
+                            .send(ConnectionResponseWork::InvokeDirect {
                                 request_id,
                                 response,
                                 deadline: response_deadline,
@@ -2567,13 +2611,20 @@ fn serve_connection(
                 },
             };
             response_sender
-                .try_send(work)
+                .send(work)
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped"))?;
         }
     })();
     if !control_connection {
         host.logs.set_wake(None);
         host.ack_wake.set_writer(None);
+        // The workers end the calls of this connection that are waiting; the
+        // writer goes on until every call has its answer.
+        response_wake.reader_ended.store(true, Ordering::Release);
+        for worker in &host.workers {
+            // Full: the worker has commands queued, and looks meanwhile.
+            let _ = worker.try_send(WorkerCommand::Wake);
+        }
     }
     response_wake.close();
     drop(response_sender);
@@ -2630,6 +2681,9 @@ struct OutboundGroup {
     // number is selected, whatever their kind and whenever they became
     // ready. Acknowledgments alone have none (0).
     sequence: u64,
+    // The room the answer's output takes, given back when the group is
+    // written or dropped.
+    held: Option<AnswerHold>,
 }
 
 enum OutboundStep {
@@ -2693,6 +2747,7 @@ impl OutboundGroup {
             transport_deadline: None,
             uncompleted_acks: Vec::new(),
             sequence: 0,
+            held: None,
         }
     }
 
@@ -2770,6 +2825,7 @@ fn make_outbound_group(
         transport_deadline: None,
         uncompleted_acks: Vec::new(),
         sequence,
+        held: None,
     };
     // Acknowledgments join an answer when it is selected, not here: an answer
     // waits behind earlier deadlines, and an acknowledgment must not wait
@@ -3069,12 +3125,11 @@ fn response_dispatch_loop(
         WriterStop::Lost(reason)
     };
 
-    let mut pending = Vec::<InvokeResponseTicket>::with_capacity(wire::MAX_IN_FLIGHT_REQUEST_IDS);
-    let mut pending_initialize =
-        Vec::<InitializeResponseTicket>::with_capacity(wire::MAX_IN_FLIGHT_REQUEST_IDS);
+    let mut pending = Vec::<InvokeResponseTicket>::new();
+    let mut pending_initialize = Vec::<InitializeResponseTicket>::new();
     let mut pending_control =
         Vec::<ControlResponseTicket>::with_capacity(CONTROL_OWNER_OPERATION_CAPACITY);
-    let mut ready = Vec::<OutboundGroup>::with_capacity(wire::MAX_IN_FLIGHT_REQUEST_IDS);
+    let mut ready = Vec::<OutboundGroup>::new();
     let mut current = None::<OutboundGroup>;
     let mut logs = None::<LogBatch>;
     // One for the connection: it goes on across frames and selections, until
@@ -3219,6 +3274,8 @@ fn response_dispatch_loop(
 
         // The order in which answers join `ready` does not order them: their
         // requests' places do (OutboundGroup::sequence).
+        // Set when an Invoke here has not entered: only the loop can expire or cancel it.
+        let mut unentered = false;
         let mut index = 0;
         while index < pending.len() {
             let response = match pending[index].ticket.response.try_recv() {
@@ -3227,11 +3284,24 @@ fn response_dispatch_loop(
                     Some(WorkerReply::plain(Err(worker_unavailable())))
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    let expired = pending[index]
-                        .deadline
-                        .is_some_and(|deadline| Instant::now() >= deadline);
-                    if (expired || sender_closed)
-                        && pending[index].ticket.gate.cancel_before_entry()
+                    let unanswered = &mut pending[index];
+                    // The gate is not waited for: the thread that holds it may be
+                    // stalled, and an answer half written must not wait with it. A
+                    // gate not seen counts as not entered.
+                    unanswered.entered = unanswered.entered
+                        || unanswered
+                            .ticket
+                            .gate
+                            .try_lock_for_control()
+                            .is_ok_and(|gate| gate.has_entered());
+                    unentered |= !unanswered.entered;
+                    let expired = !unanswered.entered
+                        && unanswered
+                            .deadline
+                            .is_some_and(|deadline| Instant::now() >= deadline);
+                    if !unanswered.entered
+                        && (expired || sender_closed)
+                        && unanswered.ticket.gate.cancel_before_entry()
                     {
                         let classified_at = Instant::now();
                         if sender_closed {
@@ -3252,11 +3322,13 @@ fn response_dispatch_loop(
                     }
                 }
             };
-            let Some(response) = response else {
+            let Some(mut response) = response else {
                 index += 1;
                 continue;
             };
             let pending_ticket = pending.remove(index);
+            // Goes with the answer's frames; dropped here when nothing is written.
+            let held = response.held.take();
             let publication = host.classify_error_publication(&pending_ticket.ticket, &response);
             // The receipt of the task this Invoke ended goes with every form
             // of its failed answer.
@@ -3300,7 +3372,8 @@ fn response_dispatch_loop(
                     publication,
                     pending_ticket.sequence,
                 ) {
-                    Ok(group) => {
+                    Ok(mut group) => {
+                        group.held = held;
                         ready.push(group);
                     }
                     Err(error) => {
@@ -3588,8 +3661,15 @@ fn response_dispatch_loop(
                 // looked at again sooner than other waiting work.
                 let wait = if logs_held {
                     LOG_HELD_WAIT
-                } else {
+                } else if unentered || !pending_control.is_empty() {
+                    // An Invoke not entered expires by the clock, and a control
+                    // answer comes with no Wake.
                     Duration::from_millis(2)
+                } else {
+                    // Answers, receipts and records wake the loop. It still looks
+                    // on its own: a thread that marked a Wake and was preempted
+                    // before queueing it holds back every later Wake meanwhile.
+                    Duration::from_millis(50)
                 };
                 match receiver.recv_timeout(wait) {
                     Ok(work) => incoming = Some(work),
@@ -3805,7 +3885,12 @@ fn prepare_managed_listeners(
     let invoke_listener = claim(fds.1);
     let (control_listener, invoke_listener) = match (control_listener, invoke_listener) {
         (Some(control), Some(invoke)) => (control, invoke),
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "managed listener fd is closed")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "managed listener fd is closed",
+            ));
+        }
     };
     for (listener, path) in [(&control_listener, control), (&invoke_listener, invoke)] {
         let fd = listener.as_raw_fd();
@@ -4050,20 +4135,25 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
         None
     };
     let managed_ready = prepare_managed_ready_fd(options.managed_ready_fd)?;
-    let (control_listener, invoke_listener, _socket_paths) = if let Some((control, invoke)) = inherited {
-        (control, invoke, None)
-    } else {
-        let control = bind_socket(&control_path)?;
-        let invoke = match bind_socket(&invoke_path) {
-            Ok(listener) => listener,
-            Err(error) => {
-                drop(control);
-                let _ = std::fs::remove_file(&control_path);
-                return Err(error);
-            }
+    let (control_listener, invoke_listener, _socket_paths) =
+        if let Some((control, invoke)) = inherited {
+            (control, invoke, None)
+        } else {
+            let control = bind_socket(&control_path)?;
+            let invoke = match bind_socket(&invoke_path) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    drop(control);
+                    let _ = std::fs::remove_file(&control_path);
+                    return Err(error);
+                }
+            };
+            (
+                control,
+                invoke,
+                Some(SocketPaths(control_path, invoke_path)),
+            )
         };
-        (control, invoke, Some(SocketPaths(control_path, invoke_path)))
-    };
     initialize_v8();
     crate::deadline::DeadlineRegistry::initialize()?;
     let logs = Arc::new(LogQueue::new());
@@ -4084,13 +4174,21 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
     let usage = UsageBoard::default();
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::with_capacity(options.worker_count);
     let (worker_ready_sender, worker_ready_receiver) = mpsc::sync_channel(options.worker_count);
+    // Given to the workers once the Host is made.
+    let shared_host = Arc::new(OnceLock::new());
+    let answer_room = Arc::new(AnswerRoom::default());
     for worker_id in 0..options.worker_count {
         let (sender, receiver) = mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
-        let worker_log_sink = Arc::clone(&logs);
-        let worker_terminal_receipts = Arc::clone(&terminal_receipts);
-        let worker_registry = Arc::clone(&registry);
-        let worker_invoke_queue = Arc::clone(&invoke_queues[worker_id]);
-        let worker_destroy_lane = Arc::clone(&destroy_lanes[worker_id]);
+        let shared = WorkerShared {
+            worker_id: worker_id as u16,
+            registry: Arc::clone(&registry),
+            invoke_queue: Arc::clone(&invoke_queues[worker_id]),
+            terminal_receipts: Arc::clone(&terminal_receipts),
+            destroy_lane: Arc::clone(&destroy_lanes[worker_id]),
+            log_sink: Arc::clone(&logs),
+            host: Arc::clone(&shared_host),
+            answer_room: Arc::clone(&answer_room),
+        };
         let worker_ack_wake = Arc::clone(&ack_wake);
         let worker_diagnostics = diagnostics.clone();
         let worker_usage = usage.clone();
@@ -4099,13 +4197,8 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
             .name(format!("runv8-worker-{worker_id}"))
             .spawn(move || {
                 worker_loop(
-                    worker_id as u16,
+                    shared,
                     receiver,
-                    worker_log_sink,
-                    worker_terminal_receipts,
-                    worker_registry,
-                    worker_invoke_queue,
-                    worker_destroy_lane,
                     worker_ack_wake,
                     worker_usage,
                     Some(worker_diagnostics),
@@ -4148,6 +4241,7 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
     );
     host.diagnostics = Some(diagnostics);
     let host = Arc::new(host);
+    let _ = shared_host.set(Arc::downgrade(&host));
 
     // Only a Host that a Manager started (it asks for READY) gives up on a
     // connection that does not come; one started by hand waits for it.

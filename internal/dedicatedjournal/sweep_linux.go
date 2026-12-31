@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 )
@@ -66,15 +67,14 @@ func (s *Sweeper) Start() {
 	go func() {
 		defer close(s.done)
 		defer cancel()
-		var last string
-		for first := true; ; first = false {
+		said := logged{failures: make(map[string]string)}
+		for {
 			passCtx, passCancel := context.WithTimeout(ctx, sweepBudget)
 			report, err := s.journal.Recover(passCtx, s.observer, s.killer)
 			passCancel()
 			// The first pass always reports; later ones only when the outcome changed.
-			if line := reportLine(report, err); first || line != last {
+			if said.news(report, err) {
 				s.write(report, err)
-				last = line
 			}
 			select {
 			case <-ctx.Done():
@@ -85,16 +85,53 @@ func (s *Sweeper) Start() {
 	}()
 }
 
-func reportLine(report RecoverReport, err error) string {
-	return fmt.Sprintf("%d %d %d %d %d %v", report.Examined, report.Forgotten, report.Kept, report.Live, len(report.Failures), err)
+// logged is what the passes have logged so far.
+type logged struct {
+	outcome string
+	// failures has the last failure of a generation, by its SpawnID, since a pass
+	// last got through every generation.
+	failures map[string]string
+}
+
+// news says whether a pass has something to log that the passes before it did
+// not, and takes it as logged: its outcome, or the failure of a generation. A
+// pass that did not get through every generation and removed none starts where
+// the turn has moved to, so its counts differ though nothing changed: its outcome
+// is only the number of generations and the error.
+func (l *logged) news(report RecoverReport, err error) bool {
+	total := report.Examined + report.Unexamined
+	var outcome string
+	if report.Unexamined > 0 && report.Forgotten == 0 {
+		outcome = fmt.Sprintf("partial %d %v", total, err)
+	} else {
+		outcome = fmt.Sprintf("%d %d %d %d %d %d %v", report.Examined, report.Forgotten, report.Kept, report.Live, report.Unexamined, len(report.Failures), err)
+	}
+	news := outcome != l.outcome
+	before := l.failures
+	if report.Unexamined == 0 {
+		l.failures = make(map[string]string)
+	}
+	for _, failure := range report.Failures {
+		text := failure.Error()
+		id, _, _ := strings.Cut(text, ":")
+		last, known := before[id]
+		news = news || text != last
+		// With twice the generations there are, half or more are of ones long gone.
+		if !known && len(l.failures) >= 2*total {
+			clear(l.failures)
+		}
+		l.failures[id] = text
+	}
+	l.outcome = outcome
+	return news
 }
 
 func (s *Sweeper) write(report RecoverReport, err error) {
 	if s.log == nil {
 		return
 	}
-	fmt.Fprintf(s.log, "runv8-manager: dedicated journal recovery: %d examined, %d forgotten, %d kept, %d live\n",
-		report.Examined, report.Forgotten, report.Kept, report.Live)
+	fmt.Fprintf(s.log, "runv8-manager: dedicated journal recovery: %d examined, %d forgotten, %d kept, %d live, %d not fully examined\n",
+		report.Examined, report.Forgotten, report.Kept, report.Live, report.Unexamined)
 	for _, failure := range report.Failures {
 		fmt.Fprintf(s.log, "runv8-manager: dedicated journal recovery: kept: %v\n", failure)
 	}

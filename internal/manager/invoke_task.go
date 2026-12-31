@@ -137,7 +137,7 @@ func (m *Manager) applyInvokeResultLocked(task *taskRecord, life *hostLife, sequ
 		if err := m.answerAgreesLocked(task, hostproto.MethodInvoke, sequence, nil); err != nil {
 			return unknown(err)
 		}
-		if errors.Is(result.Cause, hostpool.ErrTooManyPending) || errors.Is(result.Cause, hostpool.ErrWriteQueueFull) {
+		if errors.Is(result.Cause, hostpool.ErrTooManyPending) {
 			return retire(result.Cause, ErrResourceExhausted)
 		}
 		return retire(result.Cause, fmt.Errorf("%w: %v", ErrResultUnknown, result.Cause))
@@ -209,7 +209,7 @@ func (m *Manager) applyInvokeResultLocked(task *taskRecord, life *hostLife, sequ
 func invokeAnswerFailed(code string) bool {
 	switch code {
 	case "worker_busy", "task_busy", "task_terminating", "queue_deadline_exceeded", "js_exception", "invalid_json",
-		"too_large", "out_of_memory", "unsupported_async", "unsupported_import":
+		"too_large", "out_of_memory", "unsupported_async", "unsupported_import", "invoke_wait_exceeded":
 		return true
 	}
 	return false

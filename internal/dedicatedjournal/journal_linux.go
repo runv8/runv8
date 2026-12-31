@@ -103,7 +103,10 @@ type Journal struct {
 	mu sync.Mutex
 	// live holds the generations of this Journal whose Reservation is open:
 	// their lock is held by this process. It is guarded by mu.
-	live              map[string]struct{}
+	live map[string]struct{}
+	// turn is the SpawnID of the generation that last had its turn in a
+	// Recover, which the next one starts after. It is guarded by mu.
+	turn              string
 	runtime, root     *os.File
 	runtimePath       string
 	runtimeID, rootID LockIdentity

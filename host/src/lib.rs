@@ -11,6 +11,7 @@ mod reason;
 mod types;
 pub mod wire;
 pub(crate) mod worker;
+mod workers;
 
 pub use types::{DestroyAck, DestroyCause, DestroyExecutionKind, EngineError, Generation, TaskKey};
 

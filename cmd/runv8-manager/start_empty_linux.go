@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/diaglog"
+	"github.com/runv8/runv8/internal/placement"
 	"github.com/runv8/runv8/internal/supervisor"
 )
 
@@ -153,8 +155,15 @@ func startEmpty(ctx, startup context.Context, options managerOptions, lock *mana
 		return nil, emptied, fmt.Errorf("start_empty: open the runtime directory: %w", err)
 	}
 	directory := os.NewFile(uintptr(fd), lock.runtimePath)
+	// later has task-services and assignments, when they are there: they go
+	// after every other name (removeTasksAndAssignments).
+	later := make(map[string]bool)
 	err = eachName(startup, directory, func(name string) error {
 		if name == managerRuntimeWriterLockName || name == filepath.Base(options.policyFile) {
+			return nil
+		}
+		if name == "task-services" || name == "assignments" {
+			later[name] = true
 			return nil
 		}
 		// The journal stays, and so does what the earlier run left for the container
@@ -175,6 +184,11 @@ func startEmpty(ctx, startup context.Context, options managerOptions, lock *mana
 		}
 		return nil
 	})
+	if err == nil {
+		gone, left := removeTasksAndAssignments(startup, fd, lock.runtimePath, later)
+		removed, failed = removed+gone, failed+left
+		err = checkManagerContext(startup)
+	}
 	_ = directory.Close()
 	if err != nil {
 		return nil, emptied, fmt.Errorf("start_empty: clear the runtime directory: %w", err)
@@ -186,6 +200,163 @@ func startEmpty(ctx, startup context.Context, options managerOptions, lock *mana
 	return emptying, emptied, nil
 }
 
+// removeTasksAndAssignments removes task-services and then assignments, as far
+// as later has them, from the runtime directory open as runtimeFD, and counts
+// which of them are gone. The order is for a start that ends part way and is
+// followed by one of the Gateway layout: a Gateway's reclaim starts from the
+// records in assignments, so it never reclaims a task directory without them.
+// So the task directories go first, of each its task.sock before the rest (a
+// socket without its probe directory is refused), and the records after them, in
+// an order of their own (removeAssignments). task-services itself goes last, as
+// a record names it by its inode, and stays when assignments does, which counts
+// as no failure of its own.
+func removeTasksAndAssignments(ctx context.Context, runtimeFD int, runtimePath string, later map[string]bool) (removed, failed int) {
+	count := func(gone bool) {
+		if gone {
+			removed++
+		} else {
+			failed++
+		}
+	}
+	tasks := filepath.Join(runtimePath, "task-services")
+	tasksGone, tasksEmptied := false, false
+	if later["task-services"] {
+		tasksGone, tasksEmptied = emptyTaskServices(ctx, runtimeFD, tasks)
+	}
+	assignmentsGone := true
+	if later["assignments"] {
+		assignmentsGone = removeAssignments(ctx, runtimeFD, filepath.Join(runtimePath, "assignments"))
+		count(assignmentsGone)
+	}
+	switch {
+	case !later["task-services"]:
+	case tasksGone || !tasksEmptied:
+		count(tasksGone)
+	case assignmentsGone:
+		count(removeWithinMount(ctx, runtimeFD, "task-services", tasks))
+	}
+	return removed, failed
+}
+
+// removeAssignments removes assignments, whose pathname is path, from the
+// directory open as runtimeFD, and reports whether it is gone. What is in it is
+// listed first and then removed one name at a time in the order of
+// placement.RemovalRank.
+func removeAssignments(ctx context.Context, runtimeFD int, path string) bool {
+	directory, gone := openOrRemove(ctx, runtimeFD, "assignments", path)
+	if directory == nil {
+		return gone
+	}
+	var names []string
+	err := eachName(ctx, directory, func(name string) error {
+		names = append(names, name)
+		return nil
+	})
+	if err != nil {
+		// What was listed still goes, in order, unless ctx has ended.
+		reportLeft(ctx, path, err)
+	}
+	slices.SortStableFunc(names, func(a, b string) int {
+		return cmp.Compare(placement.RemovalRank(a), placement.RemovalRank(b))
+	})
+	emptied := err == nil
+	for _, name := range names {
+		if checkManagerContext(ctx) != nil {
+			emptied = false
+			break
+		}
+		emptied = removeWithinMount(ctx, int(directory.Fd()), name, filepath.Join(path, name)) && emptied
+	}
+	_ = directory.Close()
+	return emptied && removeWithinMount(ctx, runtimeFD, "assignments", path)
+}
+
+// emptyTaskServices removes what is in task-services, whose pathname is path,
+// below the directory open as runtimeFD, and leaves task-services itself, unless
+// it is no directory: then it goes at once (gone). emptied reports that nothing
+// is left in the directory. Where the task.sock of a task directory cannot be
+// removed, the rest of that task directory stays too.
+func emptyTaskServices(ctx context.Context, runtimeFD int, path string) (gone, emptied bool) {
+	directory, gone := openOrRemove(ctx, runtimeFD, "task-services", path)
+	if directory == nil {
+		return gone, false
+	}
+	fd := int(directory.Fd())
+	emptied = true
+	err := eachName(ctx, directory, func(name string) error {
+		child := filepath.Join(path, name)
+		task, gone := openOrRemove(ctx, fd, name, child)
+		if task != nil {
+			gone = removeTaskSocket(ctx, int(task.Fd()), child)
+			_ = task.Close()
+			gone = gone && removeWithinMount(ctx, fd, name, child)
+		}
+		emptied = gone && emptied
+		return nil
+	})
+	_ = directory.Close()
+	if err != nil {
+		reportLeft(ctx, path, err)
+	}
+	return false, emptied && err == nil
+}
+
+// removeTaskSocket removes task.sock from the task directory open as taskFD,
+// whose pathname is path, and reports whether there is none. A directory of that
+// name stays.
+func removeTaskSocket(ctx context.Context, taskFD int, path string) bool {
+	if checkManagerContext(ctx) != nil {
+		return false
+	}
+	if err := unix.Unlinkat(taskFD, "task.sock", 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		reportLeft(ctx, filepath.Join(path, "task.sock"), err)
+		return false
+	}
+	return true
+}
+
+// openOrRemove opens name, in the directory open as parentFD, for what is in it
+// to be removed, if it is a directory; anything else it removes at once. With no
+// directory to empty it returns nil and reports whether name is gone. It follows
+// no symlink and crosses no mount. A directory that cannot be opened stays, and
+// is named on stderr. path is name's pathname. Once ctx has ended it removes
+// nothing.
+func openOrRemove(ctx context.Context, parentFD int, name, path string) (directory *os.File, gone bool) {
+	if checkManagerContext(ctx) != nil {
+		return nil, false
+	}
+	switch err := unix.Unlinkat(parentFD, name, 0); {
+	case err == nil, errors.Is(err, unix.ENOENT):
+		return nil, true
+	case !errors.Is(err, unix.EISDIR):
+		reportLeft(ctx, path, err)
+		return nil, false
+	}
+	fd, err := unix.Openat2(parentFD, name, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_XDEV,
+	})
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return nil, true
+	case errors.Is(err, unix.EXDEV):
+		err = errors.New("something is mounted on it")
+	}
+	if err != nil {
+		reportLeft(ctx, path, err)
+		return nil, false
+	}
+	return os.NewFile(uintptr(fd), path), false
+}
+
+// reportLeft names on stderr what could not be removed, unless ctx has ended:
+// what stays then is the end's doing.
+func reportLeft(ctx context.Context, path string, err error) {
+	if checkManagerContext(ctx) == nil {
+		fmt.Fprintf(os.Stderr, "runv8-manager start_empty: remove %s: %v\n", path, err)
+	}
+}
+
 // removeWithinMount removes name, and everything below it, from the directory
 // open as parentFD without crossing a mount, so that nothing mounted below the
 // runtime directory, a bind mount of the same filesystem included, is removed
@@ -195,47 +366,25 @@ func startEmpty(ctx, startup context.Context, options managerOptions, lock *mana
 // could not be removed is named on stderr. path is name's pathname. Once ctx has
 // ended it removes nothing more.
 func removeWithinMount(ctx context.Context, parentFD int, name, path string) bool {
-	if checkManagerContext(ctx) != nil {
-		return false
+	directory, gone := openOrRemove(ctx, parentFD, name, path)
+	if directory == nil {
+		return gone
 	}
-	failed := func(err error) bool {
-		if checkManagerContext(ctx) == nil {
-			fmt.Fprintf(os.Stderr, "runv8-manager start_empty: remove %s: %v\n", path, err)
-		}
-		return false
-	}
-	switch err := unix.Unlinkat(parentFD, name, 0); {
-	case err == nil, errors.Is(err, unix.ENOENT):
-		return true
-	case !errors.Is(err, unix.EISDIR):
-		return failed(err)
-	}
-	fd, err := unix.Openat2(parentFD, name, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_XDEV,
-	})
-	switch {
-	case errors.Is(err, unix.ENOENT):
-		return true
-	case errors.Is(err, unix.EXDEV):
-		return failed(errors.New("something is mounted on it"))
-	case err != nil:
-		return failed(err)
-	}
-	directory := os.NewFile(uintptr(fd), path)
 	defer directory.Close()
 	emptied := true
 	if err := eachName(ctx, directory, func(child string) error {
-		emptied = removeWithinMount(ctx, fd, child, filepath.Join(path, child)) && emptied
+		emptied = removeWithinMount(ctx, int(directory.Fd()), child, filepath.Join(path, child)) && emptied
 		return nil
 	}); err != nil {
-		return failed(err)
+		reportLeft(ctx, path, err)
+		return false
 	}
 	if !emptied {
 		return false
 	}
 	if err := unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
-		return failed(err)
+		reportLeft(ctx, path, err)
+		return false
 	}
 	return true
 }

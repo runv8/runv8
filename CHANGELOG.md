@@ -18,6 +18,63 @@ What a module gets from V8 and its time zone and Unicode data (`Date`, `Intl`, `
 regular expressions, for example) can change with an update of V8, in a patch release too; the
 upgrade notes of such a version say what is known to have changed.
 
+## Unreleased
+
+### Added
+
+- A module written the way Cloudflare Workers are, whose default export is an object with a
+  `fetch(request, env, ctx)` method, runs as it is, with `Headers`, `Request` and `Response` for
+  text bodies, and `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` and
+  `queueMicrotask`. Binary and streaming bodies, outbound `fetch()`, `URL` and `ctx.waitUntil()`
+  are not there yet (see `examples/README.md`).
+- Such a `fetch` may wait, with a timer for instance, and the Pod's other calls run meanwhile. A
+  call still has 1 s of running time, and one that is still waiting 30 s after its start fails with
+  HTTP 504 (503 if another call of the Pod runs out of running time first, which ends the
+  container).
+
+### Fixed
+
+- In the default layout, when the placement Manager stops a Gateway it now stops only the run of it
+  that it has checked. Before, a Gateway that had been started anew between the check and the stop
+  could be stopped, with the Pods it then served.
+- In the default layout, what the Pods of a Gateway leave behind is now cleaned up after a
+  `systemctl restart` of that Gateway without waiting for another Pod to be placed there. Before, it
+  stayed until the Gateway was stopped or was given another Pod, which with `group_by: pod` new Pods
+  do not do. To clean up, the placement Manager may stop the restarted Gateway while it has been
+  given no Pod, and starts it again when it next places one there.
+- In the default layout, the placement Manager now reclaims unfinished task directories, startup
+  check files and unrecorded task sockets left by a Gateway that exits during Pod setup. Before,
+  these could prevent the same sandbox from being placed again.
+- The periodic cleanup of the records of `runv8-dedicated` Hosts now sets aside time to remove the
+  records of Hosts it has confirmed have ended. If it cannot check every record, it continues on
+  the next pass. Before, running out of time during these checks prevented any records from being
+  removed in that pass.
+- In the single-Manager layout, a start now removes the task directories that Gateways left before
+  the records by which the default layout cleans them up. Before, if such a start ended part way
+  and the node was then switched back to the default layout, a task directory could stay that the
+  default layout does not clean up, and the same Pod sandbox could not be placed again. Partial
+  assignment records could also prevent the same sandbox from being placed again.
+
+### Improved
+
+- A Host now takes up to 4064 requests at a time instead of 224, waiting ones included. Their
+  inputs may come to 224 MiB together, and so may the answers it has not sent yet. A container
+  still takes up to 65 requests. When its Host is short of room, a container that holds much may be
+  refused sooner than one that holds little: a request it has no room for gets HTTP 503, and an
+  answer it has no room for is dropped and the request gets HTTP 502. The Manager reports such a
+  request as `RESULT_TOO_LARGE`, even when its answer is under 1 MiB.
+
+### Behavior changes
+
+- The deadline for the answer to a request to a Pod's address is now set at 40 seconds, not 5, from
+  when the request has been read. The request still has to start within 5 seconds, and a `fetch` may
+  then wait up to 30 seconds more.
+- The Manager now waits longer before it begins shutting down a Host that has not answered it: 40
+  seconds, not 30. For an HTTP request they are counted from the end of the 5 seconds it has to
+  start, for the start of an app container from the end of the time that start may take, and for
+  the Manager's other calls to the Host from when they are sent. All app containers on the Host
+  stop, as before.
+
 ## 0.1.2 - 2026-12-30
 
 ### Added

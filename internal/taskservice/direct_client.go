@@ -362,6 +362,7 @@ func publicManagerErrorCode(code string) bool {
 	case api.CodeInternal, api.CodeMaxTasksPerHost, api.CodeRSSAdmissionThreshold, api.CodeInitializeFailed,
 		api.CodeInitializeDeadlineExceeded, api.CodeInvokeQueueDeadlineExceeded, api.CodeInvokeDeadlineExceeded,
 		api.CodeJSException, api.CodeInvalidResult, api.CodeResultTooLarge, api.CodeResultOutOfMemory, api.CodeUnsupportedImport,
+		api.CodeInvokeWaitExceeded,
 		api.CodeDeadlineExceeded, api.CodeFailedPrecondition, api.CodeHostWorkerBusy, api.CodeUnavailable,
 		api.CodeCanceled, api.CodePermissionDenied, api.CodeNotFound, api.CodeTaskFinalized, api.CodeAlreadyExists,
 		api.CodeResourceExhausted, api.CodeOutcomeUnknown, api.CodeInvalidArgument, api.CodeProtocol,

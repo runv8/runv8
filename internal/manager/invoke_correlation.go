@@ -111,11 +111,14 @@ func classifiedInvokeError(err error) error {
 		return ErrInvokeQueueDeadlineExceeded
 	case "deadline_exceeded":
 		return ErrInvokeDeadlineExceeded
+	case "invoke_wait_exceeded":
+		return ErrInvokeWaitExceeded
 	case "js_exception":
 		return ErrInvokeJSException
 	case "invalid_json", "unsupported_async":
 		return ErrInvokeInvalidResult
 	case "too_large":
+		// Also a result of any size that the Host had no room to hold until it was sent.
 		return ErrInvokeResultTooLarge
 	case "out_of_memory":
 		return ErrInvokeOutOfMemory

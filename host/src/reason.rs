@@ -39,7 +39,8 @@ pub(crate) struct Room<'a> {
     pub(crate) diagnostics: Option<&'a Emitter>,
 }
 
-fn started(headline: &str, why: &str) -> String {
+/// The Host's line, also for a failure found between runs, where there is no run to be stopped.
+pub(crate) fn started(headline: &str, why: &str) -> String {
     format!("[runv8] {headline}: {why}")
 }
 
@@ -65,6 +66,37 @@ pub(crate) fn thrown<'s>(
     Some(with_room(scope, room, |scope| {
         written(scope, headline, value, message, "")
     }))
+}
+
+/// The line for a value that reaches the Host without a `TryCatch`'s message: what a Promise was
+/// rejected with, or what was caught in JavaScript and handed over. V8 makes the message here,
+/// within the room, as it turns the frames an error kept into objects, and takes the place from
+/// the value: the line says that it is the exception's. None once the run has been stopped.
+pub(crate) fn thrown_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    room: Room<'_>,
+    run: &DeadlineToken,
+    headline: &str,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<String> {
+    if run.is_stopped() {
+        return None;
+    }
+    Some(with_room(scope, room, |scope| {
+        written_from_value(scope, headline, value)
+    }))
+}
+
+/// The line for `value` with the place V8 kept in it, for an error usually where it was made,
+/// which need not be where it was thrown.
+fn written_from_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    headline: &str,
+    value: v8::Local<'s, v8::Value>,
+) -> String {
+    let message = v8::Exception::create_message(scope, value);
+    let source = " [location from exception]";
+    written(scope, headline, value, Some(message), source)
 }
 
 /// `source` goes before the place, and only with one.
@@ -165,14 +197,10 @@ pub(crate) fn not_loaded<'s>(
     }
     let caught = match failure {
         LoadFailure::Thrown => caught,
-        // The evaluation caught this itself, so no `TryCatch` has a message of it. V8 makes
-        // one from the place the value carries, for an error usually where it was made, which
-        // need not be where it was thrown: the line says that it is the exception's.
+        // The evaluation caught this itself, so no `TryCatch` has a message of it.
         LoadFailure::Rejected(value) => {
             return Some(with_room(scope, room, |scope| {
-                let message = v8::Exception::create_message(scope, value);
-                let source = " [location from exception]";
-                written(scope, NOT_LOADED, value, Some(message), source)
+                written_from_value(scope, NOT_LOADED, value)
             }));
         }
         LoadFailure::Unsupported(why) => return Some(started(NOT_LOADED, why)),
@@ -181,8 +209,9 @@ pub(crate) fn not_loaded<'s>(
     thrown(scope, room, run, NOT_LOADED, caught)
 }
 
-/// The place in the module that `message` holds, counted from 1: for what a call threw, where
-/// it was thrown; for a module that did not load, the place the exception carries. Nothing is
+/// The place in the module that `message` holds, counted from 1: for what a `TryCatch` caught,
+/// where it was thrown; for a value that reached the Host without one, the place the exception
+/// carries. Nothing is
 /// said of a place elsewhere: in text given to `eval` or `JSON.parse`, or in no script at all.
 /// No text given to `eval` passes for the module (`module::RESOURCE_NAME`). The name is
 /// compared before the line is asked for: asking is what makes V8 work out positions and line

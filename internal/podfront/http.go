@@ -26,8 +26,10 @@ import (
 const HTTPPort = 8080
 
 const (
-	maxHTTPBodyBytes  = 512 << 10
-	frontInvokeBudget = 5 * time.Second
+	maxHTTPBodyBytes = 512 << 10
+	// frontInvokeBudget is how long a request waits for its answer: a call may
+	// take 5 s to enter its Host and 30 s more to answer.
+	frontInvokeBudget = 40 * time.Second
 )
 
 // NetNSIdentity is the device and inode a Pod's network namespace file must
@@ -431,7 +433,8 @@ func writeInvokeError(w http.ResponseWriter, code string) {
 	switch code {
 	case api.CodeFailedPrecondition, api.CodeUnavailable, api.CodeResourceExhausted:
 		status = http.StatusServiceUnavailable
-	case api.CodeInvokeDeadlineExceeded, api.CodeInvokeQueueDeadlineExceeded, api.CodeDeadlineExceeded:
+	case api.CodeInvokeDeadlineExceeded, api.CodeInvokeQueueDeadlineExceeded, api.CodeInvokeWaitExceeded,
+		api.CodeDeadlineExceeded:
 		status = http.StatusGatewayTimeout
 	case api.CodeJSException, api.CodeInvalidResult:
 		status = http.StatusInternalServerError

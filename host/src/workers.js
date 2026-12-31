@@ -1,0 +1,707 @@
+// What a module whose default export has a fetch method sees of the Workers API: Headers,
+// Request and Response, after the WHATWG Fetch standard, setTimeout, setInterval, clearTimeout,
+// clearInterval and queueMicrotask. The Host runs this before the module, in the module's
+// context, gives it four functions of its own, and keeps the functions it returns. Everything it
+// takes from the built-ins it takes here, so that a module that changes them later does not
+// change what the Host does.
+(function (now, enter, current, report) {
+  "use strict";
+  const { ArrayBuffer, Array, JSON, Math, Object, Reflect, RegExp, String, Symbol } = globalThis;
+  const { Error, Number, Promise, TypeError, RangeError, SharedArrayBuffer } = globalThis;
+  const { apply, defineProperty, getOwnPropertyDescriptor, ownKeys, setPrototypeOf } = Reflect;
+  const { parse, stringify } = JSON;
+  const { trunc } = Math;
+  const { isSafeInteger } = Number;
+  const { isView } = ArrayBuffer;
+  const global = globalThis;
+  const { iterator, asyncIterator } = Symbol;
+  const arrayPrototype = Array.prototype;
+  const uncurry = Function.prototype.bind.bind(Function.prototype.call);
+  const sort = uncurry(Array.prototype.sort);
+  const exec = uncurry(RegExp.prototype.exec);
+  const charCodeAt = uncurry(String.prototype.charCodeAt);
+  const slice = uncurry(String.prototype.slice);
+  const toLowerCase = uncurry(String.prototype.toLowerCase);
+  const toWellFormed = uncurry(String.prototype.toWellFormed);
+  const then = uncurry(Promise.prototype.then);
+  // What queueMicrotask() chains to. `then` asks a promise for its constructor, so this one
+  // answers for itself and never asks what a module may have changed.
+  const settled = Promise.resolve();
+  defineProperty(settled, "constructor", { __proto__: null, value: undefined });
+  const byteLengthOf = (type) =>
+    uncurry(getOwnPropertyDescriptor(type.prototype, "byteLength").get);
+  const bufferLength = byteLengthOf(ArrayBuffer);
+  const sharedLength = byteLengthOf(SharedArrayBuffer);
+
+  // An array that neither reads nor writes anything through Array.prototype.
+  const list = () => {
+    const array = [];
+    setPrototypeOf(array, null);
+    return array;
+  };
+
+  const token = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+  const headerName = (name) => {
+    const text = `${name}`;
+    if (exec(token, text) === null) throw new TypeError(`invalid header name: ${text}`);
+    return toLowerCase(text);
+  };
+
+  const isHttpSpace = (unit) => unit === 9 || unit === 10 || unit === 13 || unit === 32;
+
+  const headerValue = (value) => {
+    const text = `${value}`;
+    let start = 0;
+    let end = text.length;
+    while (start < end && isHttpSpace(charCodeAt(text, start))) start++;
+    while (end > start && isHttpSpace(charCodeAt(text, end - 1))) end--;
+    for (let i = start; i < end; i++) {
+      const unit = charCodeAt(text, i);
+      if (unit === 0 || unit === 10 || unit === 13) throw new TypeError("invalid header value");
+    }
+    return slice(text, start, end);
+  };
+
+  const byName = (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+
+  let incomingHeaders;
+  let fieldsOf;
+  let hasField;
+  let addField;
+
+  class Headers {
+    // [name in lower case, value], in the order they were added.
+    #fields = list();
+    // What iteration reads: the fields by name, those of one name joined.
+    #view = null;
+    #immutable = false;
+
+    static {
+      incomingHeaders = (record) => {
+        const headers = new Headers();
+        headers.#addRecord(record);
+        headers.#immutable = true;
+        return headers;
+      };
+      fieldsOf = (headers) => headers.#fields;
+      hasField = (headers, name) => headers.#find(name) !== null;
+      addField = (headers, name, value) => headers.#add(name, value);
+    }
+
+    constructor(init) {
+      if (init === undefined) return;
+      if (init === null || (typeof init !== "object" && typeof init !== "function")) {
+        throw new TypeError("Headers must be initialized with an object");
+      }
+      if (#fields in init) {
+        const fields = init.#fields;
+        for (let i = 0; i < fields.length; i++) this.#add(fields[i][0], fields[i][1]);
+      } else if (init[iterator] !== undefined && init[iterator] !== null) {
+        for (const pair of init) {
+          const items = list();
+          if (typeof pair === "object" && pair !== null) {
+            for (const item of pair) items[items.length] = item;
+          }
+          if (items.length !== 2) {
+            throw new TypeError("each entry of a Headers sequence must hold a name and a value");
+          }
+          this.#add(items[0], items[1]);
+        }
+      } else {
+        this.#addRecord(init);
+      }
+    }
+
+    #addRecord(record) {
+      const keys = ownKeys(record);
+      for (let i = 0; i < keys.length; i++) {
+        const descriptor = getOwnPropertyDescriptor(record, keys[i]);
+        if (descriptor !== undefined && descriptor.enumerable) this.#add(keys[i], record[keys[i]]);
+      }
+    }
+
+    #add(name, value) {
+      const field = [headerName(name), headerValue(value)];
+      this.#fields[this.#fields.length] = field;
+      this.#view = null;
+    }
+
+    #find(name) {
+      const wanted = headerName(name);
+      const fields = this.#fields;
+      let value = null;
+      for (let i = 0; i < fields.length; i++) {
+        if (fields[i][0] !== wanted) continue;
+        value = value === null ? fields[i][1] : `${value}, ${fields[i][1]}`;
+      }
+      return value;
+    }
+
+    // Keeps the other names, and puts `field`, if any, where the first of `name` was.
+    #replace(name, field) {
+      const fields = this.#fields;
+      const kept = list();
+      let pending = field;
+      for (let i = 0; i < fields.length; i++) {
+        if (fields[i][0] !== name) {
+          kept[kept.length] = fields[i];
+        } else if (pending !== null) {
+          kept[kept.length] = pending;
+          pending = null;
+        }
+      }
+      if (pending !== null) kept[kept.length] = pending;
+      this.#fields = kept;
+      this.#view = null;
+    }
+
+    #mutate() {
+      if (this.#immutable) {
+        throw new TypeError("the headers of an incoming request cannot be changed");
+      }
+    }
+
+    append(name, value) {
+      this.#mutate();
+      this.#add(name, value);
+    }
+
+    set(name, value) {
+      this.#mutate();
+      const wanted = headerName(name);
+      this.#replace(wanted, [wanted, headerValue(value)]);
+    }
+
+    delete(name) {
+      this.#mutate();
+      this.#replace(headerName(name), null);
+    }
+
+    get(name) {
+      return this.#find(name);
+    }
+
+    has(name) {
+      return this.#find(name) !== null;
+    }
+
+    getSetCookie() {
+      const fields = this.#fields;
+      const values = list();
+      for (let i = 0; i < fields.length; i++) {
+        if (fields[i][0] === "set-cookie") values[values.length] = fields[i][1];
+      }
+      setPrototypeOf(values, arrayPrototype);
+      return values;
+    }
+
+    #sorted() {
+      if (this.#view !== null) return this.#view;
+      const fields = this.#fields;
+      const sorted = list();
+      for (let i = 0; i < fields.length; i++) sorted[i] = fields[i];
+      sort(sorted, byName);
+      const view = list();
+      for (let i = 0; i < sorted.length; i++) {
+        const name = sorted[i][0];
+        const value = sorted[i][1];
+        const last = view[view.length - 1];
+        if (last !== undefined && last[0] === name && name !== "set-cookie") {
+          last[1] = `${last[1]}, ${value}`;
+        } else {
+          view[view.length] = [name, value];
+        }
+      }
+      this.#view = view;
+      return view;
+    }
+
+    *entries() {
+      for (let i = 0; i < this.#sorted().length; i++) {
+        const field = this.#sorted()[i];
+        yield [field[0], field[1]];
+      }
+    }
+
+    *keys() {
+      for (let i = 0; i < this.#sorted().length; i++) yield this.#sorted()[i][0];
+    }
+
+    *values() {
+      for (let i = 0; i < this.#sorted().length; i++) yield this.#sorted()[i][1];
+    }
+
+    forEach(callback, thisArg) {
+      for (let i = 0; i < this.#sorted().length; i++) {
+        const field = this.#sorted()[i];
+        apply(callback, thisArg, [field[1], field[0], this]);
+      }
+    }
+  }
+  defineProperty(Headers.prototype, iterator, {
+    value: Headers.prototype.entries,
+    writable: true,
+    configurable: true,
+  });
+
+  // A Request and a Response each keep their body themselves, a string or null for none: with
+  // a class of their own to inherit it from, a module could reach that class and replace it.
+  const usedUp = () => new TypeError("the body has already been used");
+
+  // A body as text, as UTF-8 decoding gives it: no lone surrogate and no byte order mark.
+  const decoded = (body) => {
+    if (body === null) return "";
+    const text = toWellFormed(body);
+    return charCodeAt(text, 0) === 0xfeff ? slice(text, 1) : text;
+  };
+
+  const incoming = { __proto__: null };
+
+  class Request {
+    #method;
+    #url;
+    #headers;
+    #text;
+    #used = false;
+
+    constructor(key, input) {
+      if (key !== incoming) throw new TypeError("new Request() is not supported yet");
+      const body = input.body;
+      this.#text = typeof body === "string" && body !== "" ? body : null;
+      this.#method = input.method;
+      this.#url = input.url;
+      this.#headers = incomingHeaders(input.headers ?? { __proto__: null });
+    }
+
+    get method() {
+      return this.#method;
+    }
+
+    get url() {
+      return this.#url;
+    }
+
+    get headers() {
+      return this.#headers;
+    }
+
+    get body() {
+      throw new TypeError("request.body is not supported yet (use text() or json())");
+    }
+
+    get bodyUsed() {
+      return this.#used;
+    }
+
+    #read() {
+      if (this.#used) throw usedUp();
+      if (this.#text !== null) this.#used = true;
+      return decoded(this.#text);
+    }
+
+    async text() {
+      return this.#read();
+    }
+
+    async json() {
+      return parse(this.#read());
+    }
+  }
+
+  const isBuffer = (value, length) => {
+    try {
+      length(value);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const bodyText = (body) => {
+    if (body === undefined || body === null) return null;
+    if (typeof body === "object") {
+      if (isView(body) || isBuffer(body, bufferLength) || isBuffer(body, sharedLength)) {
+        throw new TypeError("binary Response bodies are not supported yet");
+      }
+      if (body.getReader !== undefined || body[asyncIterator] !== undefined) {
+        throw new TypeError("streaming Response bodies are not supported yet");
+      }
+    }
+    return `${body}`;
+  };
+
+  const reasonPhrase = (value) => {
+    const text = `${value}`;
+    for (let i = 0; i < text.length; i++) {
+      const unit = charCodeAt(text, i);
+      if (unit > 0xff || unit === 0x7f || (unit < 0x20 && unit !== 9)) {
+        throw new TypeError("invalid statusText");
+      }
+    }
+    return text;
+  };
+
+  const isNullBodyStatus = (status) => status === 204 || status === 205 || status === 304;
+
+  const noBodyFor = (status) => new TypeError(`a Response with status ${status} cannot have a body`);
+
+  let isResponse;
+  let statusOf;
+  let headersOf;
+  let takeBody;
+
+  class Response {
+    #status;
+    #statusText;
+    #headers;
+    #text;
+    #used = false;
+
+    static {
+      isResponse = (value) => typeof value === "object" && value !== null && #status in value;
+      statusOf = (response) => response.#status;
+      headersOf = (response) => response.#headers;
+      // The body, for the one time it is read or sent.
+      takeBody = (response) => {
+        if (response.#used) throw usedUp();
+        if (response.#text !== null) response.#used = true;
+        return response.#text;
+      };
+    }
+
+    constructor(body, init) {
+      let text = bodyText(body);
+      let status = 200;
+      let statusText = "";
+      let headersInit;
+      if (init !== undefined && init !== null) {
+        if (typeof init !== "object" && typeof init !== "function") {
+          throw new TypeError("the options of a Response must be an object");
+        }
+        const givenStatus = init.status;
+        if (givenStatus !== undefined) status = trunc(+givenStatus);
+        const givenText = init.statusText;
+        if (givenText !== undefined) statusText = reasonPhrase(givenText);
+        headersInit = init.headers;
+        if (init.webSocket) throw new TypeError("WebSocket responses are not supported yet");
+      }
+      if (!(status >= 200 && status <= 599)) {
+        throw new RangeError("a Response status must be from 200 to 599");
+      }
+      const headers = new Headers(headersInit);
+      if (isNullBodyStatus(status)) {
+        // An empty string is taken for no body, as Workers do.
+        if (text !== null && text !== "") throw noBodyFor(status);
+        text = null;
+      }
+      if (text !== null && !hasField(headers, "content-type")) {
+        addField(headers, "content-type", "text/plain;charset=UTF-8");
+      }
+      this.#status = status;
+      this.#statusText = statusText;
+      this.#headers = headers;
+      this.#text = text;
+    }
+
+    static json(data, init) {
+      const text = stringify(data);
+      if (text === undefined) throw new TypeError("Response.json() got a value with no JSON form");
+      // Made without a body first, so that the options are read and checked as for any
+      // Response.
+      const response = new Response(null, init);
+      if (isNullBodyStatus(response.#status)) throw noBodyFor(response.#status);
+      if (!hasField(response.#headers, "content-type")) {
+        addField(response.#headers, "content-type", "application/json");
+      }
+      response.#text = text;
+      return response;
+    }
+
+    get status() {
+      return this.#status;
+    }
+
+    get statusText() {
+      return this.#statusText;
+    }
+
+    get ok() {
+      return this.#status >= 200 && this.#status <= 299;
+    }
+
+    get headers() {
+      return this.#headers;
+    }
+
+    get body() {
+      throw new TypeError("response.body is not supported yet (use text() or json())");
+    }
+
+    get bodyUsed() {
+      return this.#used;
+    }
+
+    async text() {
+      return decoded(takeBody(this));
+    }
+
+    async json() {
+      return parse(decoded(takeBody(this)));
+    }
+  }
+
+  class ExecutionContext {
+    waitUntil() {
+      throw new TypeError("ctx.waitUntil() is not supported yet");
+    }
+
+    passThroughOnException() {
+      throw new TypeError("ctx.passThroughOnException() is not supported yet");
+    }
+  }
+
+  // Timers, as workerd runs them. Each call has a record of its own, which the Host makes the
+  // data V8 keeps with what is queued, so that `await`, `then`, a microtask and a timer's
+  // callback go on in the call that queued them. A call's timers end with it. The module sees
+  // none of the records.
+  const maxTimeouts = 10000;
+  const maxDelay = 3153600000000; // 100 years in milliseconds
+  let lastTimeoutId = 0;
+  let lastOrder = 0;
+
+  class Record {
+    next = Infinity; // when its earliest timer is due, by the Host's clock
+    timers = null; // made by its first setTimeout or setInterval
+    done = false; // the call has its answer
+    imported = false; // set by the Host: the call's code used import()
+  }
+
+  // A binary heap of timers, the earliest first, those due together in the order they were
+  // scheduled: an interval is scheduled again after each run of its callback. Each knows its
+  // place, so that clearing one takes it out.
+  const earlier = (a, b) => a.when < b.when || (a.when === b.when && a.order < b.order);
+
+  const put = (heap, timer, at) => {
+    heap[at] = timer;
+    timer.at = at;
+  };
+
+  const rise = (heap, timer, at) => {
+    while (at > 0) {
+      const above = (at - 1) >> 1;
+      if (!earlier(timer, heap[above])) break;
+      put(heap, heap[above], at);
+      at = above;
+    }
+    put(heap, timer, at);
+  };
+
+  const sink = (heap, timer, at) => {
+    for (;;) {
+      let below = 2 * at + 1;
+      if (below >= heap.length) break;
+      if (below + 1 < heap.length && earlier(heap[below + 1], heap[below])) below += 1;
+      if (!earlier(heap[below], timer)) break;
+      put(heap, heap[below], at);
+      at = below;
+    }
+    put(heap, timer, at);
+  };
+
+  const takeOut = (record, at) => {
+    const heap = record.timers.heap;
+    const last = heap[heap.length - 1];
+    heap.length -= 1;
+    if (at < heap.length) {
+      if (at > 0 && earlier(last, heap[(at - 1) >> 1])) rise(heap, last, at);
+      else sink(heap, last, at);
+    }
+    record.next = heap.length === 0 ? Infinity : heap[0].when;
+  };
+
+  const recordFor = (name) => {
+    const record = current();
+    if (record === undefined) {
+      throw new Error(`${name}() is not allowed while the module loads`);
+    }
+    return record;
+  };
+
+  const tooMany = (count) => {
+    const error = new Error(
+      "You have exceeded the number of active timeouts you may set. " +
+        `max active timeouts: ${maxTimeouts}, current active timeouts: ${count}`,
+    );
+    defineProperty(error, "name", {
+      __proto__: null,
+      value: "QuotaExceededError",
+      writable: true,
+      configurable: true,
+    });
+    return error;
+  };
+
+  // Puts a timer in the heap, `delay` from now.
+  const schedule = (record, timer, delay) => {
+    const heap = record.timers.heap;
+    timer.when = now() + delay;
+    timer.order = ++lastOrder;
+    rise(heap, timer, heap.length);
+    record.next = heap[0].when;
+  };
+
+  // setTimeout() and setInterval(), which share their ids and their limit.
+  const startTimer = (name, callback, delay, args, repeats) => {
+    if (typeof callback !== "function") {
+      throw new TypeError(`${name}() needs a function to call`);
+    }
+    let wait = delay === undefined ? 0 : +delay;
+    wait = !(wait > 0) ? 0 : wait >= maxDelay ? maxDelay : trunc(wait);
+    const record = recordFor(name);
+    // An answered call's timer would never run.
+    if (record.done) return ++lastTimeoutId;
+    let timers = record.timers;
+    if (timers === null) {
+      timers = { __proto__: null, heap: list(), byId: { __proto__: null }, count: 0 };
+      record.timers = timers;
+    }
+    if (timers.count >= maxTimeouts) throw tooMany(timers.count);
+    const id = ++lastTimeoutId;
+    // `every` is the delay of an interval, null for a timeout.
+    const every = repeats ? wait : null;
+    const timer = { __proto__: null, id, every, callback, args, when: 0, order: 0, at: 0 };
+    timers.byId[id] = timer;
+    timers.count += 1;
+    schedule(record, timer, wait);
+    return id;
+  };
+
+  // clearTimeout() and clearInterval(), which clear either kind.
+  const stopTimer = (name, id) => {
+    if (id === undefined || id === null) return;
+    const number = +id;
+    if (!isSafeInteger(number) || number <= 0) return;
+    const record = recordFor(name);
+    const timers = record.timers;
+    if (timers === null) return;
+    const timer = timers.byId[number];
+    if (timer === undefined) return;
+    delete timers.byId[number];
+    timers.count -= 1;
+    // One whose callback is running has left the heap already.
+    if (timer.at >= 0) takeOut(record, timer.at);
+  };
+
+  // Methods, so that they have their names and cannot be used with new.
+  const timing = {
+    setTimeout(callback, delay, ...args) {
+      return startTimer("setTimeout", callback, delay, args, false);
+    },
+
+    setInterval(callback, delay, ...args) {
+      return startTimer("setInterval", callback, delay, args, true);
+    },
+
+    clearTimeout(id) {
+      stopTimer("clearTimeout", id);
+    },
+
+    clearInterval(id) {
+      stopTimer("clearInterval", id);
+    },
+
+    // A microtask is a `then` callback, so it goes on in the call that queued it. What it throws
+    // fails no call: it goes to the task's log.
+    queueMicrotask(callback) {
+      if (typeof callback !== "function") {
+        throw new TypeError("queueMicrotask() needs a function to call");
+      }
+      then(settled, () => {
+        try {
+          apply(callback, global, []);
+        } catch (error) {
+          report(error);
+        }
+      });
+    },
+  };
+
+  // Runs the record's earliest timer. It counts toward the limit until its callback returns, or,
+  // for an interval, until it is cleared.
+  const fire = (record) => {
+    const timers = record.timers;
+    if (timers === null || timers.heap.length === 0) return;
+    const timer = timers.heap[0];
+    takeOut(record, 0);
+    timer.at = -1;
+    try {
+      apply(timer.callback, global, timer.args);
+    } finally {
+      // Unless the callback cleared it. As in workerd, an interval goes on after a callback
+      // that threw, and counts its delay from the end of the callback.
+      if (timers.byId[timer.id] === timer) {
+        if (timer.every === null) {
+          delete timers.byId[timer.id];
+          timers.count -= 1;
+        } else {
+          schedule(record, timer, timer.every);
+        }
+      }
+    }
+  };
+
+  const close = (record) => {
+    record.done = true;
+    record.timers = null;
+    record.next = Infinity;
+  };
+
+  const call = (fetch, receiver, input, env) => {
+    enter(new Record());
+    return apply(fetch, receiver, [new Request(incoming, input), env, new ExecutionContext()]);
+  };
+
+  // What the Host sends for a Response, in the shape `handle` returns; null for anything else.
+  // None of its objects inherits anything, so writing it as JSON runs none of the module's code.
+  const output = (record, response) => {
+    close(record);
+    if (!isResponse(response)) return null;
+    const body = takeBody(response);
+    if (body !== null && typeof body !== "string") {
+      throw new TypeError("a Response body must be a string");
+    }
+    const fields = fieldsOf(headersOf(response));
+    const headers = { __proto__: null };
+    for (let i = 0; i < fields.length; i++) {
+      const name = fields[i][0];
+      const value = fields[i][1];
+      // The length of the message and its framing are for what sends it to decide.
+      if (name === "content-length" || name === "transfer-encoding") continue;
+      const held = headers[name];
+      if (held === undefined) {
+        headers[name] = value;
+      } else if (typeof held === "string") {
+        const values = list();
+        values[0] = held;
+        values[1] = value;
+        headers[name] = values;
+      } else {
+        held[held.length] = value;
+      }
+    }
+    return { __proto__: null, status: statusOf(response), headers, body };
+  };
+
+  const globals = [Headers, Request, Response];
+  const functionNames = ownKeys(timing);
+  for (let i = 0; i < functionNames.length; i++) globals[globals.length] = timing[functionNames[i]];
+  for (let i = 0; i < globals.length; i++) {
+    defineProperty(globalThis, globals[i].name, {
+      value: globals[i],
+      writable: true,
+      configurable: true,
+    });
+  }
+  return { __proto__: null, call, output, fire };
+});

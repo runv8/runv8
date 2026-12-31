@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
-use crate::EngineError;
+use crate::deadline::DeadlineToken;
+use crate::{EngineError, workers};
 
 thread_local! {
     static DYNAMIC_IMPORT_REJECTED: Cell<bool> = const { Cell::new(false) };
@@ -21,7 +22,13 @@ pub(crate) fn reject_dynamic_import<'s, 'i>(
     _specifier: v8::Local<'s, v8::String>,
     _import_attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
-    DYNAMIC_IMPORT_REJECTED.with(|marker| marker.set(true));
+    // Code of a call of `fetch` carries the call's record, whoever's turn runs it: the mark
+    // goes there, so that it fails no other call. Code outside every call marks the run.
+    let carried = scope.get_continuation_preserved_embedder_data();
+    match v8::Local::<v8::Object>::try_from(carried) {
+        Ok(record) => workers::set_imported(scope, record, true),
+        Err(_) => DYNAMIC_IMPORT_REJECTED.with(|marker| marker.set(true)),
+    }
     let resolver = v8::PromiseResolver::new(scope)?;
     let message = v8::String::new(scope, "module imports are unsupported")?;
     let exception = v8::Exception::error(scope, message);
@@ -48,11 +55,21 @@ pub(crate) enum LoadFailure<'s> {
     Internal,
 }
 
-type Loaded<'s> = (v8::Local<'s, v8::Module>, v8::Local<'s, v8::Function>);
+/// What a loaded module is called by.
+pub(crate) enum Entry<'s> {
+    Handle(v8::Local<'s, v8::Function>),
+    Fetch(workers::Fetcher<'s>),
+}
+
+type Loaded<'s> = (v8::Local<'s, v8::Module>, Entry<'s>);
+
+const NO_ENTRY: &str =
+    "the module exports neither a function named handle nor a default object with a fetch method";
 
 pub(crate) fn compile<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: &[u8],
+    run: &DeadlineToken,
 ) -> Result<Loaded<'s>, (EngineError, LoadFailure<'s>)> {
     let internal = || (EngineError::InvalidModule, LoadFailure::Internal);
     let thrown = |error| {
@@ -105,6 +122,18 @@ pub(crate) fn compile<'s>(
         return Err(static_import());
     }
 
+    let namespace = module.get_module_namespace();
+    let namespace = namespace.to_object(scope).ok_or_else(internal)?;
+    let export_name = v8::String::new(scope, "handle").ok_or_else(internal)?;
+    // A module without `handle` may use the Workers globals at its top level, so they are
+    // defined before it is evaluated. The export is only asked after, not read: it may not be
+    // initialized yet.
+    let adapter = if namespace.has(scope, export_name.into()) == Some(true) {
+        None
+    } else {
+        Some(workers::install(scope).ok_or_else(internal)?)
+    };
+
     module
         .evaluate(scope)
         .ok_or_else(|| thrown(EngineError::JsException))?;
@@ -120,9 +149,22 @@ pub(crate) fn compile<'s>(
         return Err((EngineError::JsException, failure));
     }
 
-    let namespace = module.get_module_namespace();
-    let namespace = namespace.to_object(scope).ok_or_else(internal)?;
-    let export_name = v8::String::new(scope, "handle").ok_or_else(internal)?;
+    if let Some(adapter) = adapter {
+        let fetcher = adapter
+            .fetcher(scope, namespace)
+            .ok_or_else(|| thrown(EngineError::InvalidModule))?
+            .ok_or((
+                EngineError::InvalidModule,
+                LoadFailure::Unsupported(NO_ENTRY),
+            ))?;
+        // What the module queued while it loaded runs now, as it does for Workers.
+        workers::run_microtasks(scope, run).map_err(|error| (error, LoadFailure::Internal))?;
+        if dynamic_import_was_rejected() {
+            return Err(dynamic_import());
+        }
+        return Ok((module, Entry::Fetch(fetcher)));
+    }
+
     let handle = namespace
         .get(scope, export_name.into())
         .ok_or((EngineError::InvalidModule, LoadFailure::Thrown))?;
@@ -132,7 +174,7 @@ pub(crate) fn compile<'s>(
             LoadFailure::Unsupported("the module does not export a function named handle"),
         )
     })?;
-    Ok((module, handle))
+    Ok((module, Entry::Handle(handle)))
 }
 
 fn dynamic_import<'s>() -> (EngineError, LoadFailure<'s>) {

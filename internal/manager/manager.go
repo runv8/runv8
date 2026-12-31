@@ -775,7 +775,10 @@ func (m *Manager) Start(ctx context.Context, key hostproto.TaskKey) error {
 // sandbox's committed Front, inside this process). The call goes
 // to the sandbox's one running app task, with the task's next invoke sequence.
 func (m *Manager) FrontInvoke(ctx context.Context, sandboxID, requestID, inputJSON string) (json.RawMessage, error) {
-	return m.invoke(ctx, InvokeRequest{RequestID: requestID, InputJSON: inputJSON}, func() (*taskRecord, error) {
+	// The answer may come long after the call has to have entered.
+	entry := min(time.Now().Add(frontEntryBudget).UnixMilli(), deadlineUnixMS(ctx))
+	request := InvokeRequest{RequestID: requestID, InputJSON: inputJSON, DeadlineUnixMS: entry}
+	return m.invoke(ctx, request, func() (*taskRecord, error) {
 		if !m.ready || m.poisoned {
 			return nil, ErrManagerNotReady
 		}

@@ -28,6 +28,7 @@ var (
 	ErrInitializeDeadlineExceeded  = errors.New("task initialization exceeded its execution deadline")
 	ErrInvokeQueueDeadlineExceeded = errors.New("invoke deadline expired before JavaScript entry")
 	ErrInvokeDeadlineExceeded      = errors.New("invoke execution exceeded its deadline and the task was terminated")
+	ErrInvokeWaitExceeded          = errors.New("invoke was not answered within the time it may wait")
 	ErrInvokeJSException           = errors.New("invoke raised a JavaScript exception")
 	ErrInvokeInvalidResult         = errors.New("invoke result is not a synchronous JSON value")
 	ErrInvokeResultTooLarge        = errors.New("invoke result exceeds its size limit")
@@ -116,6 +117,7 @@ const (
 	CodeInitializeDeadlineExceeded  = "INITIALIZE_DEADLINE_EXCEEDED"
 	CodeInvokeQueueDeadlineExceeded = "INVOKE_QUEUE_DEADLINE_EXCEEDED"
 	CodeInvokeDeadlineExceeded      = "INVOKE_DEADLINE_EXCEEDED"
+	CodeInvokeWaitExceeded          = "INVOKE_WAIT_EXCEEDED"
 	CodeJSException                 = "JS_EXCEPTION"
 	CodeInvalidResult               = "INVALID_RESULT"
 	CodeResultTooLarge              = "RESULT_TOO_LARGE"
@@ -210,6 +212,8 @@ func errorFromRPCCode(remote *RPCError) error {
 		return ErrInvokeQueueDeadlineExceeded
 	case CodeInvokeDeadlineExceeded:
 		return ErrInvokeDeadlineExceeded
+	case CodeInvokeWaitExceeded:
+		return ErrInvokeWaitExceeded
 	case CodeJSException:
 		return ErrInvokeJSException
 	case CodeInvalidResult:
@@ -290,6 +294,8 @@ func errorCodeAndMessage(err error) (string, string) {
 		code, message = CodeInvokeQueueDeadlineExceeded, "invoke deadline expired before JavaScript entry"
 	case errors.Is(err, ErrInvokeDeadlineExceeded):
 		code, message = CodeInvokeDeadlineExceeded, "invoke execution exceeded its deadline"
+	case errors.Is(err, ErrInvokeWaitExceeded):
+		code, message = CodeInvokeWaitExceeded, "invoke was not answered within the time it may wait"
 	case errors.Is(err, ErrInvokeJSException):
 		code, message = CodeJSException, "invoke raised a JavaScript exception"
 	case errors.Is(err, ErrInvokeInvalidResult):

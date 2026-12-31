@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -113,12 +114,17 @@ func processStartTicks(pid int) (uint64, error) {
 // until a later Recover can prove them over. Live generations are the ones
 // whose lock a Reservation of this Journal holds: a start still under way, not
 // a generation that needs resolving, so they are counted apart from Kept.
+// Unexamined generations are the ones a Recover got no answer about before it
+// stopped observing, out of time or with ctx ended; they stay in the journal too.
+// Failures has at most one for each generation; its text is the generation's
+// SpawnID, a colon and the reason.
 type RecoverReport struct {
-	Examined  int
-	Forgotten int
-	Kept      int
-	Live      int
-	Failures  []error
+	Examined   int
+	Forgotten  int
+	Kept       int
+	Live       int
+	Unexamined int
+	Failures   []error
 }
 
 // counted adds a held lock to the report (Live for a start under way, Kept
@@ -167,7 +173,7 @@ func (j *Journal) examine(ctx context.Context, r Record, o Observer) (Retirement
 // caller closes its own Reservation of the generation first, or its lock keeps
 // the generation held.
 func (j *Journal) Settle(ctx context.Context, spawnID string, o Observer) (bool, error) {
-	return j.resolveOne(ctx, spawnID, o, nil, true)
+	return j.resolveOne(ctx, spawnID, o, nil, settleOwner)
 }
 
 // Reclaim is Recover for one generation, for a start that finds the Pod held by
@@ -176,14 +182,14 @@ func (j *Journal) Settle(ctx context.Context, spawnID string, o Observer) (bool,
 // or of a Host of this Manager's own generation) is left and reported as not
 // gone.
 func (j *Journal) Reclaim(ctx context.Context, spawnID string, o Observer, k Killer) (bool, error) {
-	return j.resolveOne(ctx, spawnID, o, k, false)
+	return j.resolveOne(ctx, spawnID, o, k, settleStart)
 }
 
-func (j *Journal) resolveOne(ctx context.Context, spawnID string, o Observer, k Killer, wait bool) (bool, error) {
+func (j *Journal) resolveOne(ctx context.Context, spawnID string, o Observer, k Killer, mode settleMode) (bool, error) {
 	if !lowerHex(spawnID, 32) {
 		return false, ErrAuthority
 	}
-	report, err := j.recover(ctx, o, k, spawnID, wait)
+	report, err := j.recover(ctx, o, k, spawnID, mode)
 	return err == nil && report.Kept == 0 && report.Live == 0, errors.Join(append([]error{err}, report.Failures...)...)
 }
 
@@ -207,13 +213,19 @@ func (j *Journal) resolveOne(ctx context.Context, spawnID string, o Observer, k 
 // generation it cannot prove over is kept and counted, never removed, and never
 // stops the others.
 //
+// When ctx has a deadline, observing, and killing with it, stops after three
+// quarters of the time left, so that what was proven over is still removed
+// within ctx. The generations are taken in SpawnID order, starting after the
+// last one that had its turn, and settleWindow bounds the observations of each,
+// so a later call reaches those this one did not.
+//
 // The observations run outside the journal's index lock, which is taken once
 // for the removals: one scan re-reads the journal, and a generation is removed
 // only if its record is exactly the one that was observed and its lock is not
 // held. So the cost is two scans however many generations there are, and
 // evidence gathered before the lock is never applied to a changed generation.
 func (j *Journal) Recover(ctx context.Context, o Observer, k Killer) (RecoverReport, error) {
-	return j.recover(ctx, o, k, "", false)
+	return j.recover(ctx, o, k, "", settlePass)
 }
 
 const (
@@ -232,54 +244,94 @@ func (j *Journal) mayKill(r Record, k Killer) bool {
 	return k != nil && r.State == Attested && r.Attestation != nil && r.Owner.Generation != j.owner.Generation && r.KernelBoot == j.boot
 }
 
-// settleOne examines one generation until it is proven over (true), it is held
-// by a lock that is not to be waited for or killed (counted in report), or the
-// window ends. A generation whose lock file is gone was removed by someone else
-// and is over. With wait set a held lock is waited for (its owner has ended or
-// is ending it); without it only a lock this call killed for is.
-func (j *Journal) settleOne(ctx context.Context, r Record, o Observer, k Killer, wait bool, report *RecoverReport) (bool, error) {
-	window, cancel := context.WithTimeout(ctx, settleWindow)
+// settleMode says who a generation is settled for.
+type settleMode int
+
+const (
+	settlePass  settleMode = iota // Recover, over every generation
+	settleOwner                   // Settle, for the generation's owner
+	settleStart                   // Reclaim, for a start the generation holds up
+)
+
+// settleResult is settleOne's answer about a generation.
+type settleResult int
+
+const (
+	settledKept settleResult = iota // not proven over: it stays
+	settledOver                     // proven over, or already removed
+	settledCut                      // the pass's time ran out first: no answer
+)
+
+// settleOne examines one generation until it is proven over (settledOver), it is
+// held by a lock that is not to be waited for or killed (settledKept, counted in
+// report), or the window ends. A generation whose lock file is gone was removed
+// by someone else and is over. For its owner a held lock is waited for (the
+// owner has ended or is ending it); otherwise only a lock this call killed for
+// is. The window bounds the observations and the kill of a pass; a generation
+// asked for alone has all of ctx for both. A window that until, when set, has
+// shortened is cut: it ends with no answer and nothing counted (settledCut).
+func (j *Journal) settleOne(ctx context.Context, r Record, o Observer, k Killer, mode settleMode, until time.Time, report *RecoverReport) (settleResult, error) {
+	end := time.Now().Add(settleWindow)
+	short := !until.IsZero() && until.Before(end)
+	if short {
+		end = until
+	}
+	window, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
+	look := window
+	if mode != settlePass {
+		look = ctx
+	}
 	killed := false
 	var unproven error
 	for delay := settleRetryFirst; ; delay = min(2*delay, settleRetryMax) {
-		e, err := j.examine(ctx, r, o)
+		e, err := j.examine(look, r, o)
 		switch {
 		case errors.Is(err, errGone):
-			return true, nil
+			return settledOver, nil
 		case errors.Is(err, errLive):
 			report.Live++
-			return false, nil
+			return settledKept, nil
 		case errors.Is(err, errLockHeld):
 			unproven = nil
 			if j.mayKill(r, k) && !killed {
-				if kerr := k.Kill(ctx, r); kerr != nil {
+				// Nothing is killed once the time for it has ended. A kill refused
+				// for that is no failure: the wait below ends this generation.
+				kerr := look.Err()
+				if kerr == nil {
+					kerr = k.Kill(look, r)
+				}
+				if kerr == nil {
+					killed = true
+				} else if kerr != look.Err() {
 					report.Kept++
 					report.Failures = append(report.Failures, fmt.Errorf("%s: kill: %w", r.SpawnID, kerr))
-					return false, nil
+					return settledKept, nil
 				}
-				killed = true
-			} else if !killed && !wait {
+			} else if !killed && mode != settleOwner {
 				report.Kept++
-				return false, nil
+				return settledKept, nil
 			}
 		case err != nil:
 			unproven = err
 		case retired(r.State, e):
-			return true, nil
+			return settledOver, nil
 		default:
 			unproven = nil
 		}
 		select {
 		case <-window.Done():
 			if err := ctx.Err(); err != nil {
-				return false, err
+				return settledKept, err
+			}
+			if short {
+				return settledCut, nil
 			}
 			report.Kept++
 			if unproven != nil {
 				report.Failures = append(report.Failures, fmt.Errorf("%s: %w", r.SpawnID, unproven))
 			}
-			return false, nil
+			return settledKept, nil
 		case <-time.After(delay):
 		}
 	}
@@ -287,7 +339,7 @@ func (j *Journal) settleOne(ctx context.Context, r Record, o Observer, k Killer,
 
 // recover is Recover for every generation of the scope, or, when only is a
 // SpawnID, for that generation alone.
-func (j *Journal) recover(ctx context.Context, o Observer, k Killer, only string, wait bool) (RecoverReport, error) {
+func (j *Journal) recover(ctx context.Context, o Observer, k Killer, only string, mode settleMode) (RecoverReport, error) {
 	var report RecoverReport
 	if j == nil || ctx == nil || o == nil {
 		return report, ErrUnavailable
@@ -296,7 +348,7 @@ func (j *Journal) recover(ctx context.Context, o Observer, k Killer, only string
 	if err != nil {
 		return report, err
 	}
-	var decided []Record
+	ours := records[:0]
 	for _, r := range records {
 		if only != "" && r.SpawnID != only {
 			continue
@@ -308,15 +360,49 @@ func (j *Journal) recover(ctx context.Context, o Observer, k Killer, only string
 			}
 			continue
 		}
+		ours = append(ours, r)
+	}
+	report.Unexamined = len(ours)
+	// until is when a pass over every generation stops observing; it stays zero
+	// for one generation, and without a deadline.
+	var until time.Time
+	if only == "" {
+		slices.SortFunc(ours, func(a, b Record) int { return strings.Compare(a.SpawnID, b.SpawnID) })
+		j.mu.Lock()
+		last := j.turn
+		j.mu.Unlock()
+		if next := slices.IndexFunc(ours, func(r Record) bool { return r.SpawnID > last }); next > 0 {
+			ours = slices.Concat(ours[next:], ours[:next])
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			until = deadline.Add(-time.Until(deadline) / 4)
+		}
+	}
+	var decided []Record
+	for _, r := range ours {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		report.Examined++
-		over, err := j.settleOne(ctx, r, o, k, wait, &report)
+		if !until.IsZero() && !time.Now().Before(until) {
+			break
+		}
+		result, err := j.settleOne(ctx, r, o, k, mode, until, &report)
+		// One that the pass's time cut short comes first in the next pass, unless
+		// it already came first in this one.
+		if only == "" && (result != settledCut || report.Examined == 0) {
+			j.mu.Lock()
+			j.turn = r.SpawnID
+			j.mu.Unlock()
+		}
 		if err != nil {
 			return report, err
 		}
-		if over {
+		if result == settledCut {
+			break
+		}
+		report.Examined++
+		report.Unexamined--
+		if result == settledOver {
 			decided = append(decided, r)
 		}
 	}

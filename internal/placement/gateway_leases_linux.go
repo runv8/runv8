@@ -269,7 +269,7 @@ func (g *GatewayLeases) WithTaskSocketPublication(ctx context.Context, sandboxID
 	if err := VerifyPublishedTaskDirectory(g.assignmentDir, g.runtimeDir, l.lockFD, l.assignment); err != nil {
 		return err
 	}
-	records, parent, directory, err := openPinnedTaskSocketDirectory(g.assignmentDir, g.runtimeDir, l.lockFD, l.assignment)
+	records, parent, directory, _, err := openPinnedTaskSocketDirectory(g.assignmentDir, g.runtimeDir, l.lockFD, l.assignment)
 	if err != nil {
 		return err
 	}
@@ -433,7 +433,7 @@ func (l *GatewayLease) remove(ctx context.Context, committed bool) error {
 	g.mu.Unlock()
 	if !assignmentGone {
 		if committed {
-			err = ReclaimSandboxTaskDirectory(g.assignmentDir, g.runtimeDir, l.lockFD, l.assignment)
+			err = reclaimSandboxTaskDirectory(g.assignmentDir, g.runtimeDir, l.lockFD, l.assignment, false)
 			if err == nil {
 				err = RemoveSandboxTaskRecords(g.assignmentDir, g.runtimeDir, l.lockFD, l.assignment)
 			}

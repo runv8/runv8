@@ -281,7 +281,7 @@ var reasons = set(
 	"deadline",
 	// Classified Manager operation answers.
 	api.CodeDeadlineExceeded, api.CodeInitializeFailed, api.CodeInitializeDeadlineExceeded,
-	api.CodeInvokeQueueDeadlineExceeded, api.CodeInvokeDeadlineExceeded,
+	api.CodeInvokeQueueDeadlineExceeded, api.CodeInvokeDeadlineExceeded, api.CodeInvokeWaitExceeded,
 	// admission
 	"max_tasks_per_host", "rss_threshold", "group_closed", "resource_exhausted", "host_noswap_unavailable",
 	"host_exited", "host_start_failed", "host_refused", "host_busy", "host_call_not_sent", "host_prepare_failed", "host_full",

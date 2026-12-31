@@ -26,7 +26,7 @@ func StoreSandboxTaskSocketPin(path, runtimeDir string, publication *os.File, lo
 	if err := checkTaskPublicationLock(path, runtimeDir, assignment.SandboxID, publication); err != nil {
 		return err
 	}
-	records, parent, directory, err := openPinnedTaskSocketDirectory(path, runtimeDir, lockFD, assignment)
+	records, parent, directory, _, err := openPinnedTaskSocketDirectory(path, runtimeDir, lockFD, assignment)
 	if err != nil {
 		return err
 	}
@@ -68,7 +68,7 @@ func LoadSandboxTaskSocketPin(path, runtimeDir string, publication *os.File, loc
 	if err := checkTaskPublicationLock(path, runtimeDir, assignment.SandboxID, publication); err != nil {
 		return zero, err
 	}
-	records, parent, directory, err := openPinnedTaskSocketDirectory(path, runtimeDir, lockFD, assignment)
+	records, parent, directory, _, err := openPinnedTaskSocketDirectory(path, runtimeDir, lockFD, assignment)
 	if err != nil {
 		return zero, err
 	}
@@ -112,14 +112,17 @@ func checkTaskPublicationLock(path, runtimeDir, sandboxID string, publication *o
 	return checkSandboxLock(dir, sandboxID+".assignment", int(publication.Fd()))
 }
 
-func openPinnedTaskSocketDirectory(path, runtimeDir string, lockFD int, assignment SandboxAssignment) (int, int, int, error) {
+// openPinnedTaskSocketDirectory opens the records, the parent and the task
+// directory of the assignment, and returns the pins it has checked them against.
+func openPinnedTaskSocketDirectory(path, runtimeDir string, lockFD int, assignment SandboxAssignment) (int, int, int, taskDirectoryPins, error) {
+	var none taskDirectoryPins
 	reservation, err := LoadSandboxTaskDirectoryReservation(path, runtimeDir, lockFD, assignment)
 	if err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, none, err
 	}
 	records, lockName, err := sandboxLockDir(path, runtimeDir, assignment.SandboxID)
 	if err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, none, err
 	}
 	parent, directory := -1, -1
 	keep := false
@@ -135,42 +138,42 @@ func openPinnedTaskSocketDirectory(path, runtimeDir string, lockFD int, assignme
 		}
 	}()
 	if err := checkSandboxLock(records, lockName, lockFD); err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, none, err
 	}
 	pins, err := readTaskDirectoryPins(records, assignment.SandboxID+".task-directory-pins")
 	if err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, none, err
 	}
 	if pins.AssignmentID != assignment.AssignmentID || pins.GatewayGeneration != assignment.GatewayGeneration {
-		return -1, -1, -1, unix.ESTALE
+		return -1, -1, -1, none, unix.ESTALE
 	}
 	parent, err = privatedir.Open(filepath.Join(runtimeDir, "task-services"), runtimeDir)
 	if err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, none, err
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(parent, &stat); err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, none, err
 	}
 	if uint64(stat.Dev) != reservation.ParentDevice || stat.Ino != reservation.ParentInode || stat.Uid != reservation.ParentUID || stat.Mode != reservation.ParentMode {
-		return -1, -1, -1, unix.ESTALE
+		return -1, -1, -1, none, unix.ESTALE
 	}
 	if err := verifyTaskDirectoryPins(parent, assignment.SandboxID, pins, false); err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, none, err
 	}
 	directory, err = unix.Openat(parent, assignment.SandboxID, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, none, err
 	}
 	actual, err := preparedDirectoryPin(directory)
 	if err != nil || actual != pins.Directory {
-		return -1, -1, -1, unix.ESTALE
+		return -1, -1, -1, none, unix.ESTALE
 	}
 	if err := verifyTaskSocketDirectoryPath(runtimeDir, parent, directory, assignment.SandboxID); err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, none, err
 	}
 	keep = true
-	return records, parent, directory, nil
+	return records, parent, directory, pins, nil
 }
 
 func verifyTaskSocketDirectoryPath(runtimeDir string, parent, directory int, sandboxID string) error {

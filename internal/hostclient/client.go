@@ -1,6 +1,7 @@
 package hostclient
 
 import (
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -24,36 +25,50 @@ import (
 // apart, matching the requests the Host keeps in flight on each of its
 // connections: Invokes that fill their stream do not keep a control call
 // from being written. On the invoke stream Invokes take at most
-// MaxPendingRequests-InitializeSeats seats. An Initialize without a seat, or
-// behind another waiting Initialize, stays pending without a seat; freed
-// seats go to the waiting Initializes oldest first, and while any waits no
-// Invoke is admitted. A refused call, or a write that cannot be queued, is
-// never written. Waiting does not extend an Initialize's wire deadline nor
-// start its answer clock. An Initialize observed at or past its wire
-// deadline before the writer takes it is withdrawn as NotWritten
-// (ErrDeadlineBeforeWrite); taking the request commits the writer to
-// completing its frame or failing the stream. Only an Initialize that
-// waited has a timer for its deadline; one seated at once is checked when
-// the writer takes it. The Manager asks at most one Initialize
+// MaxPendingRequests-InitializeSeats seats, and their inputs come to at most
+// MaxPendingInputBytes. A task's Invoke is admitted only while what the task
+// then holds, of seats and of input bytes, is no more than what is free of
+// each: a task that holds none is admitted while there is room for it, and
+// tasks whose calls are not answered leave room for the others. An Initialize
+// without a seat, or behind another waiting Initialize, stays pending without
+// a seat; freed seats go to the waiting Initializes oldest first, and while
+// any waits no Invoke is admitted. A refused call is never written. Waiting
+// does not extend an Initialize's wire deadline nor start its answer clock.
+// An Initialize observed at or past its wire deadline before the writer takes
+// it is withdrawn as NotWritten (ErrDeadlineBeforeWrite); taking the request
+// commits the writer to completing its frame or failing the stream. Only an
+// Initialize that waited has a timer for its deadline; one seated at once is
+// checked when the writer takes it. The Manager asks at most one Initialize
 // per task generation, so its tasks bound the Initializes waiting.
-const MaxPendingRequests = 256
+const MaxPendingRequests = 4096
 
 // InitializeSeats is how many of the invoke stream's seats Invokes leave to
 // Initializes.
 const InitializeSeats = 32
-const recentRequestIDs = MaxPendingRequests * 2
+
+// MaxPendingInputBytes is how many bytes of input the pending Invokes carry at
+// most. The Host holds the input of an Invoke that waits for its worker
+// outside its heaps' limits, so the inputs are bounded apart from their number.
+const MaxPendingInputBytes = 224 << 20
+
+// recentRequestIDs is how many ended calls' IDs are kept, to refuse a caller's
+// ID used again soon and to ignore a response repeated soon. A written call
+// ends only with its response or its stream, so this does not have to cover
+// the calls in flight.
+const recentRequestIDs = 512
 const maxWriteDuration = time.Second
 
 // AnswerGrace is how long a written request may stay unanswered past its due
 // point: a control call is due when it was written, an Initialize or Invoke
 // at its wire deadline. A request still unanswered then fails its connection.
-const AnswerGrace = 30 * time.Second
+// An Invoke may be answered 30 s after it entered, which its wire deadline
+// bounds.
+const AnswerGrace = 40 * time.Second
 
 var (
 	ErrConnectionClosed   = errors.New("host client is closed")
 	ErrConnectionLost     = errors.New("host connection lost")
 	ErrTooManyPending     = errors.New("host client pending request limit reached")
-	ErrWriteQueueFull     = errors.New("host client write queue is full")
 	ErrDuplicateRequestID = errors.New("duplicate request_id")
 	ErrEventBackpressure  = errors.New("host event consumer is too slow to retain DestroyAck")
 	ErrProtocolViolation  = errors.New("host protocol violation")
@@ -184,8 +199,12 @@ type Client struct {
 }
 
 type stream struct {
-	conn     net.Conn
-	writes   chan writeRequest
+	conn net.Conn
+	// writes holds the requests the writer has not taken, under Client.mu;
+	// ready, of room one, has a value when writes was added to since the
+	// writer last found it empty.
+	writes   writeQueue
+	ready    chan struct{}
 	done     chan struct{}
 	failOnce sync.Once
 	errMu    sync.RWMutex
@@ -193,10 +212,48 @@ type stream struct {
 	// pending counts the calls admitted on this stream and not yet
 	// resolved, but for those waiting, under Client.mu; waiting holds the
 	// writes of the Initializes waiting for a seat, the longest waiting
-	// first; invokes counts the Invokes among the pending calls.
-	pending int
-	invokes int
-	waiting []writeRequest
+	// first; invokes counts the Invokes among the pending calls, inputBytes
+	// their inputs' bytes, and taskInvokes both by task, with no entry for a
+	// task that has none; written holds the pending calls whose request was
+	// written, the one due first at its head.
+	pending     int
+	invokes     int
+	inputBytes  int
+	taskInvokes map[hostproto.TaskKey]heldInvokes
+	waiting     []writeRequest
+	written     dueCalls
+}
+
+// heldInvokes is what one task's pending Invokes hold.
+type heldInvokes struct {
+	calls      int
+	inputBytes int
+}
+
+// dueCalls is a heap of calls by the time each must have been answered, so
+// that the read deadline is found without looking at every pending call.
+type dueCalls []*Call
+
+func (d dueCalls) Len() int           { return len(d) }
+func (d dueCalls) Less(i, j int) bool { return d[i].due.Before(d[j].due) }
+func (d dueCalls) Swap(i, j int) {
+	d[i], d[j] = d[j], d[i]
+	d[i].dueIndex, d[j].dueIndex = i, j
+}
+
+func (d *dueCalls) Push(x any) {
+	call := x.(*Call)
+	call.dueIndex = len(*d)
+	*d = append(*d, call)
+}
+
+func (d *dueCalls) Pop() any {
+	calls := *d
+	last := len(calls) - 1
+	call := calls[last]
+	calls[last] = nil
+	*d = calls[:last]
+	return call
 }
 
 // A Call is one admitted request. It stays in Client.pending from its
@@ -220,10 +277,14 @@ type Call struct {
 	// wireDeadline is an Initialize's or Invoke's deadline from its payload;
 	// zero for a control call.
 	wireDeadline time.Time
+	// inputSize is an Invoke's input's length in bytes; zero for other calls.
+	inputSize int
 	// due is when the written request must have been answered, set under
-	// Client.mu once the write completed; zero before.
-	due   time.Time
-	apply Applier
+	// Client.mu once the write completed; zero before. dueIndex is then the
+	// call's place in its stream's written.
+	due      time.Time
+	dueIndex int
+	apply    Applier
 	// logCtx is the context the call's host_call.done is recorded with, when
 	// its result is applied; started is when it was asked.
 	logCtx  context.Context
@@ -235,9 +296,12 @@ type Call struct {
 	// write is the request's write state: writeQueued -> writeWriting
 	// (writer, by compare-and-swap, before WriteFrame) -> writeWritten
 	// (writer, stored after it); writeQueued -> writeWithdrawn (by
-	// compare-and-swap, before the writer took it: the caller's context, a
-	// full write queue, an Initialize's deadline, a stream failure or Close).
+	// compare-and-swap, before the writer took it: the caller's context, an
+	// Initialize's deadline, a stream failure or Close).
 	write atomic.Uint32
+	// place is the request's place in its stream's writes, set under
+	// Client.mu when it is queued; zero before.
+	place uint64
 	// waiting is set, under Client.mu, while an admitted Initialize waits
 	// for a seat on its stream.
 	waiting bool
@@ -357,9 +421,10 @@ func newClient(controlConn, invokeConn net.Conn, eventCapacity int) (*Client, er
 
 func (c *Client) newStream(conn net.Conn) *stream {
 	return &stream{
-		conn:   conn,
-		writes: make(chan writeRequest, MaxPendingRequests),
-		done:   make(chan struct{}),
+		conn:        conn,
+		ready:       make(chan struct{}, 1),
+		done:        make(chan struct{}),
+		taskInvokes: make(map[hostproto.TaskKey]heldInvokes),
 	}
 }
 
@@ -372,12 +437,10 @@ func (c *Client) startStream(s *stream) {
 // Call sends req and hands its result to apply, exactly once, on the apply
 // goroutine (Applier). It returns once the request is queued for its write,
 // waiting for a seat (an Initialize), or refused; apply may have run by
-// then. Call never waits for a seat, write-queue space or an answer, so a
-// caller may call it while it holds its own lock. An Initialize without an
-// available seat is admitted and waits apart from its caller, in FIFO
-// order. Other calls without a seat are refused as NotWritten
-// (ErrTooManyPending). A full write queue when a write is attempted,
-// including after a wait, ends the call as NotWritten (ErrWriteQueueFull).
+// then. Call never waits for a seat, a write or an answer, so a caller may
+// call it while it holds its own lock. An Initialize without an available
+// seat is admitted and waits apart from its caller, in FIFO order. Other
+// calls without a seat are refused as NotWritten (ErrTooManyPending).
 // An Initialize observed at or past its wire deadline before the writer
 // takes it is withdrawn as NotWritten (ErrDeadlineBeforeWrite); once the
 // writer takes a request it writes the frame whole or fails the stream.
@@ -430,6 +493,7 @@ func (c *Client) CallBuilt(ctx context.Context, built *hostproto.BuiltRequest, a
 		wireRequestID:   wireRequestID,
 		callerRequestID: wireRequestID,
 		wireDeadline:    built.Deadline(),
+		inputSize:       built.InputSize(),
 		apply:           apply,
 		logCtx:          ctx,
 		started:         time.Now(),
@@ -467,7 +531,7 @@ func (c *Client) start(ctx context.Context, req hostproto.Request, apply Applier
 		callerRequestID = wireRequestID
 	}
 	req.RequestID = wireRequestID
-	wireDeadline, err := wireDeadlineOf(req)
+	wireDeadline, inputSize, err := wireDeadlineOf(req)
 	if err != nil {
 		return refuse(err)
 	}
@@ -483,6 +547,7 @@ func (c *Client) start(ctx context.Context, req hostproto.Request, apply Applier
 		wireRequestID:   wireRequestID,
 		callerRequestID: callerRequestID,
 		wireDeadline:    wireDeadline,
+		inputSize:       inputSize,
 		apply:           apply,
 		logCtx:          ctx,
 		started:         time.Now(),
@@ -492,8 +557,7 @@ func (c *Client) start(ctx context.Context, req hostproto.Request, apply Applier
 
 // queue admits call, made for write, as pending, and queues write on s, or,
 // for an Initialize without a seat, adds it to the stream's waiting
-// Initializes. A refusal is queued for apply as NotWritten, and a full write
-// queue ends the call as NotWritten at once.
+// Initializes. A refusal is queued for apply as NotWritten.
 func (c *Client) queue(ctx context.Context, s *stream, call *Call, write writeRequest) *Call {
 	wireRequestID, callerRequestID := call.wireRequestID, call.callerRequestID
 	refuse := func(err error) *Call {
@@ -518,7 +582,7 @@ func (c *Client) queue(ctx context.Context, s *stream, call *Call, write writeRe
 		return refuse(ErrDuplicateRequestID)
 	}
 	invoke := call.method == hostproto.MethodInvoke
-	if invoke && s.invokes >= MaxPendingRequests-InitializeSeats {
+	if invoke && !s.roomForInvokeLocked(call) {
 		c.mu.Unlock()
 		return refuse(ErrTooManyPending)
 	}
@@ -541,7 +605,7 @@ func (c *Client) queue(ctx context.Context, s *stream, call *Call, write writeRe
 	} else {
 		s.pending++
 		if invoke {
-			s.invokes++
+			s.countInvokeLocked(call, 1)
 		}
 	}
 	c.pending[wireRequestID] = call
@@ -553,39 +617,64 @@ func (c *Client) queue(ctx context.Context, s *stream, call *Call, write writeRe
 	if ctx.Done() != nil {
 		call.stopWatch = context.AfterFunc(ctx, func() { call.Withdraw(ctx.Err()) })
 	}
+	// A waiting one's write is queued with the seat it is given
+	// (admitWaitingLocked).
+	if !wait {
+		s.queueWriteLocked(write)
+	}
 	c.mu.Unlock()
-	if wait {
-		// Its write is queued with the seat it is given (admitWaitingLocked).
-		return call
-	}
-
-	select {
-	case s.writes <- write:
-	case <-s.done:
-		// The stream's failure resolved every call pending on it.
-	case <-c.done:
-		// Close resolves every pending call.
-	default:
-		// The queue is full: the call ends here, once, as never written;
-		// its result goes to the apply goroutine like any other.
-		call.Withdraw(ErrWriteQueueFull)
-	}
 	return call
 }
 
-// wireDeadlineOf is an Initialize's or Invoke's deadline from its payload;
-// zero for a control call.
-func wireDeadlineOf(req hostproto.Request) (time.Time, error) {
+// roomForInvokeLocked reports whether call, an Invoke, is admitted: what its
+// task holds with it, of the Invoke seats and of the input bytes, is no more
+// than what is free of each now.
+func (s *stream) roomForInvokeLocked(call *Call) bool {
+	held := s.taskInvokes[call.taskKey]
+	return held.calls+1 <= MaxPendingRequests-InitializeSeats-s.invokes &&
+		held.inputBytes+call.inputSize <= MaxPendingInputBytes-s.inputBytes
+}
+
+// countInvokeLocked adds call, an Invoke, to the stream's counts and its
+// task's (by is 1), or takes it away (-1).
+func (s *stream) countInvokeLocked(call *Call, by int) {
+	s.invokes += by
+	s.inputBytes += by * call.inputSize
+	held := s.taskInvokes[call.taskKey]
+	held.calls += by
+	held.inputBytes += by * call.inputSize
+	if held.calls == 0 {
+		delete(s.taskInvokes, call.taskKey)
+		return
+	}
+	s.taskInvokes[call.taskKey] = held
+}
+
+// queueWriteLocked queues write for s's writer and tells it, under Client.mu.
+// The writer takes from writes until it finds it empty under that mutex, so a
+// request queued after that leaves a value in ready, and none is missed.
+func (s *stream) queueWriteLocked(write writeRequest) {
+	write.call.place = s.writes.push(write)
+	select {
+	case s.ready <- struct{}{}:
+	default:
+	}
+}
+
+// wireDeadlineOf is an Initialize's or Invoke's deadline from its payload,
+// zero for a control call, and an Invoke's input's length in bytes.
+func wireDeadlineOf(req hostproto.Request) (time.Time, int, error) {
 	if req.Method != hostproto.MethodInitialize && req.Method != hostproto.MethodInvoke {
-		return time.Time{}, nil
+		return time.Time{}, 0, nil
 	}
 	var payload struct {
-		DeadlineUnixMS int64 `json:"deadline_unix_ms"`
+		DeadlineUnixMS int64  `json:"deadline_unix_ms"`
+		InputJSON      string `json:"input_json"`
 	}
 	if err := json.Unmarshal(req.Payload, &payload); err != nil || payload.DeadlineUnixMS <= 0 {
-		return time.Time{}, fmt.Errorf("%s has no wire deadline", req.Method)
+		return time.Time{}, 0, fmt.Errorf("%s has no wire deadline", req.Method)
 	}
-	return time.UnixMilli(payload.DeadlineUnixMS), nil
+	return time.UnixMilli(payload.DeadlineUnixMS), len(payload.InputJSON), nil
 }
 
 // Withdraw keeps the call's request from being written if the writer has
@@ -627,8 +716,8 @@ func (c *Client) resolveLocked(call *Call, result Result) {
 
 // endLocked removes call from pending and queues its result, and reports
 // whether it freed a seat. The watch of the call's context and its expiry
-// stop here: also for a request the writer never took (a full queue, a
-// failed stream, the client's close).
+// stop here: also for a request the writer never took (a failed stream, the
+// client's close).
 func (c *Client) endLocked(call *Call, result Result) bool {
 	if call.stopWatch != nil {
 		call.stopWatch()
@@ -719,8 +808,12 @@ func (c *Client) nextRequestID() (string, error) {
 func (c *Client) removeLocked(call *Call) bool {
 	s := call.stream
 	delete(c.pending, call.wireRequestID)
+	if !call.due.IsZero() {
+		heap.Remove(&s.written, call.dueIndex)
+	}
 	delete(c.activeCallerIDs, call.callerRequestID)
 	c.rememberRequestIDsLocked(call.callerRequestID, call.wireRequestID)
+	s.writes.drop(call.place)
 	if call.waiting {
 		call.waiting = false
 		for i := range s.waiting {
@@ -737,17 +830,16 @@ func (c *Client) removeLocked(call *Call) bool {
 	}
 	s.pending--
 	if call.method == hostproto.MethodInvoke {
-		s.invokes--
+		s.countInvokeLocked(call, -1)
 	}
 	return true
 }
 
 // admitWaitingLocked gives the free seats of s to the Initializes that have
 // waited longest, and queues their writes. One whose wire deadline has
-// passed, or that finds the write queue full, ends as NotWritten
-// (ErrDeadlineBeforeWrite, ErrWriteQueueFull) with its result queued at
-// once, and its seat goes to the next one in the same loop: results stay in
-// the order the calls were resolved.
+// passed ends as NotWritten (ErrDeadlineBeforeWrite) with its result queued
+// at once, and its seat goes to the next one in the same loop: results stay
+// in the order the calls were resolved.
 func (c *Client) admitWaitingLocked(s *stream) {
 	for s.pending < MaxPendingRequests && len(s.waiting) > 0 && !c.closed && s.failure() == nil {
 		write := s.waiting[0]
@@ -756,18 +848,13 @@ func (c *Client) admitWaitingLocked(s *stream) {
 		call := write.call
 		call.waiting = false
 		s.pending++
-		cause := ErrDeadlineBeforeWrite
 		if !pastWireDeadline(call, time.Now()) {
-			select {
-			case s.writes <- write:
-				continue
-			default:
-				cause = ErrWriteQueueFull
-			}
+			s.queueWriteLocked(write)
+			continue
 		}
 		// A withdrawal that won first resolves the call and frees its seat.
 		if call.write.CompareAndSwap(writeQueued, writeWithdrawn) {
-			c.endLocked(call, Result{Outcome: NotWritten, Cause: cause})
+			c.endLocked(call, Result{Outcome: NotWritten, Cause: ErrDeadlineBeforeWrite})
 		}
 	}
 }
@@ -785,10 +872,8 @@ func pastWireDeadline(call *Call, now time.Time) bool {
 // frame read whole before it is an answer in time.
 func (c *Client) armClockLocked(s *stream) {
 	var earliest time.Time
-	for _, call := range c.pending {
-		if call.stream == s && !call.due.IsZero() && (earliest.IsZero() || call.due.Before(earliest)) {
-			earliest = call.due
-		}
+	if len(s.written) > 0 {
+		earliest = s.written[0].due
 	}
 	_ = s.conn.SetReadDeadline(earliest)
 }
@@ -940,65 +1025,92 @@ func (c *Client) deliverResponse(s *stream, response hostproto.Response, invoked
 	return nil
 }
 
+// writeLoop writes s's queued requests, the longest queued first, until the
+// stream or the client ends.
 func (c *Client) writeLoop(s *stream) {
 	defer c.workers.Done()
 	for {
 		select {
-		case job := <-s.writes:
-			call := job.call
-			if call.stopWatch != nil {
-				call.stopWatch()
-			}
-			// A request whose caller's context has ended, or an Initialize
-			// whose wire deadline has come, is withdrawn, and one already
-			// withdrawn is not written.
-			if err := job.ctx.Err(); err != nil {
-				call.Withdraw(err)
-			} else if pastWireDeadline(call, time.Now()) {
-				call.Withdraw(ErrDeadlineBeforeWrite)
-			}
-			if !call.write.CompareAndSwap(writeQueued, writeWriting) {
-				continue
-			}
-			// From here on the caller's context changes nothing: the frame is
-			// written whole within its own cap, or the stream has failed.
-			if err := s.conn.SetWriteDeadline(time.Now().Add(maxWriteDuration)); err != nil {
-				c.failStream(s, fmt.Errorf("%w: set write deadline: %v", ErrConnectionLost, err), false)
-				return
-			}
-			var err error
-			if job.built != nil {
-				err = hostproto.WriteBuiltFrame(s.conn, job.built, call.wireRequestID)
-			} else {
-				err = hostproto.WriteFrame(s.conn, job.body)
-			}
-			_ = s.conn.SetWriteDeadline(time.Time{})
-			if err != nil {
-				// A failed write may have left part of a frame: the stream is
-				// broken, a transport failure like any other.
-				c.failStream(s, fmt.Errorf("%w: write failed: %v", ErrConnectionLost, err), false)
-				return
-			}
-			c.mu.Lock()
-			if current, ok := c.pending[call.wireRequestID]; ok && current == call {
-				if call.wireDeadline.IsZero() {
-					call.due = time.Now().Add(AnswerGrace)
-				} else {
-					call.due = call.wireDeadline.Add(AnswerGrace)
-				}
-				c.armClockLocked(s)
-			}
-			call.write.Store(writeWritten)
-			c.mu.Unlock()
-
-			c.hostCalls.written(job.ctx, call.method, call.taskKey, call.wireRequestID)
-
+		case <-s.ready:
 		case <-s.done:
 			return
 		case <-c.done:
 			return
 		}
+		for {
+			select {
+			case <-s.done:
+				return
+			case <-c.done:
+				return
+			default:
+			}
+			c.mu.Lock()
+			job, queued := s.writes.pop()
+			c.mu.Unlock()
+			if !queued {
+				break
+			}
+			// One without a call ended while it was queued.
+			if job.call != nil && !c.writeTaken(s, job) {
+				return
+			}
+		}
 	}
+}
+
+// writeTaken writes one request taken from s's queue, unless it was
+// withdrawn, and reports whether the stream still takes writes.
+func (c *Client) writeTaken(s *stream, job writeRequest) bool {
+	call := job.call
+	if call.stopWatch != nil {
+		call.stopWatch()
+	}
+	// A request whose caller's context has ended, or an Initialize whose wire
+	// deadline has come, is withdrawn, and one already withdrawn is not
+	// written.
+	if err := job.ctx.Err(); err != nil {
+		call.Withdraw(err)
+	} else if pastWireDeadline(call, time.Now()) {
+		call.Withdraw(ErrDeadlineBeforeWrite)
+	}
+	if !call.write.CompareAndSwap(writeQueued, writeWriting) {
+		return true
+	}
+	// From here on the caller's context changes nothing: the frame is written
+	// whole within its own cap, or the stream has failed.
+	if err := s.conn.SetWriteDeadline(time.Now().Add(maxWriteDuration)); err != nil {
+		c.failStream(s, fmt.Errorf("%w: set write deadline: %v", ErrConnectionLost, err), false)
+		return false
+	}
+	var err error
+	if job.built != nil {
+		err = hostproto.WriteBuiltFrame(s.conn, job.built, call.wireRequestID)
+	} else {
+		err = hostproto.WriteFrame(s.conn, job.body)
+	}
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	if err != nil {
+		// A failed write may have left part of a frame: the stream is broken,
+		// a transport failure like any other.
+		c.failStream(s, fmt.Errorf("%w: write failed: %v", ErrConnectionLost, err), false)
+		return false
+	}
+	c.mu.Lock()
+	if current, ok := c.pending[call.wireRequestID]; ok && current == call {
+		if call.wireDeadline.IsZero() {
+			call.due = time.Now().Add(AnswerGrace)
+		} else {
+			call.due = call.wireDeadline.Add(AnswerGrace)
+		}
+		heap.Push(&s.written, call)
+		c.armClockLocked(s)
+	}
+	call.write.Store(writeWritten)
+	c.mu.Unlock()
+
+	c.hostCalls.written(job.ctx, call.method, call.taskKey, call.wireRequestID)
+	return true
 }
 
 // failStream ends the stream once, with cause, and resolves every call

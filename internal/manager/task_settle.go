@@ -596,8 +596,8 @@ func (m *Manager) writeTaskForgetLocked(task *taskRecord, life *hostLife) {
 // module's code, was built and checked once before binding: handing it to
 // the client here builds nothing. CallBuilt never waits, and hands its
 // result to the applier exactly once: a gate that closed meanwhile refuses
-// it, a full write queue and a Manager that closed (its lifecycle context)
-// do not write it, each never written.
+// it, and a Manager that closed (its lifecycle context) does not write it,
+// each never written.
 func (m *Manager) writeTaskPrepareLocked(task *taskRecord, life *hostLife) {
 	end := &task.end
 	end.out = hostproto.MethodPrepare
@@ -787,11 +787,11 @@ func (m *Manager) applyTaskCall(task *taskRecord, life *hostLife, method hostpro
 	switch result.Outcome {
 	case hostpool.CallNotWritten:
 		// Never written: an End or a Forget is asked again; a Prepare closes
-		// the Prepare window (the gate's refusal, a full write queue). A
-		// refusal for a failed transport is the Host's own end's event, read
-		// here as by every caller. Its record names the outcome and the
-		// client's error by class, and is written once both have decided
-		// whether this Host is asked again.
+		// the Prepare window (the gate's refusal, no seat for it). A refusal
+		// for a failed transport is the Host's own end's event, read here as
+		// by every caller. Its record names the outcome and the client's error
+		// by class, and is written once both have decided whether this Host is
+		// asked again.
 		again := false
 		if method == hostproto.MethodPrepare {
 			refusal := api.HostRefusal{Reason: api.HostRefusalNotSent}

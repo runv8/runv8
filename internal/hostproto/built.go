@@ -28,6 +28,8 @@ type BuiltRequest struct {
 	// an Invoke's sequence and the rest of its body follow tail.
 	head, tail, seq, rest []byte
 	deadline              time.Time
+	// inputSize is an Invoke's input's length in bytes, before its encoding.
+	inputSize int
 }
 
 // BuildRequest builds and checks a request as NewRequest does, and encodes it
@@ -122,6 +124,7 @@ type InvokeBuild struct {
 	key                 TaskKey
 	head, before, after []byte
 	deadline            time.Time
+	inputSize           int
 }
 
 // invokeSequenceSlot is where the sequence an Invoke is built with sits in
@@ -173,14 +176,14 @@ func BuildInvoke(key TaskKey, input InvokeInput, deadlineUnixMS int64) (*InvokeB
 		return nil, fmt.Errorf("%w: unexpected request encoding", ErrInvalidRequest)
 	}
 	return &InvokeBuild{key: key, head: built.head, before: built.tail[:cut], after: built.tail[cut+1:],
-		deadline: time.UnixMilli(deadlineUnixMS)}, nil
+		deadline: time.UnixMilli(deadlineUnixMS), inputSize: len(input.json)}, nil
 }
 
 // Sequenced is the built Invoke with sequence, which must not be zero. It
 // copies nothing of the body.
 func (b *InvokeBuild) Sequenced(sequence uint64) *BuiltRequest {
 	return &BuiltRequest{method: MethodInvoke, key: b.key, head: b.head, tail: b.before,
-		seq: strconv.AppendUint(nil, sequence, 10), rest: b.after, deadline: b.deadline}
+		seq: strconv.AppendUint(nil, sequence, 10), rest: b.after, deadline: b.deadline, inputSize: b.inputSize}
 }
 
 // Method is the built request's method.
@@ -191,6 +194,10 @@ func (b *BuiltRequest) TaskKey() TaskKey { return b.key }
 
 // Deadline is the built request's wire deadline, zero for a control call.
 func (b *BuiltRequest) Deadline() time.Time { return b.deadline }
+
+// InputSize is the length in bytes of a built Invoke's input, as the Host
+// holds it; zero for every other request.
+func (b *BuiltRequest) InputSize() int { return b.inputSize }
 
 // Size is the encoded request's size without its request ID.
 func (b *BuiltRequest) Size() int { return len(b.head) + len(b.tail) + len(b.seq) + len(b.rest) }
