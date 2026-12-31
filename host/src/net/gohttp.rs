@@ -18,6 +18,7 @@ use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
 use super::front::{MAX_HEAD, MAX_HEADERS};
+use crate::body::put_base64;
 
 // ---- the input ----
 
@@ -54,8 +55,9 @@ fn put_string(out: &mut String, bytes: &[u8]) {
             copied = at + c.len_utf8();
         }
         out.push_str(&valid[copied..]);
+        // The character itself, not its escape, as Go writes it: 3 bytes each.
         for _ in chunk.invalid() {
-            out.push_str("\\ufffd");
+            out.push('\u{fffd}');
         }
     }
     out.push('"');
@@ -70,9 +72,13 @@ pub(super) struct Input<'a> {
 }
 
 /// The input of one request. `values` says whether headers that came more than once are also
-/// listed value by value.
-pub(super) fn input_json(input: &Input<'_>, values: bool) -> String {
-    let mut out = String::with_capacity(256 + input.body.len());
+/// listed value by value. A body that is not UTF-8 cannot be a string without loss: it goes as
+/// Base64, or where `lost` says so as text all the same, under the name "lost", which is as long
+/// as "body".
+pub(super) fn input_json(input: &Input<'_>, values: bool, lost: bool) -> String {
+    let text = std::str::from_utf8(input.body).is_ok();
+    let base64 = !text && !lost;
+    let mut out = String::with_capacity(256 + if base64 { 0 } else { input.body.len() });
     out.push_str("{\"method\":");
     put_string(&mut out, input.method.as_bytes());
     out.push_str(",\"url\":");
@@ -111,8 +117,16 @@ pub(super) fn input_json(input: &Input<'_>, values: bool) -> String {
         }
         out.push('}');
     }
-    out.push_str(",\"body\":");
-    put_string(&mut out, input.body);
+    if !base64 {
+        out.push_str(if text { ",\"body\":" } else { ",\"lost\":" });
+        put_string(&mut out, input.body);
+    } else {
+        out.push_str(",\"body\":\"\",\"bodyBase64\":\"");
+        // Its length is known, and the call's room is taken for what the text holds.
+        out.reserve_exact(input.body.len().div_ceil(3) * 4 + 2);
+        put_base64(&mut out, input.body);
+        out.push('"');
+    }
     out.push('}');
     out
 }

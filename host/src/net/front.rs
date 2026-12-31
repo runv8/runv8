@@ -1143,9 +1143,16 @@ fn input(parts: &Parts, content: &[u8]) -> Option<String> {
         headers: &headers,
         body: content,
     };
+    // With `headerValues` and then without, and each time, for a body that is not UTF-8, as
+    // Base64 and then as text.
+    let forms: &[bool] = match std::str::from_utf8(content) {
+        Ok(_) => &[false],
+        Err(_) => &[false, true],
+    };
     [true, false]
         .into_iter()
-        .map(|values| gohttp::input_json(&input, values))
+        .flat_map(|values| forms.iter().map(move |&lost| (values, lost)))
+        .map(|(values, lost)| gohttp::input_json(&input, values, lost))
         .find(|json| json.len() <= MAX_INPUT)
 }
 

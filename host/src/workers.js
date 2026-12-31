@@ -1,13 +1,14 @@
 // What a module whose default export has a fetch method sees of the Workers API: Headers,
 // Request and Response, after the WHATWG Fetch standard, setTimeout, setInterval, clearTimeout,
 // clearInterval and queueMicrotask. The Host runs this before the module, in the module's
-// context, gives it four functions of its own, and keeps the functions it returns. Everything it
+// context, gives it six functions of its own, and keeps the functions it returns. Everything it
 // takes from the built-ins it takes here, so that a module that changes them later does not
 // change what the Host does.
-(function (now, enter, current, report) {
+(function (now, enter, current, report, bytesOf, textOf) {
   "use strict";
   const { ArrayBuffer, Array, JSON, Math, Object, Reflect, RegExp, String, Symbol } = globalThis;
   const { Error, Number, Promise, TypeError, RangeError, SharedArrayBuffer } = globalThis;
+  const { Uint8Array } = globalThis;
   const { apply, defineProperty, getOwnPropertyDescriptor, ownKeys, setPrototypeOf } = Reflect;
   const { parse, stringify } = JSON;
   const { trunc } = Math;
@@ -262,13 +263,22 @@
     #method;
     #url;
     #headers;
-    #text;
+    // The body: null for none, its text, or for one that is not UTF-8 the Base64 of its bytes.
+    #content;
+    #binary;
+    // Its bytes did not come: the text is all there is of a body that is not UTF-8.
+    #lost;
     #used = false;
 
     constructor(key, input) {
       if (key !== incoming) throw new TypeError("new Request() is not supported yet");
-      const body = input.body;
-      this.#text = typeof body === "string" && body !== "" ? body : null;
+      // Only own properties: a module can give every object one of these names.
+      const base64 = getOwnPropertyDescriptor(input, "bodyBase64");
+      const lost = getOwnPropertyDescriptor(input, "lost");
+      this.#binary = base64 !== undefined;
+      this.#lost = lost !== undefined;
+      const content = this.#binary ? base64.value : this.#lost ? lost.value : input.body;
+      this.#content = typeof content === "string" && content !== "" ? content : null;
       this.#method = input.method;
       this.#url = input.url;
       this.#headers = incomingHeaders(input.headers ?? { __proto__: null });
@@ -287,17 +297,42 @@
     }
 
     get body() {
-      throw new TypeError("request.body is not supported yet (use text() or json())");
+      throw new TypeError("request.body is not supported yet (use arrayBuffer(), text() or json())");
     }
 
     get bodyUsed() {
       return this.#used;
     }
 
-    #read() {
+    // The body, for the one time it is read.
+    #take() {
       if (this.#used) throw usedUp();
-      if (this.#text !== null) this.#used = true;
-      return decoded(this.#text);
+      if (this.#content !== null) this.#used = true;
+      return this.#content;
+    }
+
+    #read() {
+      const content = this.#take();
+      return decoded(this.#binary ? textOf(content) : content);
+    }
+
+    // A new ArrayBuffer each time: what the module writes into it is its own.
+    #buffer() {
+      if (this.#lost && !this.#used) {
+        throw new TypeError(
+          "the bytes of the request body are not available: the body and the headers together " +
+            "are too large (text() and json() still work)",
+        );
+      }
+      return bytesOf(this.#take() ?? "", this.#binary);
+    }
+
+    async arrayBuffer() {
+      return this.#buffer();
+    }
+
+    async bytes() {
+      return new Uint8Array(this.#buffer());
     }
 
     async text() {

@@ -161,12 +161,16 @@ export default {
 
 A module that exports `handle` runs as described above, and sees none of what follows.
 
-- Available: `Headers`, `Request` (`method`, `url`, `headers`, `text()`, `json()`), `Response`
-  (`new Response(body, init)`, `status`, `statusText`, `ok`, `headers`, `text()`, `json()`,
-  `Response.json()`), and `console.log` / `console.error`. A body can be read once. The headers of
-  the incoming request cannot be changed.
+- Available: `Headers`, `Request` (`method`, `url`, `headers`, `arrayBuffer()`, `bytes()`,
+  `text()`, `json()`), `Response` (`new Response(body, init)`, `status`, `statusText`, `ok`,
+  `headers`, `text()`, `json()`, `Response.json()`), and `console.log` / `console.error`. A body can
+  be read once. The headers of the incoming request cannot be changed.
 - `env` holds the Pod's environment variables, read-only; it is empty when none are set.
-- The request body is read as text: bytes that are not UTF-8 are replaced, without an error.
+- `request.arrayBuffer()` and `request.bytes()` give the body's bytes as they came. `text()` and
+  `json()` decode them as UTF-8, as Fetch does: bytes that are not UTF-8 are replaced, without an
+  error, and a byte order mark at the start is left out. When a body that is not UTF-8 is too
+  large beside its URL and headers to be passed on byte for byte, `arrayBuffer()` and `bytes()` fail with a
+  `TypeError`, and `text()` and `json()` read it with one U+FFFD for each such byte.
 - `fetch` may be `async`, and may wait for timers: `setTimeout`, `setInterval`, `clearTimeout` and
   `clearInterval` are there. While one request waits, the others of the Pod run. `queueMicrotask`
   is there too; what it queues runs before the Pod's next request or timer does. A Promise made in
@@ -175,17 +179,19 @@ A module that exports `handle` runs as described above, and sees none of what fo
   after its start. Past either it gets the 504. Running out of the 1 second also ends the
   container, and the requests waiting in it get the 503. A request that ran out of the 30 seconds
   leaves the container running, and a `[runv8]` line says so. When one request settles a Promise
-  that another waits for, what the other then runs counts toward the 1 second of the first.
+  that another waits for, what the other then runs counts toward the 1 second of the first. So if
+  that runs too long, the first can get the 504 though nothing was wrong with it, and the container
+  is restarted.
 - A request's timers end when it is answered, and it may have 10000 at a time. `setTimeout` and
   `setInterval` cannot be used while the module loads; `queueMicrotask` can. An exception that the
   callback of a timer or a microtask throws is a `[runv8]` line in the log and does not by itself
   fail the request; an interval goes on. A Promise that such a callback returns is not looked at.
-- Not available yet, and an error when used: binary and streaming bodies, `request.body`,
-  `response.body`, `new Request()`, `ctx.waitUntil()`, `ctx.passThroughOnException()` and WebSocket
-  responses. `URL`, `TextEncoder`, `fetch()`, `setImmediate`, `scheduler` and
-  `AbortSignal` are not defined, there is nothing else to wait for (no I/O, and no asynchronous
-  `WebAssembly`), and the other methods of Fetch (`clone()`, `arrayBuffer()`,
-  `Response.redirect()` and so on) do not exist.
+- Not available yet, and an error when used: binary `Response` bodies, streaming bodies,
+  `request.body`, `response.body`, `new Request()`, `ctx.waitUntil()`,
+  `ctx.passThroughOnException()` and WebSocket responses. `URL`, `TextEncoder`, `fetch()`,
+  `setImmediate`, `scheduler` and `AbortSignal` are not defined, there is nothing else to wait for
+  (no I/O, and no asynchronous `WebAssembly`), and the other methods of Fetch (`clone()`,
+  `response.arrayBuffer()`, `Response.redirect()` and so on) do not exist.
 - `statusText` is kept on the Response but not sent, and neither are its `Content-Length` and
   `Transfer-Encoding` headers: the server sets those. A `Content-Type` appended twice gets the
   502 below for invalid headers.
@@ -215,11 +221,11 @@ lines named here are the ones described above; read them with `$K logs`.
 | 502 | `runv8: handle returned an invalid status` | The decoded `status` is outside 200 to 599 (0 and `null` count as 200). | What `handle` returns. No `[runv8]` line is written. |
 | 502 | `runv8: handle returned invalid headers` | A header name is not a valid one, a value is not a string or an array of strings or has a control character other than tab, or `content-type` has more than one value. | What `handle` returns. No `[runv8]` line is written. |
 | 502 | `runv8: handle returned too many or too large headers` | The headers come to more than 1024 lines or about 1 MiB, on a connection the Host accepted itself (see below). | What `handle` returns. No `[runv8]` line is written. |
-| 502 | `runv8: Bad Gateway` | The result is over 1 MiB as JSON, the Host could not get memory for it, or the call failed because runv8 does not support `import()`. Or the call ran, but its Host had no room to hold the result: the Host drops it when the container's unsent results, this one included, come to more than is still free of the Host's 224 MiB. | The `[runv8]` line in `$K logs`. |
+| 502 | `runv8: Bad Gateway` | The result is over 1 MiB as JSON, the Host could not get memory for it, or the call failed because runv8 does not support `import()`. Or the call ran, but its Host had no room to hold the result: the Host drops it when the container's unsent results, this one included, come to more than is still free of the Host's 224 MiB. A Manager or Gateway that is held up does the same with the results it has received and not yet handled, up to 224 MiB for each Host. | The `[runv8]` line in `$K logs`. None is written for a result that the Manager or Gateway drops. |
 | 502 | `runv8: Bad Gateway` | The result is not known: the container ended during the call, or no result came in time (for example behind slow requests). | `$K describe pod` (last state and restart count). A `[runv8]` line may still appear in `$K logs`. |
 | 503 | `runv8: Service Unavailable` | The Pod has no app container available to take the request, or it has more than one running app container. A container may be starting, stopping or restarting, or its module may have failed to load. | `$K get pods` and `$K describe pod`; `$K logs` for a module that failed to load. |
 | 503 | `runv8: Service Unavailable` | Too many requests at once. A container takes up to 65 requests, including the one running. It may take fewer when its Host is short of room: a Host takes up to 4064 requests, with up to about 358 MiB of input together, the connections of the requests it accepted itself included (224 MiB for the requests a Manager or Gateway passes on), and refuses a request when the container's requests or their input, this one included, come to more than is still free. | The load on the Pod and on the Pods that share its Host. No `[runv8]` line is written. |
-| 503 | `runv8: Service Unavailable` | The request, written as JSON for `handle`, is over 1 MiB. Binary bytes and characters such as `<` take up to 6 bytes each there, so a body within 512 KiB can be too large. | The client. No `[runv8]` line is written. |
+| 503 | `runv8: Service Unavailable` | The request, written as JSON for the module, is over 1 MiB. Characters such as `<` and control characters take up to 6 bytes each there, so a body within 512 KiB can be too large. A body that is not UTF-8 is written as Base64, 4 bytes for every 3, and is refused only if it is too large as text too. | The client. No `[runv8]` line is written. |
 | 503 | `runv8: Service Unavailable` | runv8 itself is starting or stopping, or has stopped taking requests. | On the node, in the default layout, `systemctl status 'runv8-gw@*.service'` for a `runv8-shared` Pod and `systemctl status runv8-dedicated` for a `runv8-dedicated` Pod; in the single-Manager layout, `systemctl status runv8-manager`. If it lasts, see [When a Manager stops taking Pods](../deploy/README.md#when-a-manager-stops-taking-pods). |
 | 504 | `runv8: Gateway Timeout` | The call timed out. Either it ran longer than 1 second, with the Promise callbacks that run after it, and the container exits with code 1; or less than 1 second of the request's 5 seconds was left while it waited to start, so it was not run and the container keeps running; or a `fetch` was still waiting 30 seconds after its start, and the container keeps running. | `$K describe pod` (last state and restart count). A `[runv8]` line is written for the 30 seconds, and one about an earlier failure in the call may still appear in `$K logs`. None is written for a call that was not run. |
 

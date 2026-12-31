@@ -32,10 +32,11 @@ upgrade notes of such a version say what is known to have changed.
 - `--host-memory-max-bytes`, which took only 16 GiB, now takes other values too. A placement Manager
   still takes only 16 GiB.
 - A module written the way Cloudflare Workers are, whose default export is an object with a
-  `fetch(request, env, ctx)` method, runs as it is, with `Headers`, `Request` and `Response` for
-  text bodies, and `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` and
-  `queueMicrotask`. Binary and streaming bodies, outbound `fetch()`, `URL` and `ctx.waitUntil()`
-  are not there yet (see `examples/README.md`).
+  `fetch(request, env, ctx)` method, runs as it is, with `Headers`, `Request` and `Response`, and
+  `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval` and `queueMicrotask`. A request body
+  may hold any bytes (`arrayBuffer()`, `bytes()`); a `Response` body is text. Binary `Response`
+  bodies, streaming bodies, outbound `fetch()`, `URL` and `ctx.waitUntil()` are not there yet (see
+  `examples/README.md`).
 - Such a `fetch` may wait, with a timer for instance, and the Pod's other calls run meanwhile. A
   call still has 1 s of running time, and one not answered within 30 s of its start fails with
   HTTP 504 (503 if another call of the Pod runs out of running time first, which ends the
@@ -124,6 +125,11 @@ upgrade notes of such a version say what is known to have changed.
 
 ### Improved
 
+- A request body within 512 KiB that is not UTF-8 is no longer refused with HTTP 503 because of its
+  bytes unless the URL or the headers are very large: it can now be passed on as Base64, 4 bytes for
+  every 3, rather than as text in which each byte that is not UTF-8 takes 3. `handle` is given it as
+  before, with U+FFFD for each such byte. `headerValues` is still left out only where the input would
+  otherwise be too large, which is now the case for fewer of these requests.
 - While a Host runs a Pod's app container, that Host now accepts new connections to the Pod itself, at
   the same address and port. Before, the Manager or Gateway accepted all of them and passed each
   request on. It still does so for `runv8-shared` Pods with `group_by: image` and while no Host has
@@ -135,7 +141,8 @@ upgrade notes of such a version say what is known to have changed.
   answers it has not sent yet may come to 224 MiB. A container still takes up to 65 requests. When its
   Host is short of room, a container that holds much may be refused sooner than one that holds little:
   a request it has no room for gets HTTP 503, and an answer it has no room for is dropped and the
-  request gets HTTP 502.
+  request gets HTTP 502. The same holds for the answers that a Manager or Gateway has received from a
+  Host and not yet handled, when it is held up: they may come to 224 MiB for each Host.
 - A Host that has just started takes much less memory, and is ready sooner: it no longer sets aside
   room for a full queue of commands for each of its JavaScript threads when it starts. On an 8-CPU
   x86_64 test machine, a Host with no Pods yet used this much resident memory: with 1 thread,

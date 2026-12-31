@@ -1411,6 +1411,7 @@ impl IsolateSlot {
             v8::tc_scope!(let try_catch, scope);
             let reflect_own_keys = v8::Local::new(try_catch, reflect_own_keys);
             let input = crate::json::parse_input(try_catch, input, reflect_own_keys, deadline)?;
+            crate::body::for_handle(try_catch, input).ok_or(EngineError::JsException)?;
             check_operation_deadline(deadline)?;
             let handle = globals
                 .handle
