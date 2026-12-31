@@ -45,15 +45,15 @@ func ReclaimStoppedGatewayTaskResources(path, root, instance string, publication
 	}
 	parent, err := privatedir.Open(filepath.Join(root, "task-services"), root)
 	if err == unix.ENOENT {
-		return ReclaimSandboxTaskDirectory(path, root, lockFD, assignment)
+		return reclaimSandboxTaskDirectory(path, root, lockFD, assignment, true)
 	}
 	if err != nil {
 		return err
 	}
 	defer unix.Close(parent)
-	directory, err := unix.Openat(parent, assignment.SandboxID, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	directory, err := openTaskDirectory(parent, assignment.SandboxID)
 	if err == unix.ENOENT {
-		return ReclaimSandboxTaskDirectory(path, root, lockFD, assignment)
+		return reclaimSandboxTaskDirectory(path, root, lockFD, assignment, true)
 	}
 	if err != nil {
 		return err
@@ -62,14 +62,17 @@ func ReclaimStoppedGatewayTaskResources(path, root, instance string, publication
 	var named unix.Stat_t
 	err = unix.Fstatat(directory, "task.sock", &named, unix.AT_SYMLINK_NOFOLLOW)
 	if err == unix.ENOENT {
-		return ReclaimSandboxTaskDirectory(path, root, lockFD, assignment)
+		return reclaimSandboxTaskDirectory(path, root, lockFD, assignment, true)
 	}
 	if err != nil {
 		return err
 	}
+	first := named
 	// The complete directory, probe and record pins are checked before any
-	// unlink. A live name without its own durable socket pin is not adopted.
-	checkedRecords, checkedParent, checkedDirectory, err := openPinnedTaskSocketDirectory(path, root, lockFD, assignment)
+	// unlink. A name with a socket pin is taken only as the pin says. One without
+	// is taken only as a bind leaves it: the Gateway, which has ended, did not
+	// come to store its pin.
+	checkedRecords, checkedParent, checkedDirectory, pins, err := openPinnedTaskSocketDirectory(path, root, lockFD, assignment)
 	if err != nil {
 		return err
 	}
@@ -77,10 +80,21 @@ func ReclaimStoppedGatewayTaskResources(path, root, instance string, publication
 	defer unix.Close(checkedParent)
 	defer unix.Close(checkedDirectory)
 	socket, err := readTaskSocketPin(checkedRecords, assignment.SandboxID+".task-socket-pin")
-	if err != nil {
+	unrecorded := err == unix.ENOENT
+	if err != nil && !unrecorded {
 		return err
 	}
-	if socket.AssignmentID != assignment.AssignmentID || socket.GatewayGeneration != assignment.GatewayGeneration {
+	if !unrecorded && (socket.AssignmentID != assignment.AssignmentID || socket.GatewayGeneration != assignment.GatewayGeneration) {
+		return unix.ESTALE
+	}
+	found := fsguard.IdentityFromStat(&first)
+	if unrecorded {
+		if !fsguard.IsPrivateSocket(found) || first.Nlink != 1 {
+			return unix.ESTALE
+		}
+		socket.Socket = fsguard.PinOf(found)
+	}
+	if fsguard.PinOf(found) != socket.Socket {
 		return unix.ESTALE
 	}
 	var stage unix.Stat_t
@@ -90,7 +104,15 @@ func ReclaimStoppedGatewayTaskResources(path, root, instance string, publication
 		}
 		return unix.ESTALE
 	}
-	entries, err := preparedDirectoryEntries(checkedDirectory)
+	// What is emptied is directory, which was opened without crossing a mount.
+	held, err := preparedDirectoryPin(directory)
+	if err != nil {
+		return err
+	}
+	if held != pins.Directory {
+		return unix.ESTALE
+	}
+	entries, err := preparedDirectoryEntries(directory)
 	if err != nil {
 		return err
 	}
@@ -105,39 +127,51 @@ func ReclaimStoppedGatewayTaskResources(path, root, instance string, publication
 	if !hasSocket || !hasProbe {
 		return unix.ESTALE
 	}
-	probe, err := unix.Openat(checkedDirectory, "rootfs-probe", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	probe, err := openTaskDirectory(directory, "rootfs-probe")
 	if err != nil {
 		return err
 	}
 	defer unix.Close(probe)
-	probeEntries, err := preparedDirectoryEntries(probe)
+	probePin, err := preparedDirectoryPin(probe)
 	if err != nil {
 		return err
 	}
-	if len(probeEntries) != 0 {
+	if probePin != pins.Probe {
 		return unix.ESTALE
 	}
-	if err := verifyTaskSocketDirectoryPath(root, checkedParent, checkedDirectory, assignment.SandboxID); err != nil {
+	// A probe's scratch can be there beside the socket: a probe which fails to
+	// remove it does not stop the task service from serving. It goes first, and
+	// the names are looked at again after it.
+	if err := fsguard.RemoveProbeScratch(probe, unix.ESTALE); err != nil {
 		return err
 	}
-	if err := unix.Fstatat(checkedDirectory, "task.sock", &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := verifyTaskSocketDirectoryPath(root, checkedParent, directory, assignment.SandboxID); err != nil {
 		return err
 	}
-	if fsguard.PinOf(fsguard.IdentityFromStat(&named)) != socket.Socket {
+	if err := reclaimTaskName(directory, "rootfs-probe", pins.Probe); err != nil {
+		return err
+	}
+	if err := unix.Fstatat(directory, "task.sock", &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if fsguard.PinOf(fsguard.IdentityFromStat(&named)) != socket.Socket || unrecorded && named.Nlink != 1 {
 		return unix.ESTALE
 	}
-	if err := unix.Unlinkat(checkedDirectory, "task.sock", 0); err != nil {
+	if err := unix.Unlinkat(directory, "task.sock", 0); err != nil {
 		return err
 	}
-	if err := unix.Fsync(checkedDirectory); err != nil {
+	if err := unix.Fsync(directory); err != nil {
 		return err
 	}
-	return ReclaimSandboxTaskDirectory(path, root, lockFD, assignment)
+	return reclaimSandboxTaskDirectory(path, root, lockFD, assignment, true)
 }
 
-// ReclaimSandboxTaskDirectory requires the publication and ownership locks and
+// reclaimSandboxTaskDirectory requires the publication and ownership locks and
 // proof that all task service writers have ended. Unknown entries are retained.
-func ReclaimSandboxTaskDirectory(path, root string, lockFD int, assignment SandboxAssignment) error {
+// gatewayEnded says that the caller has the proof that the assignment's gateway
+// invocation ended; only then is what that gateway left half made removed: the
+// scratch of its rootfs probe, and a directory whose pins it had not stored.
+func reclaimSandboxTaskDirectory(path, root string, lockFD int, assignment SandboxAssignment, gatewayEnded bool) error {
 	records, name, err := sandboxLockDir(path, root, assignment.SandboxID)
 	if err != nil {
 		return err
@@ -197,23 +231,33 @@ func ReclaimSandboxTaskDirectory(path, root string, lockFD int, assignment Sandb
 		}
 	}
 	stage := ".sandbox-" + assignment.AssignmentID
-	var st unix.Stat_t
-	stageErr := unix.Fstatat(parent, stage, &st, unix.AT_SYMLINK_NOFOLLOW)
-	finalErr := unix.Fstatat(parent, assignment.SandboxID, &st, unix.AT_SYMLINK_NOFOLLOW)
+	var staged, published unix.Stat_t
+	stageErr := unix.Fstatat(parent, stage, &staged, unix.AT_SYMLINK_NOFOLLOW)
+	finalErr := unix.Fstatat(parent, assignment.SandboxID, &published, unix.AT_SYMLINK_NOFOLLOW)
 	for _, err := range []error{stageErr, finalErr} {
 		if err != nil && err != unix.ENOENT {
 			return err
 		}
 	}
-	if stageErr == nil && finalErr == nil || rerr == unix.ENOENT && (stageErr == nil || finalErr == nil) || perr == unix.ENOENT && (stageErr == nil || finalErr == nil) {
-		return unix.ESTALE
-	}
 	if stageErr == nil || finalErr == nil {
-		name := stage
-		if finalErr == nil {
-			name = assignment.SandboxID
+		if stageErr == nil && finalErr == nil || rerr == unix.ENOENT {
+			return unix.ESTALE
 		}
-		if err := reclaimTaskDirectory(parent, name, pins, perr == nil); err != nil {
+		name, scratch := stage, false
+		if finalErr == nil {
+			// A rootfs probe works in the published directory only.
+			name, scratch = assignment.SandboxID, gatewayEnded
+		}
+		if perr == unix.ENOENT {
+			// A gateway which ended while it prepared the directory left it under
+			// its private name with no pins. The reservation says whose it is, and
+			// what is removed has to be what was found here.
+			if !gatewayEnded || finalErr == nil || serr != unix.ENOENT {
+				return unix.ESTALE
+			}
+			pins.Directory = fsguard.PinOf(fsguard.IdentityFromStat(&staged))
+		}
+		if err := reclaimTaskDirectory(parent, name, pins, scratch); err != nil {
 			return err
 		}
 	}
@@ -244,8 +288,19 @@ func ReclaimSandboxTaskDirectory(path, root string, lockFD int, assignment Sandb
 	return unix.Fsync(records)
 }
 
-func reclaimTaskDirectory(parent int, name string, pins taskDirectoryPins, pinned bool) error {
-	dir, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+// openTaskDirectory opens a task directory, or its probe directory, for a
+// removal from it. A mount on the name is refused, one of the same filesystem
+// too.
+func openTaskDirectory(parent int, name string) (int, error) {
+	return unix.Openat2(parent, name, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV})
+}
+
+// reclaimTaskDirectory removes the task directory name, which has to be
+// pins.Directory, with its probe directory, which has to be pins.Probe unless that
+// is zero, as when no pins were recorded. With scratch, what rootfs probes left in
+// the probe directory goes with them.
+func reclaimTaskDirectory(parent int, name string, pins taskDirectoryPins, scratch bool) error {
+	dir, err := openTaskDirectory(parent, name)
 	if err != nil {
 		return err
 	}
@@ -254,7 +309,7 @@ func reclaimTaskDirectory(parent int, name string, pins taskDirectoryPins, pinne
 	if err != nil {
 		return err
 	}
-	if pinned && dirPin != pins.Directory {
+	if dirPin != pins.Directory {
 		return unix.ESTALE
 	}
 	entries, err := preparedDirectoryEntries(dir)
@@ -265,7 +320,7 @@ func reclaimTaskDirectory(parent int, name string, pins taskDirectoryPins, pinne
 		return unix.ESTALE
 	}
 	if len(entries) == 1 {
-		probe, err := unix.Openat(dir, "rootfs-probe", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		probe, err := openTaskDirectory(dir, "rootfs-probe")
 		if err != nil {
 			return err
 		}
@@ -274,14 +329,16 @@ func reclaimTaskDirectory(parent int, name string, pins taskDirectoryPins, pinne
 		if err != nil {
 			return err
 		}
-		if pinned && probePin != pins.Probe {
+		if pins.Probe.Inode != 0 && probePin != pins.Probe {
 			return unix.ESTALE
 		}
-		entries, err := preparedDirectoryEntries(probe)
-		if err != nil {
+		if scratch {
+			if err := fsguard.RemoveProbeScratch(probe, unix.ESTALE); err != nil {
+				return err
+			}
+		} else if left, err := preparedDirectoryEntries(probe); err != nil {
 			return err
-		}
-		if len(entries) != 0 {
+		} else if len(left) != 0 {
 			return unix.ESTALE
 		}
 		if err := reclaimTaskName(parent, name, dirPin); err != nil {
@@ -303,6 +360,8 @@ func reclaimTaskDirectory(parent int, name string, pins taskDirectoryPins, pinne
 	return unix.Unlinkat(parent, name, unix.AT_REMOVEDIR)
 }
 
+// reclaimTaskName looks at name again before something is removed. A root
+// process could still put another there between this look and the unlink.
 func reclaimTaskName(parent int, name string, pin fsguard.Pin) error {
 	var st unix.Stat_t
 	if err := unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {

@@ -527,8 +527,13 @@ func (c *rpcConn) dispatch(message JSONMessage) (any, error) {
 	}
 }
 
-// frontInvokeTimeout bounds one Front request; the Host bounds a call of handle to 1s.
-const frontInvokeTimeout = 5 * time.Second
+// frontInvokeTimeout bounds one Front request: frontEntryBudget for the call to
+// enter its Host, the 30 s the Host lets it wait for its answer, and a margin.
+const frontInvokeTimeout = 40 * time.Second
+
+// frontEntryBudget is the wire deadline of a Front's Invoke: the Host refuses
+// to enter a call after it.
+const frontEntryBudget = 5 * time.Second
 
 // DirectFrontInvoke runs one request of a Front inside this process. The
 // error is returned as an RPC code and message.

@@ -30,8 +30,8 @@ const (
 	ClassHostBusy           = "host_busy"
 	// A Host call's transport: its connection lost (a failed read or write,
 	// or a stream ended), closed by the client, a written request not
-	// answered in time, the write queue or pending limit full, the gate's
-	// refusal, or a request the client never wrote.
+	// answered in time, the pending limit reached, the gate's refusal, or a
+	// request the client never wrote.
 	ClassHostConnectionLost   = "host_connection_lost"
 	ClassHostConnectionClosed = "host_connection_closed"
 	ClassHostOverdue          = "host_overdue"

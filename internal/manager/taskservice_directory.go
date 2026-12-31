@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/fsguard"
@@ -215,7 +214,7 @@ func (m *Manager) clearTaskServiceProbeScratch(row taskServiceDirectoryRow) erro
 	if !fsguard.SameIdentity(fsguard.IdentityFromStat(&stat), row.Probe.At(probe)) {
 		return ErrUncertainCleanup
 	}
-	return removeTaskServiceProbeEntries(fd, true, 0)
+	return fsguard.RemoveProbeScratch(fd, ErrUncertainCleanup)
 }
 
 func readPrivateDirectory(fd int) ([]os.DirEntry, error) {
@@ -226,70 +225,4 @@ func readPrivateDirectory(fd int) ([]os.DirEntry, error) {
 	dir := os.NewFile(uintptr(duplicate), "owned runtime directory")
 	entries, readErr := dir.ReadDir(-1)
 	return entries, errors.Join(readErr, dir.Close())
-}
-
-func removeTaskServiceProbeEntries(parent int, top bool, depth int) error {
-	if depth > 256 {
-		return ErrUncertainCleanup
-	}
-	duplicate, err := unix.FcntlInt(uintptr(parent), unix.F_DUPFD_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	dir := os.NewFile(uintptr(duplicate), "owned task service probe scratch")
-	entries, readErr := dir.ReadDir(-1)
-	closeErr := dir.Close()
-	if err := errors.Join(readErr, closeErr); err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if top && !strings.HasPrefix(name, ".rootfs-probe-") {
-			return ErrUncertainCleanup
-		}
-		var stat unix.Stat_t
-		if err := unix.Fstatat(parent, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return err
-		}
-		if stat.Uid != uint32(os.Geteuid()) {
-			return ErrUncertainCleanup
-		}
-		switch stat.Mode & unix.S_IFMT {
-		case unix.S_IFDIR:
-			child, err := unix.Openat2(parent, name, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV})
-			if err != nil {
-				return err
-			}
-			var opened unix.Stat_t
-			if err := unix.Fstat(child, &opened); err != nil || opened.Dev != stat.Dev || opened.Ino != stat.Ino || opened.Uid != stat.Uid {
-				_ = unix.Close(child)
-				return ErrUncertainCleanup
-			}
-			err = removeTaskServiceProbeEntries(child, false, depth+1)
-			closeErr := unix.Close(child)
-			if err := errors.Join(err, closeErr); err != nil {
-				return err
-			}
-			if err := unix.Unlinkat(parent, name, unix.AT_REMOVEDIR); err != nil {
-				return err
-			}
-		case unix.S_IFREG:
-			if stat.Nlink != 1 {
-				return ErrUncertainCleanup
-			}
-			if err := unix.Unlinkat(parent, name, 0); err != nil {
-				return err
-			}
-		case unix.S_IFCHR:
-			if stat.Rdev != 0 || stat.Nlink != 1 {
-				return ErrUncertainCleanup
-			}
-			if err := unix.Unlinkat(parent, name, 0); err != nil {
-				return err
-			}
-		default:
-			return ErrUncertainCleanup
-		}
-	}
-	return unix.Fsync(parent)
 }

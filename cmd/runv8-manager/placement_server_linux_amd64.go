@@ -106,7 +106,7 @@ func (h *placementHandler) lockGateway(ctx context.Context, id string) (gatewayL
 type gatewayUnits interface {
 	read(ctx context.Context, id string) (placement.GatewayUnitObservation, error)
 	start(ctx context.Context, id string) error
-	stop(ctx context.Context, id string) error
+	stop(ctx context.Context, id string, invocation [16]byte) error
 }
 
 // systemdGatewayUnits asks systemd, over a connection of its own for each thing
@@ -121,8 +121,8 @@ func (systemdGatewayUnits) start(ctx context.Context, id string) error {
 	return placement.StartGatewayUnit(ctx, id)
 }
 
-func (systemdGatewayUnits) stop(ctx context.Context, id string) error {
-	return placement.StopGatewayUnit(ctx, id)
+func (systemdGatewayUnits) stop(ctx context.Context, id string, invocation [16]byte) error {
+	return placement.StopGatewayUnit(ctx, id, invocation)
 }
 
 func (h *placementHandler) selectGateway(ctx context.Context, id string) (gatewayIdentity, error) {
@@ -141,33 +141,9 @@ func (h *placementHandler) selectGatewayUnit(ctx context.Context, units gatewayU
 	if err != nil {
 		return gatewayIdentity{}, err
 	}
-	if observation.Running && hasPrevious && previous != observation.InvocationID {
-		err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, id, previous)
-		switch {
-		case errors.Is(err, unix.ENOENT):
-			// The end of previous was not seen, as after `systemctl restart`, and
-			// the cgroup of the running invocation hides whether anything of
-			// previous is left. The running one was never recorded as ready, so no
-			// sandbox of these records is its own. Once it is shown to take sandboxes
-			// from these records only, it is stopped, and the stopped unit is taken
-			// below like any other.
-			if err := h.gatewayTakesFromHere(observation); err != nil {
-				return gatewayIdentity{}, err
-			}
-			if err := checkManagerContext(ctx); err != nil {
-				return gatewayIdentity{}, err
-			}
-			if err := units.stop(ctx, id); err != nil {
-				return gatewayIdentity{}, err
-			}
-			observation, err = units.read(ctx, id)
-			if err != nil {
-				return gatewayIdentity{}, err
-			}
-			if observation.Running {
-				return gatewayIdentity{}, errors.New("gateway unit was started again")
-			}
-		case err != nil:
+	if hasPrevious {
+		observation, err = h.stopUnrecorded(ctx, units, id, previous, previous, observation)
+		if err != nil {
 			return gatewayIdentity{}, err
 		}
 	}
@@ -179,7 +155,7 @@ func (h *placementHandler) selectGatewayUnit(ctx context.Context, units gatewayU
 			return gatewayIdentity{}, err
 		}
 		if hasPrevious {
-			if err := h.confirmGatewayStopped(ctx, id, previous, previous, true, observation); err != nil {
+			if err := h.confirmGatewayStopped(ctx, id, previous, previous, observation); err != nil {
 				return gatewayIdentity{}, err
 			}
 		}
@@ -250,16 +226,55 @@ func (h *placementHandler) gatewayTakesFromHere(observation placement.GatewayUni
 	return nil
 }
 
+// stopUnrecorded makes the end of invocation old of a gateway instance one that
+// can be shown while another invocation of its unit runs, as after `systemctl
+// restart`: the cgroup of the running one hides whether anything of old is left.
+// ready is the invocation recorded as ready, zero with no record, which old
+// never is. The running one is stopped only when all of this holds: it is not
+// ready, so that no sandbox of these records is its own; old is ready, so that
+// the stopped unit does show the end of old; no proof of old's end is recorded;
+// and it takes sandboxes from these records only (gatewayTakesFromHere). Only
+// the invocation shown so is stopped, not one that has taken its place since,
+// and nothing is started here. The observation to go on with is returned: the
+// given one when nothing was to be stopped, else the stopped unit's. The caller
+// holds lockGateway of the instance and has read ready and the unit under it.
+func (h *placementHandler) stopUnrecorded(ctx context.Context, units gatewayUnits, instance string, old, ready [16]byte, observation placement.GatewayUnitObservation) (placement.GatewayUnitObservation, error) {
+	if !observation.Running || observation.InvocationID == ready || old != ready {
+		return observation, nil
+	}
+	err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old)
+	if !errors.Is(err, unix.ENOENT) {
+		return observation, err
+	}
+	if err := h.gatewayTakesFromHere(observation); err != nil {
+		return observation, err
+	}
+	if err := checkManagerContext(ctx); err != nil {
+		return observation, err
+	}
+	if err := units.stop(ctx, instance, observation.InvocationID); err != nil {
+		return observation, err
+	}
+	observation, err = units.read(ctx, instance)
+	if err != nil {
+		return observation, err
+	}
+	if observation.Running {
+		return observation, errors.New("gateway unit was started again")
+	}
+	return observation, nil
+}
+
 // confirmGatewayStopped is the one place a gateway invocation's end is proven.
 // The recorded proof of invocation old stands when there is one; without it the
 // unit as observed now must be stopped, and then the proof is recorded. ready is
-// the last recorded running invocation, which a stopped unit that systemd has
-// cleared of its invocation ID stands for. The caller holds lockGateway of the
-// instance, so that nothing starts it between the observation and the record.
-// The record is not begun once ctx's time has passed.
-func (h *placementHandler) confirmGatewayStopped(ctx context.Context, instance string, old, ready [16]byte, hasReady bool, observation placement.GatewayUnitObservation) error {
+// the last recorded running invocation, zero with no record; a stopped unit that
+// systemd has cleared of its invocation ID stands for it. The caller holds
+// lockGateway of the instance, so that nothing starts it between the observation
+// and the record. The record is not begun once ctx's time has passed.
+func (h *placementHandler) confirmGatewayStopped(ctx context.Context, instance string, old, ready [16]byte, observation placement.GatewayUnitObservation) error {
 	err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old)
-	if err == nil || !errors.Is(err, unix.ENOENT) {
+	if !errors.Is(err, unix.ENOENT) {
 		return err
 	}
 	if observation.Running {
@@ -267,7 +282,7 @@ func (h *placementHandler) confirmGatewayStopped(ctx context.Context, instance s
 	}
 	// Storing the proof checks that the unit is stopped, and takes a unit that
 	// reports another invocation than old only when old is the recorded one.
-	if observation.InvocationID == [16]byte{} && !(hasReady && ready == old) {
+	if observation.InvocationID == [16]byte{} && ready != old {
 		return fmt.Errorf("gateway stop of the old invocation is not shown: %w", err)
 	}
 	if err := checkManagerContext(ctx); err != nil {
@@ -287,7 +302,9 @@ func (h *placementHandler) gatewayStopped(ctx context.Context, route placement.S
 
 // invocationStopped shows that the invocation old of a gateway instance has
 // ended. A recorded proof is read without any lock; only without one are the
-// instance's lockGateway taken and the unit observed.
+// instance's lockGateway taken and the unit observed, and an invocation that
+// was given no sandbox is stopped where it hides old's end (stopUnrecorded). The
+// stop is waited for within ctx, under that lock.
 func (h *placementHandler) invocationStopped(ctx context.Context, instance string, old [16]byte) error {
 	if err := placement.LoadGatewayStopEvidence(h.assignmentsDir, h.runtimeDir, instance, old); !errors.Is(err, unix.ENOENT) {
 		return err
@@ -301,11 +318,16 @@ func (h *placementHandler) invocationStopped(ctx context.Context, instance strin
 	if readyErr != nil && !errors.Is(readyErr, unix.ENOENT) {
 		return readyErr
 	}
-	observation, err := placement.ReadGatewayUnit(ctx, instance)
+	units := systemdGatewayUnits{}
+	observation, err := units.read(ctx, instance)
 	if err != nil {
 		return err
 	}
-	return h.confirmGatewayStopped(ctx, instance, old, ready, readyErr == nil, observation)
+	observation, err = h.stopUnrecorded(ctx, units, instance, old, ready, observation)
+	if err != nil {
+		return err
+	}
+	return h.confirmGatewayStopped(ctx, instance, old, ready, observation)
 }
 
 func (h *placementHandler) existingRoute(ctx context.Context, id string) (bool, error) {

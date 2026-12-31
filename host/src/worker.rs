@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use crate::deadline::{DeadlineRegistry, DeadlineToken, ExecutionOutcome, ExecutionStartGate};
 use crate::diag_log::{CompletedInvoke, Emitter, IsolateEvent};
+use crate::host_runtime::answer_room::TaskRoom;
 use crate::json::{NotJson, Unsent};
 use crate::module;
 use crate::reason;
+use crate::workers;
 use crate::{DestroyAck, DestroyCause, DestroyExecutionKind, EngineError, TaskKey};
 
 /// What a `TryCatch` caught of the task's. A terminated execution threw nothing of its own.
@@ -26,6 +28,7 @@ macro_rules! caught {
         }
     };
 }
+pub(crate) use caught;
 
 static V8_INITIALIZED: OnceLock<()> = OnceLock::new();
 
@@ -83,6 +86,8 @@ struct CallState {
     /// The number of the task's last console record so far.
     seq: u64,
     allowance: LogAllowance,
+    /// Set once the run is about to enter V8; None for a line written between runs.
+    reporting: Option<Reporting>,
 }
 
 impl CallState {
@@ -131,9 +136,31 @@ pub(crate) struct PreparedInvoke {
     invoke_sequence: u64,
 }
 
+impl PreparedInvoke {
+    pub(crate) fn entry_time(&self) -> Instant {
+        self.entry_time
+    }
+}
+
 pub(crate) enum GatedInvokeEntry {
     Entered(PreparedInvoke),
     Rejected { token: DeadlineToken, killed: bool },
+}
+
+/// What a turn runs.
+pub(crate) enum TurnInput<'a> {
+    /// `handle` or `fetch`, with the request, and until when a `fetch` may wait.
+    Call { input: &'a [u8], answer_by: Instant },
+    /// The earliest timer of the waiting call of this number.
+    Timer(u64),
+}
+
+/// A turn that was entered.
+pub(crate) struct Turned {
+    /// `Err`: the turn was stopped, and the task is gone.
+    pub(crate) ran: Result<workers::Ran, EngineError>,
+    /// What it counts against the running time of the call that owns it.
+    pub(crate) used: Duration,
 }
 
 pub(crate) struct InitializationSlot {
@@ -162,10 +189,10 @@ thread_local! {
     static CURRENT_CALL: RefCell<Option<CallState>> = const { RefCell::new(None) };
 }
 
-/// What keeps this V8 (15.8) as V8 15.2 was for modules. A newer V8 is taken for
-/// its fixes in a patch release, and a patch release adds no JavaScript feature:
-/// those that V8 turned on in between stay off until the next minor release. The
-/// stack pool flag keeps the finished WebAssembly stacks that an
+/// What keeps this V8 (15.8) as V8 15.2 was for modules. The newer V8 was taken for
+/// its fixes, and the JavaScript features it turned on in between stay off: turning
+/// one on changes what a module gets, so it is done on purpose, in a minor release
+/// that says so. The stack pool flag keeps the finished WebAssembly stacks that an
 /// isolate holds on to at the 4 MB they were limited to; V8's default is now 500.
 /// The last flag leaves async frames out of an error's stack: V8 finds them by
 /// following pending promises without looking for a stop, and a task can join
@@ -585,13 +612,81 @@ impl Worker {
         }
     }
 
-    pub(crate) fn invoke_after_entry(
+    /// Arms and enters a later turn of a call that is waiting, with what is left of the
+    /// running time of the call that owns the turn. Like `prepare_gated_invoke_entry` it runs
+    /// no JavaScript. `None`: not entered, so nothing ran and nothing was stopped.
+    pub(crate) fn prepare_gated_turn_entry(
         &mut self,
         key: &TaskKey,
-        input: &[u8],
-        prepared: PreparedInvoke,
-    ) -> Result<Vec<u8>, EngineError> {
+        left: Duration,
+        invoke_sequence: u64,
+        gate: &ExecutionStartGate,
+        owner: &ExecutionStartGate,
+    ) -> Result<Option<PreparedInvoke>, EngineError> {
         self.check_thread()?;
+        let handle = self
+            .tasks
+            .get(key)
+            .ok_or(EngineError::UnknownTask)?
+            .isolate_handle()?;
+        let entry_time = Instant::now();
+        let deadline = entry_time + left;
+        let registry = DeadlineRegistry::global();
+        let token = registry.arm_for_gated_entry(key.clone(), handle, deadline);
+        if gate.publish(token.clone()) && gate.begin_entry() {
+            owner.observe(&token);
+            return Ok(Some(PreparedInvoke {
+                token,
+                entry_time,
+                invoke_sequence,
+            }));
+        }
+        let _ = registry.finish(&token, Instant::now());
+        Ok(None)
+    }
+
+    /// Ends a task whose call has no running time left for its next turn.
+    pub(crate) fn expire_turn(
+        &mut self,
+        key: &TaskKey,
+        invoke_sequence: u64,
+    ) -> Result<(), EngineError> {
+        self.destroy(key)?;
+        self.record_terminal_ack(
+            key,
+            DestroyCause::Timeout,
+            DestroyExecutionKind::Invoke,
+            invoke_sequence,
+        );
+        Ok(())
+    }
+
+    /// Lets go of a call that stopped waiting without an answer. A task that is gone took its
+    /// calls with it.
+    pub(crate) fn forget_waiting(&mut self, key: &TaskKey, number: u64) {
+        if let Some(slot) = self.tasks.get_mut(key) {
+            slot.forget_waiting(number);
+        }
+    }
+
+    /// The Host's line on why a call failed, for a call that fails between turns.
+    pub(crate) fn log_failure(&mut self, key: &TaskKey, line: String) {
+        self.begin_call_state(key, Instant::now() + OPERATION_LIMIT);
+        record_failure(line);
+        self.collect_call_logs(key);
+    }
+
+    /// Runs one turn of a call: the call of `handle` or `fetch`, or a waiting call's earliest
+    /// timer, and then the microtasks.
+    pub(crate) fn run_turn(
+        &mut self,
+        key: &TaskKey,
+        input: TurnInput<'_>,
+        prepared: PreparedInvoke,
+        answers: &TaskRoom,
+    ) -> Result<Turned, EngineError> {
+        self.check_thread()?;
+        let call = matches!(input, TurnInput::Call { .. });
         let PreparedInvoke {
             token,
             entry_time,
@@ -603,32 +698,45 @@ impl Worker {
         let registry = DeadlineRegistry::global();
         module::reset_dynamic_import_marker();
         self.begin_call_state(key, token.deadline());
-        let mut exception_class = CompletedInvoke::Exception;
-        let result = self.tasks.get_mut(key).expect("task checked above").invoke(
+        let mut failures = Vec::new();
+        let ran = self.tasks.get_mut(key).expect("task checked above").turn(
             input,
             &token,
-            &mut exception_class,
+            &mut failures,
+            answers,
         );
         let completion_observed_at = Instant::now();
         let cpu_used_ns = cpu_since(entry_cpu_ns);
         let outcome = registry.finish(&token, completion_observed_at);
-        let class = match &result {
-            Ok(_) => CompletedInvoke::Ok,
-            Err(EngineError::InvalidJson) => CompletedInvoke::InvalidJson,
-            Err(EngineError::TooLarge) => CompletedInvoke::Limit,
-            Err(EngineError::OutOfMemory) => CompletedInvoke::OutOfMemory,
-            Err(_) => exception_class,
-        };
-        token.record_invoke_exit(
-            outcome,
-            class,
-            completion_observed_at.saturating_duration_since(entry_time),
-        );
+        let elapsed = completion_observed_at.saturating_duration_since(entry_time);
+        if outcome == ExecutionOutcome::Completed {
+            for line in failures {
+                record_failure(line);
+            }
+        } else {
+            // A call that was stopped did not fail by what it threw or returned. A call that
+            // completed is counted where it is answered.
+            token.record_invoke_exit(outcome, CompletedInvoke::Exception, elapsed);
+        }
         self.collect_call_logs(key);
-        match outcome {
+        let used = cpu_used_ns.map_or(elapsed, Duration::from_nanos);
+        let ran = match outcome {
             ExecutionOutcome::Completed => {
                 self.add_cpu_time(key, cpu_used_ns);
-                result
+                ran.or_else(|error| {
+                    if !call {
+                        return Err(error);
+                    }
+                    // The call failed before it could be given to the module.
+                    Ok(workers::Ran {
+                        own: Some(workers::Own::Answered(workers::Answer::new(
+                            Err(error),
+                            false,
+                            answers,
+                        ))),
+                        ..Default::default()
+                    })
+                })
             }
             ExecutionOutcome::TimedOut | ExecutionOutcome::Killed => {
                 let cause = if outcome == ExecutionOutcome::TimedOut {
@@ -655,7 +763,8 @@ impl Worker {
                 );
                 Err(EngineError::TaskKilled)
             }
-        }
+        };
+        Ok(Turned { ran, used })
     }
 
     pub fn stats(&mut self, key: &TaskKey) -> Result<WorkerStats, EngineError> {
@@ -779,6 +888,7 @@ impl Worker {
                 bytes: 0,
                 seq,
                 allowance,
+                reporting: None,
             });
         });
     }
@@ -943,6 +1053,9 @@ struct SlotGlobals {
     syntax_error_prototype: Option<v8::Global<v8::Value>>,
     _module: Option<v8::Global<v8::Module>>,
     handle: Option<v8::Global<v8::Function>>,
+    /// Set instead of `handle` for a module written the way Workers are. Boxed, so that a
+    /// task with `handle` holds no more than a pointer for it.
+    fetcher: Option<Box<workers::FetcherGlobals>>,
     env: Option<v8::Global<v8::Object>>,
 }
 
@@ -955,8 +1068,8 @@ struct IsolateSlot {
     // V8 borrows the emitter pointer until the isolate is disposed.
     diagnostics: Option<Arc<Emitter>>,
     /// Zero until writing a failure line has raised the heap limit, then the limit the isolate
-    /// started with: what `reason` lowers it to.
-    first_heap_limit: Cell<usize>,
+    /// started with: what `reason` lowers it to. Shared with the run's `Reporting`.
+    first_heap_limit: Rc<Cell<usize>>,
 }
 
 impl IsolateSlot {
@@ -992,7 +1105,7 @@ impl IsolateSlot {
             isolate: Some(isolate),
             globals: None,
             diagnostics,
-            first_heap_limit: Cell::new(0),
+            first_heap_limit: Rc::default(),
         })
     }
 
@@ -1110,6 +1223,7 @@ impl IsolateSlot {
             syntax_error_prototype,
             _module: None,
             handle: None,
+            fetcher: None,
             env: None,
         });
         Ok(())
@@ -1131,8 +1245,11 @@ impl IsolateSlot {
             first_heap_limit: &self.first_heap_limit,
             diagnostics: self.diagnostics.as_deref(),
         };
+        // What a microtask throws while the module loads goes to the task's log.
+        set_call_reporting(run_token, &self.first_heap_limit, &self.diagnostics);
         v8::scope_with_context!(let context_scope, run.isolate(), &globals.context);
-        // As in a call, nothing that only the load held is kept while what it queued runs.
+        // As in a call, what only the load held is let go of before what a module with `handle`
+        // queued runs. One with `fetch` runs its own as it is compiled, within this scope.
         {
             v8::scope!(let scope, context_scope);
             v8::tc_scope!(let try_catch, scope);
@@ -1161,7 +1278,7 @@ impl IsolateSlot {
             } else {
                 None
             };
-            let (module, handle) = match module::compile(try_catch, module_bytes) {
+            let (module, entry) = match module::compile(try_catch, module_bytes, run_token) {
                 Ok(loaded) => loaded,
                 Err((error, why)) => {
                     let caught = caught!(try_catch);
@@ -1170,50 +1287,110 @@ impl IsolateSlot {
                 }
             };
             check_operation_deadline(deadline)?;
-            if let Some(env_object) = env_object
-                && accepts_environment(try_catch, handle)?
-            {
-                globals.env = Some(v8::Global::new(try_catch, env_object));
+            match entry {
+                module::Entry::Handle(handle) => {
+                    if let Some(env_object) = env_object
+                        && accepts_environment(try_catch, handle)?
+                    {
+                        globals.env = Some(v8::Global::new(try_catch, env_object));
+                    }
+                    globals.handle = Some(v8::Global::new(try_catch, handle));
+                }
+                // `fetch` always has an `env`, empty without environment variables.
+                module::Entry::Fetch(fetcher) => {
+                    let env_object = match env_object {
+                        Some(env_object) => env_object,
+                        None => workers::empty_env(try_catch).ok_or(EngineError::JsException)?,
+                    };
+                    globals.env = Some(v8::Global::new(try_catch, env_object));
+                    globals.fetcher = Some(Box::new(fetcher.keep(try_catch)));
+                }
             }
             globals._module = Some(v8::Global::new(try_catch, module));
-            globals.handle = Some(v8::Global::new(try_catch, handle));
         }
-        // What the module queued while it loaded runs now, within its time.
-        run_microtasks(context_scope, run_token);
-        Ok(())
+        // What a module with `handle` queued while it loaded runs now, within its time. One with
+        // `fetch` has run its own as it was compiled.
+        workers::run_microtasks(context_scope, run_token)
     }
 
-    fn invoke(
+    fn forget_waiting(&mut self, number: u64) {
+        let (Some(isolate), Some(globals)) = (self.isolate.as_mut(), self.globals.as_mut()) else {
+            return;
+        };
+        let Some(fetcher) = globals.fetcher.as_mut() else {
+            return;
+        };
+        let mut entered = Entered::new(&mut **isolate);
+        v8::scope_with_context!(let scope, entered.isolate(), &globals.context);
+        fetcher.forget(scope, number);
+    }
+
+    fn turn(
         &mut self,
-        input: &[u8],
+        input: TurnInput<'_>,
         run_token: &DeadlineToken,
-        exception_class: &mut CompletedInvoke,
-    ) -> Result<Vec<u8>, EngineError> {
+        failures: &mut Vec<String>,
+        answers: &TaskRoom,
+    ) -> Result<workers::Ran, EngineError> {
         let deadline = run_token.deadline();
         check_operation_deadline(deadline)?;
         let isolate = self.isolate.as_mut().ok_or(EngineError::UnknownTask)?;
         let globals = self.globals.as_mut().ok_or(EngineError::UnknownTask)?;
-        let handle = globals
-            .handle
-            .as_ref()
-            .ok_or(EngineError::TaskAlreadyInitialized)?;
+        if globals.handle.is_none() && globals.fetcher.is_none() {
+            return Err(EngineError::TaskAlreadyInitialized);
+        }
         let reflect_own_keys = &globals.reflect_own_keys;
         let mut run = TaskRun::new(&mut **isolate);
         let room = reason::Room {
             first_heap_limit: &self.first_heap_limit,
             diagnostics: self.diagnostics.as_deref(),
         };
-        // Before the call's JavaScript: an earlier call may have left the heap limit raised.
+        // Before the turn's JavaScript: an earlier one may have left the heap limit raised.
         reason::put_limit_back(run.isolate(), room);
+        set_call_reporting(run_token, &self.first_heap_limit, &self.diagnostics);
         v8::scope_with_context!(let context_scope, run.isolate(), &globals.context);
-        // These scopes release the Host's temporary handles, to the input and to what `handle`
-        // returned or threw, before the queued jobs run. Only the answer leaves them.
-        let answer = {
+        let mut turn = workers::Turn {
+            reflect_own_keys,
+            syntax_error_prototype: globals.syntax_error_prototype.as_ref(),
+            run: run_token,
+            room,
+            answers,
+            failures,
+        };
+        let (input, answer_by) = match input {
+            TurnInput::Call { input, answer_by } => (input, answer_by),
+            TurnInput::Timer(number) => {
+                let fetcher = globals.fetcher.as_mut().ok_or(EngineError::UnknownTask)?;
+                return fetcher.fire(context_scope, &mut turn, number);
+            }
+        };
+        // In both forms, a scope releases the Host's temporary handles, to the input and to
+        // what the module returned or threw, before the queued jobs run.
+        if let Some(fetcher) = &mut globals.fetcher {
+            let env = globals.env.as_ref().ok_or(EngineError::JsException)?;
+            // Only what the call came to leaves the scope.
+            let called = {
+                v8::scope!(let scope, context_scope);
+                v8::tc_scope!(let try_catch, scope);
+                let reflect_own_keys = v8::Local::new(try_catch, reflect_own_keys);
+                let input = crate::json::parse_input(try_catch, input, reflect_own_keys, deadline)?;
+                check_operation_deadline(deadline)?;
+                let env = v8::Local::new(try_catch, env);
+                fetcher.enter(try_catch, &mut turn, input, env)
+            };
+            return fetcher.finish(context_scope, &mut turn, called, answer_by);
+        }
+        // Only the answer leaves the scope.
+        let (answer, syntax_error) = {
             v8::scope!(let scope, context_scope);
             v8::tc_scope!(let try_catch, scope);
             let reflect_own_keys = v8::Local::new(try_catch, reflect_own_keys);
             let input = crate::json::parse_input(try_catch, input, reflect_own_keys, deadline)?;
             check_operation_deadline(deadline)?;
+            let handle = globals
+                .handle
+                .as_ref()
+                .ok_or(EngineError::TaskAlreadyInitialized)?;
             let handle = v8::Local::new(try_catch, handle);
             let receiver = v8::undefined(try_catch).into();
             let output = if let Some(env) = globals.env.as_ref() {
@@ -1222,20 +1399,16 @@ impl IsolateSlot {
             } else {
                 handle.call(try_catch, receiver, &[input])
             };
+            let mut syntax_error = false;
             let mut failure = None;
             let answer = 'answer: {
                 let Some(output) = output else {
-                    // Inspect native errors by prototype identity. Reading a thrown
-                    // value's properties could run a getter or proxy trap.
-                    if let Some(intrinsic) = &globals.syntax_error_prototype
-                        && let Some(error) = try_catch.exception()
-                        && error.is_native_error()
-                        && let Ok(error) = v8::Local::<v8::Object>::try_from(error)
-                        && let Some(prototype) = error.get_prototype(try_catch)
-                        && prototype.strict_equals(v8::Local::new(try_catch, intrinsic))
-                    {
-                        *exception_class = CompletedInvoke::SyntaxError;
-                    }
+                    let exception = try_catch.exception();
+                    syntax_error = is_syntax_error(
+                        try_catch,
+                        globals.syntax_error_prototype.as_ref(),
+                        exception,
+                    );
                     let caught = caught!(try_catch);
                     failure = reason::thrown(try_catch, room, run_token, reason::THREW, caught);
                     break 'answer Err(EngineError::JsException);
@@ -1277,23 +1450,42 @@ impl IsolateSlot {
                     unsent.into_error()
                 })
             };
-            // Recorded before what the call queued can use up the call's log. A call that was
-            // stopped did not fail by what it threw or returned.
-            if let Some(line) = failure
-                && !run_token.is_stopped()
-            {
-                record_failure(line);
-            }
-            answer
+            // Recorded before what the call queued can use up the call's log.
+            record_unless_stopped(run_token, failure);
+            (answer, syntax_error)
         };
-        // Run the queued jobs under the same deadline, now that the answer is made.
-        run_microtasks(context_scope, run_token);
-        answer
+        let answer = workers::Answer::new(answer, syntax_error, answers);
+        // The answer is made. What the call queued runs now, within its time: left in the queue
+        // it would stay there for the life of the isolate.
+        workers::run_microtasks(context_scope, run_token)?;
+        Ok(workers::Ran {
+            own: Some(workers::Own::Answered(answer)),
+            ..Default::default()
+        })
+    }
+}
+
+/// Whether what was thrown is a native `SyntaxError`. Native errors are inspected by prototype
+/// identity: reading a thrown value's properties could run a getter or proxy trap.
+pub(crate) fn is_syntax_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    intrinsic: Option<&v8::Global<v8::Value>>,
+    thrown: Option<v8::Local<'s, v8::Value>>,
+) -> bool {
+    if let Some(intrinsic) = intrinsic
+        && let Some(error) = thrown
+        && error.is_native_error()
+        && let Ok(error) = v8::Local::<v8::Object>::try_from(error)
+        && let Some(prototype) = error.get_prototype(scope)
+    {
+        prototype.strict_equals(v8::Local::new(scope, intrinsic))
+    } else {
+        false
     }
 }
 
 /// How long one Initialize or one Invoke may run.
-const OPERATION_LIMIT: Duration = Duration::from_secs(1);
+pub(crate) const OPERATION_LIMIT: Duration = Duration::from_secs(1);
 
 /// An Initialize's deadline: its time, cut short by its caller's deadline.
 fn operation_deadline(entry: Instant, caller: Instant) -> Instant {
@@ -1307,17 +1499,6 @@ fn check_operation_deadline(deadline: Instant) -> Result<(), EngineError> {
         Err(EngineError::DeadlineExceeded)
     } else {
         Ok(())
-    }
-}
-
-/// Runs what the task queued, unless the run has stopped: V8 may already have consumed the
-/// termination request, and nothing would stop what ran next. A failing reaction may call a reject
-/// function supplied by the task. V8 reports exceptions that escape the job through
-/// `report_nothing` and continues. Whether the run was stopped, before or meanwhile, is for its
-/// token to say.
-fn run_microtasks(scope: &mut v8::PinScope<'_, '_>, run: &DeadlineToken) {
-    if !run.is_stopped() {
-        scope.perform_microtask_checkpoint();
     }
 }
 
@@ -1419,11 +1600,60 @@ fn record_console(
     keep_record(level, seq, message);
 }
 
+/// What a callback that V8 calls during a run needs to write a line on what was thrown.
+#[derive(Clone)]
+pub(crate) struct Reporting {
+    pub(crate) run: DeadlineToken,
+    first_heap_limit: Rc<Cell<usize>>,
+    diagnostics: Option<Arc<Emitter>>,
+}
+
+impl Reporting {
+    pub(crate) fn room(&self) -> reason::Room<'_> {
+        reason::Room {
+            first_heap_limit: &self.first_heap_limit,
+            diagnostics: self.diagnostics.as_deref(),
+        }
+    }
+}
+
+fn set_call_reporting(
+    run: &DeadlineToken,
+    first_heap_limit: &Rc<Cell<usize>>,
+    diagnostics: &Option<Arc<Emitter>>,
+) {
+    CURRENT_CALL.with(|current| {
+        if let Some(state) = current.borrow_mut().as_mut() {
+            state.reporting = Some(Reporting {
+                run: run.clone(),
+                first_heap_limit: Rc::clone(first_heap_limit),
+                diagnostics: diagnostics.clone(),
+            });
+        }
+    });
+}
+
+/// The `Reporting` of the run the worker thread is in.
+pub(crate) fn call_reporting() -> Option<Reporting> {
+    CURRENT_CALL.with(|current| current.borrow().as_ref()?.reporting.clone())
+}
+
 /// Adds the Host's line on why the call failed, numbered and bounded as a
 /// `console.error` of the task's would be.
 fn record_failure(line: String) {
     if let Some(seq) = number_record() {
         keep_record("stderr", seq, line);
+    }
+}
+
+/// `record_failure` for a line made while the run goes on. The run may have been stopped while
+/// the line was written: what was stopped did not fail by what it threw or returned, and no
+/// number is taken for its line.
+pub(crate) fn record_unless_stopped(run: &DeadlineToken, line: Option<String>) {
+    if let Some(line) = line
+        && !run.is_stopped()
+    {
+        record_failure(line);
     }
 }
 

@@ -113,24 +113,37 @@ func VerifyGatewayInvocation(ctx context.Context, instance, generation string) e
 // earlier deadline.
 const unitJobBudget = 10 * time.Minute
 
-// StopGatewayUnit asks systemd to stop the instance and waits for that job. A
-// job that ended does not show the unit stopped: the caller observes it.
-// Cancellation does not cancel a job already sent to systemd.
-func StopGatewayUnit(ctx context.Context, id string) error {
-	return gatewayUnitJob(ctx, "stop", "StopUnit", id)
+// StopGatewayUnit asks systemd to stop one invocation of the instance and waits
+// for that job. It asks on the object that names the invocation, not the unit,
+// so that an invocation which has taken its place is left running. systemd
+// refuses an invocation it no longer has, which is no error here: nothing of it
+// is left to ask for. A job that ended does not show the unit stopped: the
+// caller observes it. Cancellation does not cancel a job already sent to
+// systemd.
+func StopGatewayUnit(ctx context.Context, id string, invocation [16]byte) error {
+	if invocation == [16]byte{} {
+		return fmt.Errorf("invalid gateway invocation")
+	}
+	object := dbus.ObjectPath("/org/freedesktop/systemd1/unit/" + systemd.PathBusEscape(hex.EncodeToString(invocation[:])))
+	err := gatewayUnitJob(ctx, "stop", id, object, "org.freedesktop.systemd1.Unit.Stop", "fail")
+	var dbusErr dbus.Error
+	if errors.As(err, &dbusErr) && dbusErr.Name == "org.freedesktop.systemd1.NoUnitForInvocationID" {
+		return nil
+	}
+	return err
 }
 
 // StartGatewayUnit asks systemd to start the instance and waits for that job. A
 // job that ended does not show the unit running: the caller observes it.
 // Cancellation does not cancel a job already sent to systemd.
 func StartGatewayUnit(ctx context.Context, id string) error {
-	return gatewayUnitJob(ctx, "start", "StartUnit", id)
+	return gatewayUnitJob(ctx, "start", id, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager.StartUnit", "runv8-gw@"+id+".service", "fail")
 }
 
-// gatewayUnitJob runs one job of the instance's unit over a connection of its
-// own to PID 1, closed before it returns; ctx ending aborts it wherever it
-// waits.
-func gatewayUnitJob(ctx context.Context, verb, member, id string) error {
+// gatewayUnitJob runs one job of the instance's unit, which member on path asks
+// for with args, over a connection of its own to PID 1, closed before it
+// returns; ctx ending aborts it wherever it waits.
+func gatewayUnitJob(ctx context.Context, verb, id string, path dbus.ObjectPath, member string, args ...interface{}) error {
 	if ctx == nil || !id128(id) {
 		return fmt.Errorf("invalid gateway instance ID")
 	}
@@ -142,7 +155,7 @@ func gatewayUnitJob(ctx context.Context, verb, member, id string) error {
 		return fmt.Errorf("%s %s: %w", verb, name, err)
 	}
 	defer bus.Close()
-	result, err := bus.UnitJob(member, name)
+	result, err := bus.UnitJob(name, path, member, args...)
 	if err != nil {
 		return fmt.Errorf("%s %s: %w", verb, name, err)
 	}

@@ -14,7 +14,7 @@ pub const MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
 pub const MAX_CODE_BYTES: usize = 1 << 20;
 pub const MAX_JSON_BYTES: usize = 1 << 20;
 pub const MAX_LOG_MESSAGE_BYTES: usize = 16 << 10;
-pub const MAX_IN_FLIGHT_REQUEST_IDS: usize = 256;
+pub const MAX_IN_FLIGHT_REQUEST_IDS: usize = 4096;
 const COMPLETED_REQUEST_ID_WINDOW: usize = 1024;
 
 #[derive(Debug, Error)]

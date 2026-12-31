@@ -151,6 +151,8 @@ func (m *Manager) logOperationDeadline(ctx context.Context, method, stage string
 		stage = "queue"
 	case api.CodeInvokeDeadlineExceeded:
 		stage = "execution"
+	case api.CodeInvokeWaitExceeded:
+		stage = "wait"
 	default:
 		return
 	}
@@ -879,7 +881,6 @@ var managerSentinels = []diag.Sentinel{
 	{Err: hostpool.ErrConnectionClosed, Class: diag.ClassHostConnectionClosed},
 	{Err: hostpool.ErrProtocolViolation, Class: diag.ClassProtocol},
 	{Err: hostpool.ErrUnknownResponseID, Class: diag.ClassProtocol},
-	{Err: hostpool.ErrWriteQueueFull, Class: diag.ClassHostQueueFull},
 	{Err: hostpool.ErrTooManyPending, Class: diag.ClassHostQueueFull},
 	{Err: hostpool.ErrHostRefused, Class: diag.ClassHostRefused},
 	{Err: hostpool.ErrNotSent, Class: diag.ClassHostNotSent},

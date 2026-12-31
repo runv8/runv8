@@ -125,6 +125,41 @@ impl ExecutionStartGate {
         }
     }
 
+    /// Reports what stops a later turn of this gate's call under the call's name. After
+    /// that turn's own entry: the call was reported entered once.
+    pub(crate) fn observe(&self, token: &DeadlineToken) {
+        if let Some(diagnostic) = &self.diagnostic {
+            let _ = token.0.diagnostic.set(diagnostic.clone());
+        }
+    }
+
+    /// Counts this gate's call as completed, where it is answered.
+    pub(crate) fn record_completed(
+        &self,
+        key: &TaskKey,
+        class: CompletedInvoke,
+        duration: Duration,
+    ) {
+        if let Some(diagnostic) = &self.diagnostic {
+            let duration_us = duration.as_micros().min(u128::from(u64::MAX)) as u64;
+            diagnostic.emit(key, InvokeEvent::Completed { class, duration_us });
+        }
+    }
+
+    /// Counts this gate's call as timed out, where no turn was left to run.
+    pub(crate) fn record_expired(&self, key: &TaskKey, duration: Duration) {
+        if let Some(diagnostic) = &self.diagnostic {
+            let duration_us = duration.as_micros().min(u128::from(u64::MAX)) as u64;
+            diagnostic.emit(
+                key,
+                InvokeEvent::TimedOut {
+                    claimant: TimeoutClaimant::Finish,
+                    duration_us,
+                },
+            );
+        }
+    }
+
     /// Publish the already-armed deadline token before the owner may enter V8.
     /// Returns false when KILL won while the worker was preparing the call.
     pub fn publish(&self, token: DeadlineToken) -> bool {

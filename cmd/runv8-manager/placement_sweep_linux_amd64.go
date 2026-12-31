@@ -35,8 +35,10 @@ const (
 // sandbox's current assignment, else nobody: the tasks of an earlier assignment
 // have ended before another is made, and a claim which is not a record names
 // none. 255 is the answer when the owner's Gateway is shown to have stopped, and
-// also when there is nobody, which shows nothing of the task itself. It reclaims
-// nothing: a Gateway shown to have stopped has it ask for an early sweep.
+// also when there is nobody, which shows nothing of the task itself. Showing it
+// may stop an invocation of the Gateway that was given no sandbox
+// (invocationStopped). It reclaims nothing: a Gateway shown to have stopped has
+// it ask for an early sweep.
 func (h *placementHandler) deleteDead(message api.Message) (any, error) {
 	var request api.DeleteDeadRequest
 	if err := api.DecodeServerPayload(message.Payload, &request); err != nil {

@@ -48,7 +48,6 @@ var (
 	ErrUnknownResponseID = hostclient.ErrUnknownResponseID
 	ErrEventBackpressure = hostclient.ErrEventBackpressure
 	ErrCallOverdue       = hostclient.ErrCallOverdue
-	ErrWriteQueueFull    = hostclient.ErrWriteQueueFull
 	ErrTooManyPending    = hostclient.ErrTooManyPending
 	// ErrDeadlineBeforeWrite: an Initialize not written because its wire
 	// deadline came first.

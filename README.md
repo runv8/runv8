@@ -2,10 +2,12 @@
 
 Run JavaScript tasks in V8 on Linux x86-64 as Kubernetes Pods. A Pod with
 `runtimeClassName: runv8-shared` is served by a V8 isolate: the Pod's own HTTP endpoint (the
-Front, port 8080) calls the module's `handle` function. Kubernetes places, restarts and
-exposes (Service) these Pods like any other, and `kubectl` shows their logs and events. runv8 is
-installed on a single node, for the containerd that k3s brings or for CRI-O (under k3s or another
-Kubernetes distribution). What `kubectl top` shows of these Pods has limits, above all with CRI-O
+Front, port 8080) calls the module's `handle` function, or the `fetch` method of its default export
+as [Cloudflare Workers write it](examples/README.md#modules-written-the-way-cloudflare-workers-are)
+(text bodies only so far). Kubernetes places, restarts and exposes (Service) these Pods like any
+other, and `kubectl` shows their logs and events. runv8 is installed on a single node, for the
+containerd that k3s brings or for CRI-O (under k3s or another Kubernetes distribution). What
+`kubectl top` shows of these Pods has limits, above all with CRI-O
 (see [`deploy/README.md`](deploy/README.md)).
 
 A Manager coordinates tasks and runs, inside its own process, each sandbox's TaskService

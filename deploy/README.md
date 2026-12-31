@@ -320,7 +320,7 @@ Then clear the service that is stuck. With the default restart policy, kubelet r
 | `runv8-dedicated` (default layout) | `sudo systemctl restart runv8-dedicated` | every `runv8-dedicated` Pod |
 | a Gateway (default layout) | `sudo systemctl stop runv8-gw@<range>.service` | the `runv8-shared` Pods of that range |
 
-For a Gateway, use `systemctl stop`: the placement Manager starts it again when it next places a Pod there. After a `systemctl restart` it may stop the Gateway and start it once more at that point. In this layout, restarting `runv8-manager` does not clear a stuck Gateway or `runv8-dedicated`.
+For a Gateway, use `systemctl stop`: the placement Manager starts it again when it next places a Pod there. After a `systemctl restart`, the placement Manager may stop the restarted Gateway once more, either to clean up what Pods of the earlier run left behind, which it tries when it starts and then about 30 seconds after each try, or when it next places a Pod there. It starts the Gateway again only to place a Pod there. In this layout, restarting `runv8-manager` does not clear a stuck Gateway or `runv8-dedicated`.
 
 If a Gateway is stuck but you cannot tell which one, stop them all (this recreates the containers of every `runv8-shared` Pod):
 

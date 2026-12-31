@@ -478,17 +478,18 @@ func (c *Conn) next(want uint32) (*dbus.Message, replyKind, error) {
 	}
 }
 
-// UnitJob asks systemd's manager, by member ("StartUnit" or "StopUnit"), for a
-// job on the unit name, replacing none, and waits until the job is removed. It
+// UnitJob asks systemd for a job of the unit name, by calling member
+// ("interface.Method") on path with args, and waits until the job is removed. It
 // returns the job's result, "done" for one that did what it was asked. No
 // Subscribe is sent: on such a private connection, PID 1 has been seen to send
 // the end of a job asked for on it. The context's end ends the wait, not the
-// job. name must be the unit's own name, as the signal gives it back.
-func (c *Conn) UnitJob(member, name string) (string, error) {
+// job. name must be the unit's own name, as the signal gives it back, also
+// where path names the unit in another way.
+func (c *Conn) UnitJob(name string, path dbus.ObjectPath, member string, args ...interface{}) (string, error) {
 	// Kept from before the call: the job can be gone before its answer is read.
 	c.jobs, c.jobUnit = map[dbus.ObjectPath]string{}, name
 	defer func() { c.jobs, c.jobUnit, c.awaited = nil, "", "" }()
-	body, err := c.Call(pingPath, managerInterface+"."+member, name, "fail")
+	body, err := c.Call(path, member, args...)
 	if err != nil {
 		return "", err
 	}

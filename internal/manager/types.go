@@ -40,6 +40,7 @@ var (
 	ErrInitializeDeadlineExceeded  = api.ErrInitializeDeadlineExceeded
 	ErrInvokeQueueDeadlineExceeded = api.ErrInvokeQueueDeadlineExceeded
 	ErrInvokeDeadlineExceeded      = api.ErrInvokeDeadlineExceeded
+	ErrInvokeWaitExceeded          = api.ErrInvokeWaitExceeded
 	ErrInvokeJSException           = api.ErrInvokeJSException
 	ErrInvokeInvalidResult         = api.ErrInvokeInvalidResult
 	ErrInvokeResultTooLarge        = api.ErrInvokeResultTooLarge
