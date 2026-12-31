@@ -176,7 +176,7 @@ var fieldValues = map[Field]map[string]bool{
 	FieldBlocker:         set("poisoned", "permanent_reason", "create_in_flight", "host_held", "sandbox_retiring", "app_unsettled", "sandbox_fencing", ""),
 	FieldRetirementPhase: set("none", "cleanup", "pruning", "forgetting"),
 	FieldResource:        set("runtime_cgroup", "host_control_socket", "host_invoke_socket", "task_service_socket"),
-	FieldSource:          set("cli", "task_service", "abandoned", "manager", "host_pool", "supervisor", "front_registry"),
+	FieldSource:          set("cli", "task_service", "abandoned", "bundle_gone", "manager", "host_pool", "supervisor", "front_registry"),
 	FieldOutcome:         set("failed", "unknown_outcome", "not_written", "stream_failed"),
 	FieldState:           set("UNKNOWN", "CREATED", "RUNNING", "STOPPED", "PAUSED", "PAUSING"),
 	FieldTarget:          set("task", "exec"),

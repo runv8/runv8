@@ -2708,8 +2708,9 @@ func deadlineUnixMS(ctx context.Context) int64 {
 }
 
 // maxWireDeadline caps how far ahead an Initialize's or Invoke's wire
-// deadline lies, so its answer is due within a bounded time (the client fails
-// a connection whose request is still unanswered AnswerGrace past it).
+// deadline lies, so its answer is due within a bounded time of its write (the
+// client fails a connection whose request is still unanswered AnswerGrace past
+// the deadline, or past the end of the write if that came later).
 const maxWireDeadline = 30 * time.Second
 
 // errMaxTasksPerHost, errRSSAdmissionThreshold and errMemoryBudget are the

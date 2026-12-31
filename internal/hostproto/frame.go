@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"net"
 	"unicode/utf8"
 )
 
@@ -41,37 +41,22 @@ func ReadFrame(reader io.Reader) ([]byte, error) {
 	return body, nil
 }
 
-func WriteFrame(writer io.Writer, body []byte) error {
+// Frame is body, checked, behind its length: the buffers of one frame, to be
+// written as one.
+func Frame(body []byte) (net.Buffers, error) {
 	if len(body) == 0 {
-		return ErrEmptyFrame
+		return nil, ErrEmptyFrame
 	}
 	if uint64(len(body)) > uint64(MaxFrameSize) {
-		return ErrFrameTooLarge
+		return nil, ErrFrameTooLarge
 	}
 	if !utf8.Valid(body) {
-		return ErrInvalidUTF8
+		return nil, ErrInvalidUTF8
 	}
 	if !json.Valid(body) {
-		return ErrInvalidJSON
+		return nil, ErrInvalidJSON
 	}
 	var prefix [4]byte
 	binary.BigEndian.PutUint32(prefix[:], uint32(len(body)))
-	if err := writeFull(writer, prefix[:]); err != nil {
-		return err
-	}
-	return writeFull(writer, body)
-}
-
-func writeFull(writer io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := writer.Write(data)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return fmt.Errorf("write protocol frame: %w", io.ErrShortWrite)
-		}
-		data = data[n:]
-	}
-	return nil
+	return net.Buffers{prefix[:], body}, nil
 }

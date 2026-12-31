@@ -24,7 +24,9 @@ func deleteFact(event, sandbox string, incarnation uint64, key hostproto.TaskKey
 
 func (m *Manager) logDeleteRequested(ctx context.Context, target deleteTarget, intent deleteRequestRow) {
 	r := deleteFact(diag.EventTaskDeleteRequested, target.sandbox, target.incarnation, target.key)
-	r.Op = api.MethodDeleteDead
+	if intent.Source == deleteSourceCLI {
+		r.Op = api.MethodDeleteDead
+	}
 	r.Str(diag.FieldSource, string(intent.Source))
 	m.emit(ctx, r)
 }

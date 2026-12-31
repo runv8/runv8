@@ -25,6 +25,9 @@ const (
 	deleteSourceCLI         deleteSource = "cli"
 	deleteSourceTaskService deleteSource = "task_service"
 	deleteSourceAbandoned   deleteSource = "abandoned"
+	// deleteSourceBundleGone: nobody asked; the bundle is gone
+	// (sweepGoneBundleTasks).
+	deleteSourceBundleGone deleteSource = "bundle_gone"
 )
 
 type deleteRequestRow struct {
@@ -532,28 +535,36 @@ func (m *Manager) deleteAnswerLocked(key hostproto.TaskKey) (api.DeleteDeadRespo
 	return api.DeleteDeadResponse{}, false
 }
 
-// Once the task service's Delete is recorded, the sandbox's deletion worker
-// completes it whether or not the request is still there; no Shutdown or
+// recordTaskServiceDeleteLocked records the task service's Delete
+// (recordDeleteAndWakeLocked).
+func (m *Manager) recordTaskServiceDeleteLocked(target deleteTarget) error {
+	_, err := m.recordDeleteAndWakeLocked(target, deleteSourceTaskService)
+	return err
+}
+
+// Once a Delete which ends no Task service is recorded, the sandbox's deletion
+// worker completes it whether or not a request is still there; no Shutdown or
 // Finalize RPC is needed afterward.
 // The target is already authorized and remains bound to its original generation.
 // With neither task nor tombstone left of it (the task was finalized and the
 // retention sweep took its records while m.mu was released) nothing is recorded
 // and the task is unknown: a record alone would be of a task no pass can finish.
-func (m *Manager) recordTaskServiceDeleteLocked(target deleteTarget) error {
+func (m *Manager) recordDeleteAndWakeLocked(target deleteTarget, source deleteSource) (deleteRequestRow, error) {
 	if m.poisoned || !m.ready {
-		return ErrManagerNotReady
+		return deleteRequestRow{}, ErrManagerNotReady
 	}
 	lifetime := m.sandboxLifetimes[target.sandbox]
 	if lifetime == nil || lifetime.row.Incarnation != target.incarnation || lifetime.row.Retiring {
-		return ErrUnknownTask
+		return deleteRequestRow{}, ErrUnknownTask
 	}
 	if _, ok := m.tombstones[target.key]; !ok && m.tasks[target.key] == nil {
-		return ErrUnknownTask
+		return deleteRequestRow{}, ErrUnknownTask
 	}
-	if _, err := m.recordDeleteRequestLocked(target, deleteSourceTaskService, false); err != nil {
-		return err
+	row, err := m.recordDeleteRequestLocked(target, source, false)
+	if err != nil {
+		return deleteRequestRow{}, err
 	}
 	m.signalSandboxLocked(lifetime)
 	m.scheduleSandboxDeletionLocked(target.sandbox, lifetime)
-	return nil
+	return row, nil
 }

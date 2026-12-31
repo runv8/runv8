@@ -192,7 +192,9 @@ func (m *Manager) finishRequestedTasks(ctx context.Context, sandbox string, life
 			m.mu.Unlock()
 			continue
 		}
-		if unsettledDeleteCreate(task) || !taskExitConfirmed(task) || task.Kind == TaskInfra && m.hasUnsettledChildrenLocked(sandbox, key) {
+		intent, requested := m.deleteRequests[key]
+		stop := requested && frontStopOwed(task, intent)
+		if unsettledDeleteCreate(task) || !stop && !taskExitConfirmed(task) || task.Kind == TaskInfra && m.hasUnsettledChildrenLocked(sandbox, key) {
 			complete = false
 			m.mu.Unlock()
 			continue
@@ -207,7 +209,14 @@ func (m *Manager) finishRequestedTasks(ctx context.Context, sandbox string, life
 				return false, err
 			}
 		}
-		done, err := m.finishRequestedTask(ctx, key, lifetime)
+		var done bool
+		var err error
+		if stop {
+			err = m.fenceInfraAfterTaskServiceLossWithTransition(ctx, key, sandbox)
+		}
+		if err == nil {
+			done, err = m.finishRequestedTask(ctx, key, lifetime)
+		}
 		if release != nil {
 			release()
 		}
@@ -217,6 +226,15 @@ func (m *Manager) finishRequestedTasks(ctx context.Context, sandbox string, life
 		complete = complete && done
 	}
 	return complete, nil
+}
+
+// frontStopOwed reports an infra task whose recorded Delete has yet to end it:
+// its stop is reserved (infraDeletable) and the end of its Front's run is not
+// recorded, so the deletion worker ends the Front. A request's Delete records
+// no such state: it records after that end, or records the loss of the Task
+// service, whose fence ends the Front.
+func frontStopOwed(task *taskRecord, intent deleteRequestRow) bool {
+	return task.Kind == TaskInfra && !intent.TaskServiceLoss && task.State == StateStopping && !taskExitConfirmed(task) && infraDeletable(task)
 }
 
 // finishRequestedTask does what a recorded Delete still needs of a task whose
