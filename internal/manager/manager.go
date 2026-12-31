@@ -139,7 +139,10 @@ type taskRecord struct {
 	UpdatedAt             time.Time
 
 	backend hostpool.Backend
-	changed chan struct{}
+	// frontGranted: a Pod's word has named the task (front_publish.go); in
+	// memory only.
+	frontGranted bool
+	changed      chan struct{}
 	// untold: an AbortCreate came for the task, so the container runtime is
 	// told nothing of its exit (tellExitLocked).
 	untold bool
@@ -282,7 +285,8 @@ type Manager struct {
 	nodeLimits     nodeLimitsReading
 
 	socketFiles            fsguard.Operations
-	mu                     sync.Mutex
+	mu                     managerMutex
+	front                  frontPublication
 	rssMu                  sync.Mutex
 	rssClosing             bool
 	rssWG                  sync.WaitGroup
@@ -375,11 +379,14 @@ type Manager struct {
 	hostExit                hostRetireLock
 	taskServiceLossAttempts map[string]*sandboxLossAttempt
 	// endedFronts holds, by sandbox ID, every Front of the sandbox whose run
-	// was reported to have ended: each is added in the hold that asks its tasks
-	// to end and never replaced, so that a Create that resolved one of them
-	// before is refused in its binding hold, whatever order the ends were
-	// reported in. A later Front of the sandbox is another identity. The set
-	// goes with the retired sandbox, once no report can come. Under mu.
+	// is about to return (OnFrontEnding) or was reported to have ended
+	// (OnFrontFailure). One is never taken out or replaced, so that a Create
+	// that resolved it before is refused in its binding hold, whatever order the
+	// ends were reported in, and no request of its Pod goes to a task bound to it
+	// (frontTaskLocked). A later Front of the sandbox is another identity. The
+	// set goes in the retirement's last step, after the reports of the Fronts'
+	// ends have been drained (forgetRetirementFronts), so none adds to it again.
+	// Under mu.
 	endedFronts map[string]map[FrontIdentity]bool
 }
 
@@ -486,6 +493,9 @@ func NewManagerWithStartupContext(parent context.Context, config Config, depende
 	if m.exits == nil {
 		m.exits = criruntime.NoExitNotices{}
 	}
+	if dependencies.Egress != nil {
+		m.mu.publish = m.publishFrontLocked
+	}
 	startupSucceeded := false
 	defer func() {
 		if !startupSucceeded {
@@ -501,8 +511,8 @@ func NewManagerWithStartupContext(parent context.Context, config Config, depende
 	if err := checkStartup("after supervisor check"); err != nil {
 		return nil, err
 	}
-	if err := dependencies.Sandboxes.SetFailureHandler(m.OnFrontFailure); err != nil {
-		return nil, fmt.Errorf("register front failure handler: %w", err)
+	if err := dependencies.Sandboxes.SetHandlers(m.OnFrontFailure, m.OnFrontEnding); err != nil {
+		return nil, fmt.Errorf("register front handlers: %w", err)
 	}
 	if err := dependencies.Sandboxes.SetInvoke(m.DirectFrontInvoke); err != nil {
 		return nil, fmt.Errorf("register front invoke: %w", err)
@@ -769,24 +779,32 @@ func (m *Manager) FrontInvoke(ctx context.Context, sandboxID, requestID, inputJS
 	entry := min(time.Now().Add(frontEntryBudget).UnixMilli(), deadlineUnixMS(ctx))
 	request := InvokeRequest{RequestID: requestID, InputJSON: inputJSON, DeadlineUnixMS: entry}
 	return m.invoke(ctx, request, func() (*taskRecord, error) {
-		if !m.ready || m.poisoned {
-			return nil, ErrManagerNotReady
-		}
-		var found *taskRecord
-		for _, task := range m.sandboxTasks[sandboxID] {
-			if task.Kind != TaskApp || task.Finalized || !startPublished(task) || task.settle != settleLive {
-				continue
-			}
-			if found != nil {
-				return nil, fmt.Errorf("%w: more than one running app container in the Pod", ErrFailedPrecondition)
-			}
-			found = task
-		}
-		if found == nil {
-			return nil, fmt.Errorf("%w: no running app container in the Pod", ErrFailedPrecondition)
-		}
-		return found, nil
+		return m.frontTaskLocked(sandboxID)
 	})
+}
+
+// frontTaskLocked is the task a Pod's request goes to: the sandbox's one app task whose Start
+// published, that is live and whose Front has not ended. FrontInvoke and the publication of a
+// Pod's word ask it.
+func (m *Manager) frontTaskLocked(sandboxID string) (*taskRecord, error) {
+	if !m.ready || m.poisoned {
+		return nil, ErrManagerNotReady
+	}
+	var found *taskRecord
+	for _, task := range m.sandboxTasks[sandboxID] {
+		if task.Kind != TaskApp || task.Finalized || !startPublished(task) || task.settle != settleLive ||
+			m.endedFronts[sandboxID][task.Front] {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("%w: more than one running app container in the Pod", ErrFailedPrecondition)
+		}
+		found = task
+	}
+	if found == nil {
+		return nil, fmt.Errorf("%w: no running app container in the Pod", ErrFailedPrecondition)
+	}
+	return found, nil
 }
 
 // invoke runs one call on the task resolve returns; resolve runs under m.mu,
@@ -1859,6 +1877,43 @@ func (m *Manager) ConfirmExit(ctx context.Context, key hostproto.TaskKey, proof 
 	return m.confirmInfraExit(key, proof)
 }
 
+// OnFrontEnding is called by a Front's run as it ends, stopped or not, with its
+// listener and connections still open. It asks no end of any task and proves
+// none: the report of the end comes for that (OnFrontFailure). The run returns
+// once the channel returned, unless nil, is closed: no Host has the Front's
+// socket then.
+func (m *Manager) OnFrontEnding(identity FrontIdentity) <-chan struct{} {
+	m.mu.Lock()
+	m.endFrontLocked(identity)
+	m.mu.Unlock()
+	// After the words are taken: the socket is taken back from its Host next.
+	if m.deps.Egress == nil {
+		return nil
+	}
+	return m.deps.Egress.FrontEnding(identity.SubjectID, identity.RunID)
+}
+
+// endFrontLocked records that identity's run has ended or is about to, and
+// takes the words of the app tasks bound to it. From this hold on no request of
+// the Pod goes to a task bound to it, neither in a call the Manager writes nor
+// by a word a Host reads, whatever changes of the task are recorded later
+// (frontTaskLocked). A Create that resolved the Front but has not bound it yet
+// is refused in its binding hold.
+func (m *Manager) endFrontLocked(identity FrontIdentity) {
+	if m.endedFronts == nil {
+		m.endedFronts = make(map[string]map[FrontIdentity]bool)
+	}
+	if m.endedFronts[identity.SubjectID] == nil {
+		m.endedFronts[identity.SubjectID] = make(map[FrontIdentity]bool)
+	}
+	m.endedFronts[identity.SubjectID][identity] = true
+	for _, task := range m.sandboxTasks[identity.SubjectID] {
+		if task.Kind == TaskApp && task.Front == identity {
+			m.revokeFrontLocked(task)
+		}
+	}
+}
+
 // OnFrontFailure takes the report that a Front has ended, whether it was asked to
 // or not.
 func (m *Manager) OnFrontFailure(ctx context.Context, identity FrontIdentity) error {
@@ -1867,15 +1922,9 @@ func (m *Manager) OnFrontFailure(ctx context.Context, identity FrontIdentity) er
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// A Create that resolved this Front but has not bound it yet is not
-	// among the tasks below: its binding hold reads this and refuses it.
-	if m.endedFronts == nil {
-		m.endedFronts = make(map[string]map[FrontIdentity]bool)
-	}
-	if m.endedFronts[identity.SubjectID] == nil {
-		m.endedFronts[identity.SubjectID] = make(map[FrontIdentity]bool)
-	}
-	m.endedFronts[identity.SubjectID][identity] = true
+	// Ahead of the ends asked below: no Host admits a request of any of the
+	// Front's tasks once the first of them is recorded.
+	m.endFrontLocked(identity)
 	// Only the unsettled app tasks bound to this Front and to a Host: not
 	// finalized and with no confirmed exit. A settled task's binding is
 	// history; the Host it names may serve other sandboxes. An open app (no
@@ -2079,6 +2128,7 @@ func (m *Manager) taskChangedLocked(task *taskRecord) {
 func (m *Manager) taskChangedWithInvokeDispositionLocked(task *taskRecord, disposition *invokeDisposition) {
 	task.UpdatedAt = time.Now().UTC()
 	m.logTaskChangeLocked(task, taskRowFrom(task), disposition)
+	m.markFrontLocked(task.SandboxID)
 	if task.Kind == TaskApp && taskSettled(task) {
 		m.reopenSettledGroupsLocked()
 		m.settleEndedFrontInfraLocked(task.SandboxID)
@@ -2104,6 +2154,8 @@ func taskRowFrom(task *taskRecord) taskRow {
 }
 
 func (m *Manager) setStopIntentLocked(task *taskRecord, signal uint32) {
+	// Before the stop is recorded: no request sent from then on is admitted.
+	m.revokeFrontLocked(task)
 	m.setTaskLifecycleLocked(task, StateStopping, task.Finalized)
 	task.StopSignal = signal
 	if signal == uint32(syscall.SIGTERM) {
@@ -2176,10 +2228,13 @@ func (m *Manager) finishCreateLocked(task *taskRecord, err error) {
 // The first call records why (manager.admission_closed): reason and err say
 // what was wrong, stage where it was found.
 func (m *Manager) poisonLocked(reason, stage string, err error) {
-	if !m.poisoned {
+	first := !m.poisoned
+	m.poisoned = true
+	// Every Host's requests of its own, at once, before the record says admission is closed.
+	m.front.hosts.banAll()
+	if first {
 		m.logAdmissionClosedLocked(reason, stage, err)
 	}
-	m.poisoned = true
 	m.wakeAwaitedLocked(nil)
 }
 
@@ -2520,6 +2575,7 @@ func (m *Manager) signalTaskLocked(task *taskRecord) {
 		close(task.changed)
 	}
 	task.changed = make(chan struct{})
+	m.markFrontLocked(task.SandboxID)
 	if lifetime := m.sandboxLifetimes[task.SandboxID]; lifetime != nil {
 		m.signalSandboxLocked(lifetime)
 	}

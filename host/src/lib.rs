@@ -7,6 +7,7 @@ mod host_runtime;
 mod json;
 mod log_queue;
 mod module;
+mod net;
 mod reason;
 mod types;
 pub mod wire;

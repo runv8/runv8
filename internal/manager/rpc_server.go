@@ -324,9 +324,6 @@ func (s *IPCServer) Stop() error {
 	s.stopMu.Unlock()
 	s.stopOnce.Do(func() {
 		defer close(stopDone)
-		r := diag.New(diag.LevelInfo, diag.EventManagerStopBegin)
-		r.Op, r.Result = "stop", diag.ResultOK
-		s.manager.emit(nil, r)
 		s.stopMu.Lock()
 		s.closed = true
 		if s.serveStarted {
@@ -339,6 +336,11 @@ func (s *IPCServer) Stop() error {
 			// to its owner's cleanup.
 			s.manager.BeginClose()
 		}
+		// Recorded once that is done: a request sent after the record is admitted by no Host
+		// and by no FrontInvoke.
+		r := diag.New(diag.LevelInfo, diag.EventManagerStopBegin)
+		r.Op, r.Result = "stop", diag.ResultOK
+		s.manager.emit(nil, r)
 		if s.cancel != nil {
 			s.cancel()
 		}

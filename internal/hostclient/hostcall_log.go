@@ -24,8 +24,9 @@ type HostCallLog struct {
 	Correlate func(ctx context.Context, r *diag.Record)
 }
 
+// A Check is no task's call and has no record.
 func (l HostCallLog) logged(method hostproto.Method) bool {
-	return l.Writer.Debug() && method.Valid()
+	return l.Writer.Debug() && method.Valid() && method != hostproto.MethodCheck
 }
 
 func (l HostCallLog) record(ctx context.Context, event string, method hostproto.Method, key hostproto.TaskKey, requestID string) diag.Record {
@@ -63,6 +64,8 @@ func (l HostCallLog) done(ctx context.Context, method hostproto.Method, key host
 		r.Result = diag.ResultExpired
 	case errors.Is(err, context.Canceled):
 		r.Result = diag.ResultUnknown
+	case errors.Is(err, ErrHostRefused):
+		r.Result = diag.ResultRefused
 	default:
 		r.Result = diag.ResultLost
 	}

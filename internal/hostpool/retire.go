@@ -27,17 +27,20 @@ type CallGate struct {
 	// failed is the client's TransportFailure, set once when the backend is
 	// made.
 	failed <-chan struct{}
+	// closing, set once when the backend is made, is called as the gate closes, before it
+	// does: it bans the words the Host reads.
+	closing func()
 }
 
-// ErrHostRefused is a call the gate refused before any frame was written:
-// the incarnation is ending, or its transport has failed. It is not a
-// failed stream of this call (StreamFailed answers false); the caller reads
-// the incarnation's record to know whether it is evidence.
 // ErrNotSent marks a call whose request the client never wrote: the Host saw
 // nothing of it.
 var ErrNotSent = hostclient.ErrNotSent
 
-var ErrHostRefused = errors.New("host call refused: the Host incarnation is ending or its transport failed")
+// ErrHostRefused is a call refused before any frame was written, by the gate
+// or by a banned client: the incarnation is ending, or its transport has
+// failed. It is not a failed stream of this call (StreamFailed answers false);
+// the caller reads the incarnation's record to know whether it is evidence.
+var ErrHostRefused = hostclient.ErrHostRefused
 
 // The client's transport errors a call's result can carry, for the records
 // that name them by class.
@@ -89,6 +92,9 @@ func (g *CallGate) leave() {
 
 // Close refuses every call from now on.
 func (g *CallGate) Close() {
+	if g.closing != nil {
+		g.closing()
+	}
 	g.mu.Lock()
 	g.closed = true
 	g.mu.Unlock()

@@ -2,8 +2,10 @@ package hostpool
 
 import (
 	"context"
+	"os"
 	"time"
 
+	"github.com/runv8/runv8/internal/grant"
 	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/logbuf"
 	"github.com/runv8/runv8/internal/supervisor"
@@ -23,6 +25,17 @@ type Backend interface {
 	// Invoke's hostproto.BuildInvoke): nothing of it is built or checked
 	// again, so it costs its caller no more than queuing it.
 	CallBuilt(ctx context.Context, request *hostproto.BuiltRequest, apply CallApplier)
+	// OpenRoad makes the road, the socket between this Host and the Manager, and
+	// passes the Host's end ahead of what is called after. It returns the
+	// Manager's end once, then nil, and never waits.
+	OpenRoad() (*os.File, error)
+	// RoadLost fails the Host's client, as a lost connection does.
+	RoadLost(cause error)
+	// Grants is the table of words the Host reads to run the requests it accepted itself. The
+	// backend bans it as its gate closes and as a stream of its client fails.
+	Grants() (*grant.Table, error)
+	// Banned is closed once the words are taken back for good.
+	Banned() <-chan struct{}
 	Close() error
 	WorkerCount() uint16
 	TransportFailure() <-chan struct{}

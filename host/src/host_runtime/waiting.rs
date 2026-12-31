@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use super::answer_room::{AnswerRoom, TaskRoom};
+use super::room::{Room, TaskRoom};
 use super::{
-    Host, HostError, QueuedInvoke, ResponseWake, SharedDestroyLane, SharedInvokeQueue,
+    CallerWake, Host, HostError, QueuedInvoke, SharedDestroyLane, SharedInvokeQueue,
     SharedRegistry, SharedTerminalReceipts, TaskPhase, WorkerReply, active_timeout_publication,
     emit_console_logs, host_error_from_engine, internal_worker_error, record_worker_terminal_acks,
     reserve_if_over, worker_unavailable,
@@ -41,7 +41,7 @@ pub(super) struct WorkerShared {
     pub(super) destroy_lane: SharedDestroyLane,
     pub(super) log_sink: Arc<LogQueue>,
     /// The room for answers not yet written, one for all workers.
-    pub(super) answer_room: Arc<AnswerRoom>,
+    pub(super) answer_room: Arc<Room>,
     /// The Host, to schedule the next call. Weak: the Host holds this worker's sender, and a
     /// worker that held the Host would never see its channel close.
     pub(super) host: Arc<OnceLock<Weak<Host>>>,
@@ -72,7 +72,7 @@ impl Waiting {
         self.work
             .wake
             .as_ref()
-            .is_some_and(ResponseWake::reader_ended)
+            .is_some_and(CallerWake::reader_ended)
     }
 
     fn overdue(&self, now: Instant) -> bool {
@@ -360,7 +360,7 @@ pub(super) fn end_turn(
             // the one on its way to this worker too, never enter, and no more are accepted.
             if gone && timer.is_some() {
                 entry.phase = TaskPhase::Terminated;
-                let (cancelled, freed) = queue.cancel_not_entered(key);
+                let (cancelled, freed) = queue.cancel_not_entered(key, |_| true);
                 Host::fail_queued_invokes(
                     cancelled
                         .into_iter()
@@ -460,6 +460,9 @@ fn end_unanswered(
     why: Unanswered,
 ) -> (QueuedInvoke, WorkerReply) {
     worker.forget_waiting(key, call.number);
+    if why == Unanswered::ConnectionClosed {
+        call.work.gate.let_go_for_leaving();
+    }
     if why == Unanswered::TooLong {
         worker.log_failure(key, reason::started("fetch failed", WAIT_EXCEEDED));
     }
@@ -565,6 +568,8 @@ pub(super) fn run_due_timer(
             call.next = None;
             return true;
         };
+        // A caller the Host accepted does not leave between this look and the entry.
+        let _stays = call.work.wake.as_ref().and_then(CallerWake::stays);
         // Here and nowhere earlier: a call that has only to be answered runs nothing more,
         // and the worker answers it in its next round.
         if call.overdue(Instant::now()) {

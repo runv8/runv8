@@ -206,9 +206,10 @@ const (
 	// A run of an in-process role (TaskService or Front) started or ended.
 	EventRoleStarted = "role.started"
 	EventRoleEnded   = "role.ended"
-	// A Front could not accept a connection for want of a file descriptor. It
-	// goes on trying. At most once a minute for each Front; count is the
-	// failures since the Front's previous record.
+	// A Front, or the Host that accepts for it, could not accept a connection
+	// for want of a file descriptor. It goes on trying. At most once a minute
+	// for each; count is the failures since its previous record. A Host also
+	// writes it, with reason serve_failed, for a failure that ends the socket.
 	EventFrontAcceptFailed = "front.accept_failed"
 
 	// A limit the node sets on an ancestor of Pod slices, read once: modules

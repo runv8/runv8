@@ -25,6 +25,7 @@ func (m *Manager) retainTaskLocked(task *taskRecord) {
 		m.sandboxTasks[task.SandboxID] = make(map[hostproto.TaskKey]*taskRecord)
 	}
 	m.sandboxTasks[task.SandboxID][task.Key] = task
+	m.markFrontLocked(task.SandboxID)
 }
 
 func (m *Manager) removeTaskLocked(key hostproto.TaskKey) {
@@ -32,6 +33,7 @@ func (m *Manager) removeTaskLocked(key hostproto.TaskKey) {
 	if task == nil {
 		return
 	}
+	m.markFrontLocked(task.SandboxID)
 	delete(m.tasks, key)
 	delete(m.sandboxTasks[task.SandboxID], key)
 	if len(m.sandboxTasks[task.SandboxID]) == 0 {
@@ -60,6 +62,7 @@ func (m *Manager) setTaskLifecycleLocked(task *taskRecord, state State, finalize
 		}
 	}
 	task.State, task.Finalized = state, finalized
+	m.markFrontLocked(task.SandboxID)
 	if task.Kind == TaskInfra && (state == StateDeleted || finalized) {
 		m.noteInfraGoneLocked(task.SandboxID, task.SandboxIncarnation)
 	}

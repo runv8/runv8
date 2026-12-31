@@ -42,11 +42,15 @@ const (
 	MethodEnd        Method = "End"
 	MethodForget     Method = "Forget"
 	MethodStats      Method = "Stats"
+	// MethodCheck asks the Host's net thread whether a call the Host accepted
+	// itself is overdue. It names no task: its request carries the empty
+	// TaskKey.
+	MethodCheck Method = "Check"
 )
 
 func (m Method) Valid() bool {
 	switch m {
-	case MethodPrepare, MethodInitialize, MethodInvoke, MethodEnd, MethodForget, MethodStats:
+	case MethodPrepare, MethodInitialize, MethodInvoke, MethodEnd, MethodForget, MethodStats, MethodCheck:
 		return true
 	default:
 		return false
@@ -159,6 +163,17 @@ const (
 	// EndEnded: the task has ended, and Receipt is its receipt.
 	EndEnded EndState = "ended"
 )
+
+// CheckPayload says how long past its entry deadline a call the Host accepted
+// itself may be owed its worker's reply.
+type CheckPayload struct {
+	AnswerGraceMS uint64 `json:"answer_grace_ms"`
+}
+
+// CheckResult says whether such a call is overdue.
+type CheckResult struct {
+	Overdue bool `json:"overdue"`
+}
 
 type EndResult struct {
 	State   EndState    `json:"state"`
@@ -290,7 +305,7 @@ func NewRequest(method Method, key TaskKey, payload any) (Request, error) {
 	if !method.Valid() {
 		return Request{}, ErrUnknownMethod
 	}
-	if err := key.Validate(); err != nil {
+	if err := validateTaskNamed(method, key); err != nil {
 		return Request{}, err
 	}
 	if method == MethodPrepare {
@@ -329,13 +344,25 @@ func ValidateRequest(req Request) error {
 	if !req.Method.Valid() {
 		return ErrUnknownMethod
 	}
-	if err := req.TaskKey.Validate(); err != nil {
+	if err := validateTaskNamed(req.Method, req.TaskKey); err != nil {
 		return err
 	}
 	if err := ValidatePayload(req.Method, req.Payload); err != nil {
 		return err
 	}
 	return validateRequestKey(req.Method, req.TaskKey, req.Payload)
+}
+
+// validateTaskNamed checks that a request names its task: every method does but
+// Check, which names none.
+func validateTaskNamed(method Method, key TaskKey) error {
+	if method != MethodCheck {
+		return key.Validate()
+	}
+	if key != (TaskKey{}) {
+		return fmt.Errorf("%w: a Check names no task", ErrInvalidRequest)
+	}
+	return nil
 }
 
 func MarshalRequest(req Request) ([]byte, error) {
@@ -402,6 +429,10 @@ var methodErrorCodes = map[Method][]string{
 
 // ErrorCodeOf reports whether method can answer the error code.
 func ErrorCodeOf(method Method, code string) bool {
+	// A Check is answered with its result or not at all.
+	if method == MethodCheck {
+		return false
+	}
 	if slices.Contains(commonErrorCodes, code) {
 		return true
 	}
@@ -471,6 +502,9 @@ func ValidatePayload(method Method, raw json.RawMessage) error {
 		return err
 	case MethodStats:
 		_, err := decodePayload[EmptyPayload](raw)
+		return err
+	case MethodCheck:
+		_, err := decodePayload[CheckPayload](raw, "answer_grace_ms")
 		return err
 	default:
 		return ErrUnknownMethod
@@ -605,6 +639,8 @@ func DecodeResult(method Method, raw json.RawMessage) (any, error) {
 		return result, nil
 	case MethodStats:
 		return decodePayload[StatsResult](raw, "heap_used_bytes", "heap_limit_bytes", "external_bytes", "cpu_ns")
+	case MethodCheck:
+		return decodePayload[CheckResult](raw, "overdue")
 	default:
 		return nil, ErrUnknownMethod
 	}

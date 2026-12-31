@@ -27,6 +27,7 @@ import (
 	"github.com/runv8/runv8/internal/bundle"
 	"github.com/runv8/runv8/internal/dedicatedjournal"
 	"github.com/runv8/runv8/internal/diaglog"
+	"github.com/runv8/runv8/internal/egress"
 	"github.com/runv8/runv8/internal/hostpool"
 	"github.com/runv8/runv8/internal/launchsvc"
 	"github.com/runv8/runv8/internal/manager"
@@ -488,6 +489,12 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 			stdioRoots: options.stdioRoots, rootfsRoots: options.rootfsRoots, publicationRoot: placementRoot, gatewayLeases: leases,
 		},
 	}
+	managerDependencies.Egress = egress.New(egress.Config{
+		Front: func(sandboxID, runID string) (egress.FrontSocket, bool) {
+			socket := sandboxes.FrontSocket(sandboxID, runID)
+			return socket, socket != nil
+		},
+	})
 	if leases != nil {
 		managerConfig.TaskServiceRuntimeDir = placementRoot
 		managerDependencies.GatewayAssignments = leases

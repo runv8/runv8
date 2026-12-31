@@ -121,6 +121,8 @@ func (m *Manager) finishSandboxRetirementWithPrune(ctx context.Context, row sand
 	m.dynamicGroups.Delete(row.SandboxID)
 	m.imageSandboxes.Delete(row.SandboxID)
 	delete(m.sandboxGroups, row.SandboxID)
+	// forgetRetirementFronts drained the reports of the Fronts' ends.
+	delete(m.endedFronts, row.SandboxID)
 	delete(m.sandboxRetirements, row.SandboxID)
 	m.logSandboxRetiredLocked(row)
 	m.dropUnnamedHostLivesLocked()

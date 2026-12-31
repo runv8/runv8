@@ -5,10 +5,12 @@ import (
 	"github.com/runv8/runv8/internal/criruntime"
 	"github.com/runv8/runv8/internal/diaglog"
 	"github.com/runv8/runv8/internal/fsguard"
+	"github.com/runv8/runv8/internal/grant"
 	"github.com/runv8/runv8/internal/podcgroup"
 	"github.com/runv8/runv8/internal/rolerun"
 
 	"context"
+	"os"
 	"time"
 
 	"encoding/json"
@@ -192,7 +194,10 @@ type HostPool interface {
 }
 
 type SandboxResolver interface {
-	SetFailureHandler(func(context.Context, FrontIdentity) error) error
+	// SetHandlers installs what is called of the Fronts: failed once a Front
+	// has ended (OnFrontFailure), and ending by a Front's run as it ends
+	// (OnFrontEnding).
+	SetHandlers(failed func(context.Context, FrontIdentity) error, ending func(FrontIdentity) <-chan struct{}) error
 	// SetInvoke installs the call that answers the Fronts' requests
 	// (DirectFrontInvoke).
 	SetInvoke(func(ctx context.Context, sandboxID, requestID, inputJSON string) (output json.RawMessage, code, message string)) error
@@ -283,7 +288,33 @@ type PodCgroupController interface {
 	KeepCpuset(ctx context.Context, cgroupsPath, parent string) (string, error)
 }
 
+// Egress passes a Pod's listening socket to the Host that then accepts on it. No method waits.
+type Egress interface {
+	// Front says which app of the sandbox's Pod, on which Host, the socket of the sandbox's
+	// Front is for: the one a Host has prepared or runs, with the Front's run, the Host's spawn
+	// ID and the word of the Host's table that names the app's tasks. A nil Host says there is
+	// no such app.
+	Front(sandboxID, runID, spawnID string, key hostproto.TaskKey, host RoadOpener, slot int)
+	// HostExited is the proof that a Host has exited.
+	HostExited(spawnID string)
+	// FrontEnding is the end of the Front of that run, told before its listener closes. The
+	// channel it returns is closed once no Host has its socket; a nil one says that none has.
+	FrontEnding(sandboxID, runID string) <-chan struct{}
+}
+
+// RoadOpener is a Host's client, which makes its road once, fails with it, and has the table of
+// words the Host reads.
+type RoadOpener = interface {
+	OpenRoad() (*os.File, error)
+	RoadLost(cause error)
+	Grants() (*grant.Table, error)
+	Banned() <-chan struct{}
+}
+
 type Dependencies struct {
+	// Egress has the roads to the Hosts, by which the Pods' sockets go.
+	// Nil: the Fronts accept every request themselves.
+	Egress     Egress
 	Hosts      HostPool
 	Sandboxes  SandboxResolver
 	Supervisor ProcessSupervisor

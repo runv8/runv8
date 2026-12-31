@@ -753,7 +753,10 @@ func (c *createCall) placeApp() (bool, error) {
 		m.unlockRPC()
 		return true, c.settleCreateFailure(closed, false)
 	}
-	startup, hostIdentity, backend, hostErr := m.joinHostStartupLocked(createCtx, group, hostpool.GroupHost{SingleSandbox: group == task.SandboxID, Pod: dedicatedPod})
+	// The heap of this task is all that is known of as the Host starts.
+	groupHost := hostpool.GroupHost{SingleSandbox: group == task.SandboxID, Pod: dedicatedPod,
+		RoomBytes: hostRooms(dedicatedPod, request.HeapBytes, m.cfg.Limits.CommonHostCostBytes)}
+	startup, hostIdentity, backend, hostErr := m.joinHostStartupLocked(createCtx, group, groupHost)
 	m.unlockRPC()
 	if startup != nil {
 		hostIdentity, backend, hostErr = m.awaitHostStartup(createCtx, group, startup)
@@ -871,9 +874,9 @@ func (c *createCall) placeApp() (bool, error) {
 		m.unlockRPC()
 		return true, c.settleCreateFailure(closed, false)
 	}
-	// A Front that ended after it was resolved is not bound: the report of its
-	// end asked the sandbox's bound tasks to end in the hold that recorded it,
-	// and this task is refused in its own binding hold.
+	// A Front that ended, or is ending, after it was resolved is not bound: the
+	// hold that recorded it (endFrontLocked) reached only the tasks bound by
+	// then, and this task is refused in its own binding hold.
 	if m.endedFronts[owner.sandbox][front] {
 		m.unlockRPC()
 		return true, c.settleCreateFailure(errFrontLost, false)

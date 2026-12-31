@@ -32,8 +32,8 @@ var (
 	ErrFrontNotFound         = errors.New("front mapping not found")
 	ErrFrontFenced           = errors.New("front mapping is fenced")
 	ErrFrontUncertain        = errors.New("front lifecycle is uncertain")
-	ErrFailureHandlerUnset   = errors.New("front failure handler is not installed")
-	ErrFailureHandlerSet     = errors.New("front failure handler is already installed")
+	ErrHandlersUnset         = errors.New("front handlers are not installed")
+	ErrHandlersSet           = errors.New("front handlers are already installed")
 	ErrRegistryStopping      = errors.New("front registry is stopping")
 	ErrInvokeUnset           = errors.New("front invoke is not installed")
 	ErrInvokeSet             = errors.New("front invoke is already installed")
@@ -90,6 +90,12 @@ func (e *PendingEnsureError) OnFrontCompletion(callback func(FrontIdentity, erro
 // caller of the Stop may have left before the end.
 type OnFrontFailure func(context.Context, FrontIdentity) error
 
+// OnFrontEnding is called by a sandbox's Front run as it ends, stopped or not,
+// while its listener and connections are still open. The run returns only once
+// the channel it returns, unless nil, is closed; whoever stops the run waits for
+// that.
+type OnFrontEnding func(FrontIdentity) <-chan struct{}
+
 type Registry struct {
 	config        RegistryConfig
 	runs          *rolerun.Runner
@@ -104,6 +110,7 @@ type Registry struct {
 	closing        bool
 	failureHandler OnFrontFailure
 	handlerSet     bool
+	endingHandler  OnFrontEnding
 	pendingEnsure  map[string]*ensureOperation
 	observers      map[string]*registryObserver
 	blockedSpawns  map[string]blockedSpawn
@@ -112,6 +119,8 @@ type Registry struct {
 	// sandbox's lock.
 	fronts  map[string]frontRecord
 	retired map[string]frontRetiredRecord
+	// listeners maps each sandbox whose Front serves to its listener, under mu.
+	listeners map[string]net.Listener
 
 	// sandboxLocks is one writer lock per sandbox ID, outside mu.
 	sandboxLocks keylock.Set
@@ -174,20 +183,52 @@ func NewRegistry(config RegistryConfig, dependencies RegistryDependencies) (*Reg
 		blockedSpawns: make(map[string]blockedSpawn),
 		fronts:        make(map[string]frontRecord),
 		retired:       make(map[string]frontRetiredRecord),
+		listeners:     make(map[string]net.Listener),
 	}, nil
 }
 
-func (r *Registry) SetFailureHandler(handler func(context.Context, FrontIdentity) error) error {
-	if handler == nil {
-		return ErrFailureHandlerUnset
-	}
+func (r *Registry) listening(sandboxID string, listener net.Listener) func() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.handlerSet {
-		return ErrFailureHandlerSet
+	r.listeners[sandboxID] = listener
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.listeners[sandboxID] == listener {
+			delete(r.listeners, sandboxID)
+		}
 	}
-	r.failureHandler = OnFrontFailure(handler)
-	r.handlerSet = true
+}
+
+// FrontSocket is the socket the sandbox's Front of that run listens on, nil when it serves none.
+func (r *Registry) FrontSocket(sandboxID, runID string) *Socket {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	socket, _ := r.listeners[sandboxID].(*Socket)
+	if socket == nil || socket.run != runID {
+		return nil
+	}
+	return socket
+}
+
+// SetHandlers installs, once and before the first Ensure, what is called of
+// the Fronts: failed once a Front has ended, and ending by each Front's run as
+// it is about to return. The parameters are OnFrontFailure's and
+// OnFrontEnding's unnamed types, so that the Manager can declare the method
+// without this package.
+func (r *Registry) SetHandlers(failed func(context.Context, FrontIdentity) error, ending func(FrontIdentity) <-chan struct{}) error {
+	if failed == nil || ending == nil {
+		return ErrHandlersUnset
+	}
+	r.mu.Lock()
+	installed := r.handlerSet
+	if !installed {
+		r.failureHandler, r.endingHandler, r.handlerSet = OnFrontFailure(failed), ending, true
+	}
+	r.mu.Unlock()
+	if installed {
+		return ErrHandlersSet
+	}
 	return nil
 }
 
@@ -222,7 +263,7 @@ func (r *Registry) Ensure(ctx context.Context, sandboxID string, pod *podcgroup.
 	}
 	if !r.handlerSet {
 		r.mu.Unlock()
-		return FrontIdentity{}, ErrFailureHandlerUnset
+		return FrontIdentity{}, ErrHandlersUnset
 	}
 	if r.invoke == nil {
 		r.mu.Unlock()
@@ -325,7 +366,8 @@ func (r *Registry) ensureLocked(sandboxID string, pod *podcgroup.Target) (FrontI
 		startCtx, cancelStart = context.WithTimeout(r.lifetime, r.config.StartupTimeout)
 	}
 	netnsPath := frontNetNS(pod)
-	config := FrontConfig{Runner: r.runs, SandboxID: sandboxID, NetNSPath: netnsPath, Invoke: r.invoke, ListenPodHTTP: r.listenPodHTTP}
+	config := FrontConfig{Runner: r.runs, SandboxID: sandboxID, NetNSPath: netnsPath, Invoke: r.invoke, ListenPodHTTP: r.listenPodHTTP,
+		Ending: r.endingHandler, Listening: func(listener net.Listener) func() { return r.listening(sandboxID, listener) }}
 	if pod != nil {
 		config.NetNS = NetNSIdentity{Device: pod.NetworkNSDevice, Inode: pod.NetworkNSInode}
 	}
@@ -374,7 +416,7 @@ func (r *Registry) Resolve(ctx context.Context, sandboxID string) (FrontIdentity
 		return FrontIdentity{}, fmt.Errorf("%w: sandbox ID: %v", bundle.ErrInvalidIdentifier, err)
 	}
 	if !r.hasFailureHandler() {
-		return FrontIdentity{}, ErrFailureHandlerUnset
+		return FrontIdentity{}, ErrHandlersUnset
 	}
 
 	unlock := r.sandboxLocks.Lock(sandboxID)
@@ -427,7 +469,7 @@ func (r *Registry) Stop(ctx context.Context, sandboxID string) error {
 		return fmt.Errorf("%w: sandbox ID: %v", bundle.ErrInvalidIdentifier, err)
 	}
 	if !r.hasFailureHandler() {
-		return ErrFailureHandlerUnset
+		return ErrHandlersUnset
 	}
 
 	unlock := r.sandboxLocks.Lock(sandboxID)

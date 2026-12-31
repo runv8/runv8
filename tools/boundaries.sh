@@ -65,6 +65,7 @@ cmd/runv8-manager -> internal/criruntime
 cmd/runv8-manager -> internal/dedicatedjournal
 cmd/runv8-manager -> internal/diag
 cmd/runv8-manager -> internal/diaglog
+cmd/runv8-manager -> internal/egress
 cmd/runv8-manager -> internal/hostpool
 cmd/runv8-manager -> internal/keylock
 cmd/runv8-manager -> internal/launchsvc
@@ -87,15 +88,19 @@ internal/diag -> internal/api
 internal/diag -> internal/bundle
 internal/diaglog -> internal/diag
 internal/diaglog -> internal/version
+internal/egress -> internal/grant
+internal/egress -> internal/hostproto
 internal/fsguard -> internal/api
 internal/hostclient -> internal/diag
 internal/hostclient -> internal/diaglog
+internal/hostclient -> internal/grant
 internal/hostclient -> internal/hostproto
 internal/hostclient -> internal/logbuf
 internal/hostpool -> internal/api
 internal/hostpool -> internal/diag
 internal/hostpool -> internal/diaglog
 internal/hostpool -> internal/fsguard
+internal/hostpool -> internal/grant
 internal/hostpool -> internal/hostclient
 internal/hostpool -> internal/hostproto
 internal/hostpool -> internal/logbuf
@@ -111,6 +116,7 @@ internal/manager -> internal/criruntime
 internal/manager -> internal/diag
 internal/manager -> internal/diaglog
 internal/manager -> internal/fsguard
+internal/manager -> internal/grant
 internal/manager -> internal/hostpool
 internal/manager -> internal/hostproto
 internal/manager -> internal/launchsvc

@@ -319,6 +319,8 @@ func (m *Manager) BeginClose() {
 	if m == nil {
 		return
 	}
+	// No Host admits a request of its own once the close begins.
+	m.front.hosts.banAll()
 	m.closeManagerWorkers()
 	m.rssMu.Lock()
 	m.rssClosing = true

@@ -24,6 +24,10 @@ import (
 // of its own: the start's context is usually what ran out.
 const dedicatedSettleBudget = MaxStartupTimeout
 
+// hostDescriptors is the descriptor limit of a Host, the one a Host asks for
+// before it starts.
+const hostDescriptors = 524288
+
 // dedicatedStart is everything one start of a dedicated Host takes. The caller
 // has chosen the generation (Record.SpawnID is new for every attempt) and has
 // prepared the Pod's cgroup and network namespace the Record names.
@@ -379,7 +383,7 @@ func dedicatedUnitProperties(exe string, record dedicatedjournal.Record, spec de
 		return nil, ErrInvalidConfig
 	}
 	v := dbus.MakeVariant
-	return []unitProperty{
+	properties := []unitProperty{
 		{"Description", v("runv8 dedicated Host " + record.SpawnID)},
 		{"StandardInputFileDescriptor", v(dbus.UnixFD(gateEnd.Fd()))},
 		{"StandardOutput", v("journal")},
@@ -404,5 +408,8 @@ func dedicatedUnitProperties(exe string, record dedicatedjournal.Record, spec de
 		{"MemoryMax", v(spec.memory)},
 		{"MemorySwapMax", v(uint64(0))},
 		{"NetworkNamespacePath", v(record.Pod.NetworkNSPath)},
-	}, nil
+		{"LimitNOFILE", v(uint64(hostDescriptors))},
+		{"LimitNOFILESoft", v(uint64(hostDescriptors))},
+	}
+	return properties, nil
 }

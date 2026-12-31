@@ -44,9 +44,172 @@ pub(super) enum Event {
         create_seq: u64,
         request: Arc<str>,
     },
+    Pod(PodEvent),
     Dropped,
     HostSummary,
     Summary,
+}
+
+/// What the Host says of a Pod whose requests it accepts itself.
+pub(super) enum PodEvent {
+    /// An admitted request has what its app came to, `duration_us` after its admission.
+    Answered {
+        answer: Answer,
+        duration_us: u64,
+        sandbox: Arc<str>,
+        task: String,
+        create_seq: u64,
+        /// The number in the request's `req`.
+        request: u64,
+    },
+    /// The Pod's socket could not be accepted on; `count` is the failures since its last record.
+    AcceptFailed {
+        sandbox: Arc<str>,
+        /// The error of the system call, or 0.
+        code: i32,
+        count: u64,
+    },
+}
+
+/// How an admitted request ended, as its record tells it.
+#[derive(Clone, Copy)]
+pub(super) enum Answer {
+    Completed,
+    /// The app's own exception: no fault of the service.
+    Exception,
+    QueueExpired,
+    RunExpired,
+    WaitExceeded,
+    /// Refused or failed, with a code that says which.
+    Failed,
+    /// What came of it is not known.
+    Unknown,
+}
+
+impl Answer {
+    /// Of the Host's error code, or None for an output.
+    fn of(code: Option<&str>) -> Self {
+        match code {
+            None => Self::Completed,
+            Some("js_exception") => Self::Exception,
+            Some("queue_deadline_exceeded") => Self::QueueExpired,
+            Some("deadline_exceeded") => Self::RunExpired,
+            Some("invoke_wait_exceeded") => Self::WaitExceeded,
+            Some(
+                "worker_busy"
+                | "task_busy"
+                | "task_terminating"
+                | "task_not_initialized"
+                | "invalid_json"
+                | "too_large"
+                | "out_of_memory"
+                | "unsupported_async"
+                | "unsupported_import",
+            ) => Self::Failed,
+            Some(_) => Self::Unknown,
+        }
+    }
+
+    fn level(self) -> Level {
+        match self {
+            Self::Completed | Self::Exception => Level::Debug,
+            Self::QueueExpired
+            | Self::RunExpired
+            | Self::WaitExceeded
+            | Self::Failed
+            | Self::Unknown => Level::Warn,
+        }
+    }
+}
+
+impl PodEvent {
+    fn identity(&self) -> (Level, &'static str) {
+        match self {
+            Self::Answered { answer, .. } => (
+                answer.level(),
+                match answer {
+                    Answer::QueueExpired | Answer::RunExpired | Answer::WaitExceeded => {
+                        "deadline.expired"
+                    }
+                    _ => "task.phase",
+                },
+            ),
+            Self::AcceptFailed { .. } => (Level::Warn, "front.accept_failed"),
+        }
+    }
+
+    fn append(self, line: &mut String) {
+        match self {
+            Self::Answered {
+                answer,
+                duration_us,
+                sandbox,
+                task,
+                create_seq,
+                request,
+            } => {
+                let (outcome, scope, fields) = match answer {
+                    Answer::Completed => ("", "", r#","phase":"invoke_completed""#),
+                    Answer::Exception => ("", "", r#","phase":"invoke_nonterminal_error""#),
+                    Answer::QueueExpired => (
+                        r#","result":"expired","reason":"INVOKE_QUEUE_DEADLINE_EXCEEDED""#,
+                        r#","scope":"task","next":"none""#,
+                        r#","method":"Invoke","stage":"queue""#,
+                    ),
+                    Answer::RunExpired => (
+                        r#","result":"expired","reason":"INVOKE_DEADLINE_EXCEEDED""#,
+                        r#","scope":"task","next":"none""#,
+                        r#","method":"Invoke","stage":"execution""#,
+                    ),
+                    Answer::WaitExceeded => (
+                        r#","result":"expired","reason":"INVOKE_WAIT_EXCEEDED""#,
+                        r#","scope":"task","next":"none""#,
+                        r#","method":"Invoke","stage":"wait""#,
+                    ),
+                    Answer::Failed => (
+                        "",
+                        r#","scope":"task","next":"none""#,
+                        r#","phase":"invoke_nonterminal_error""#,
+                    ),
+                    Answer::Unknown => (
+                        "",
+                        r#","scope":"task","next":"unknown_outcome""#,
+                        r#","phase":"invoke_unknown""#,
+                    ),
+                };
+                let task = serde_json::to_string(&task).unwrap();
+                let sandbox = serde_json::to_string(&*sandbox).unwrap();
+                write!(
+                    line,
+                    r#","op":"Invoke"{outcome}{scope},"dur_us":{duration_us},"task":{task},"create_seq":{create_seq},"sandbox":{sandbox},"req":"front-{request}"{fields}"#
+                )
+                .unwrap();
+            }
+            Self::AcceptFailed {
+                sandbox,
+                code,
+                count,
+            } => {
+                // For want of a descriptor the socket is tried again; any other failure that is
+                // recorded ends it.
+                let (reason, next, class) = if matches!(code, libc::EMFILE | libc::ENFILE) {
+                    ("resource_exhausted", "retry", "resource_exhausted")
+                } else {
+                    ("serve_failed", "none", "syscall")
+                };
+                let sandbox = serde_json::to_string(&*sandbox).unwrap();
+                write!(
+                    line,
+                    r#","result":"failed","reason":"{reason}","scope":"sandbox","next":"{next}","sandbox":{sandbox},"count":{count},"class":"{class}""#
+                )
+                .unwrap();
+                if code != 0 {
+                    write!(line, r#","errno":"{}""#, diag_exit::errno_name(code)).unwrap();
+                }
+                line.push_str(r#","role":"front""#);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -63,6 +226,10 @@ pub(super) struct HostCounters {
     killed: AtomicU64,
     isolates_live: AtomicU64,
     stats_answers: AtomicU64,
+    /// What the connections that wait for the other side weigh now, and how many were closed
+    /// to keep that within its room.
+    waiting_bytes: AtomicU64,
+    waiting_closed: AtomicU64,
     /// Set once the Host serves: from then on host.summary is reported.
     serving: AtomicBool,
 }
@@ -80,9 +247,17 @@ impl HostCounters {
         }
     }
 
+    pub(super) fn waiting(&self, bytes: usize) {
+        self.waiting_bytes.store(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn closed_to_make_room(&self) {
+        self.waiting_closed.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn record_invoke(&self, event: InvokeEvent) {
         let counter = match event {
-            InvokeEvent::QueueFull(_) => &self.invoke_rejected,
+            InvokeEvent::QueueFull(_) | InvokeEvent::NoRoom => &self.invoke_rejected,
             InvokeEvent::Completed { class, .. } => match class {
                 CompletedInvoke::Ok => &self.completed,
                 CompletedInvoke::Exception | CompletedInvoke::InvalidJson => &self.exception,
@@ -118,6 +293,11 @@ impl HostCounters {
             ("killed", self.killed.load(Ordering::Relaxed)),
             ("isolates_live", self.isolates_live.load(Ordering::Relaxed)),
             ("stats_answers", self.stats_answers.load(Ordering::Relaxed)),
+            ("waiting_bytes", self.waiting_bytes.load(Ordering::Relaxed)),
+            (
+                "waiting_closed",
+                self.waiting_closed.load(Ordering::Relaxed),
+            ),
             ("dropped_rate", dropped.rate),
             ("dropped_queue", dropped.queue),
             ("dropped_write", dropped.write),
@@ -146,6 +326,8 @@ pub(super) enum WireDirection {
 #[derive(Clone, Copy)]
 pub(super) enum InvokeEvent {
     QueueFull(usize),
+    /// The Host's room for unfinished calls has none for the task's.
+    NoRoom,
     Entered,
     WatchdogClaimed,
     KillClaimed,
@@ -210,6 +392,19 @@ enum Level {
 }
 
 impl Event {
+    /// Whether it is the record of one request. Those that are not DEBUG have an allowance of
+    /// their own, so that many refused or expired requests take nothing from other records.
+    fn of_one_request(&self) -> bool {
+        matches!(
+            self,
+            Self::Pod(PodEvent::Answered { .. })
+                | Self::Invoke {
+                    kind: InvokeEvent::QueueFull(_) | InvokeEvent::NoRoom,
+                    ..
+                }
+        )
+    }
+
     fn identity(&self) -> (Level, &'static str) {
         match self {
             Self::Start => (Level::Info, "host.start"),
@@ -233,6 +428,7 @@ impl Event {
             ),
             Self::Forget { .. } => (Level::Debug, "host_call.forget"),
             Self::Invoke { kind, .. } => kind.identity(),
+            Self::Pod(event) => event.identity(),
             Self::Dropped => (Level::Warn, "diag.dropped"),
             Self::HostSummary => (Level::Info, "host.summary"),
             Self::Summary => (Level::Info, "diag.summary"),
@@ -303,6 +499,8 @@ struct State {
     general: Bucket,
     reserved: Bucket,
     debug: Bucket,
+    /// For the records of single requests that are not DEBUG.
+    requests: Bucket,
     pending: Dropped,
     stats: Stats,
     contended: Arc<[AtomicU64; 4]>,
@@ -364,6 +562,7 @@ impl Writer {
             general: Bucket::new(now, 10.0),
             reserved: Bucket::new(now, 10.0),
             debug: Bucket::new(now, 200.0),
+            requests: Bucket::new(now, 200.0),
             pending: Dropped::default(),
             stats: Stats::default(),
             contended: Arc::clone(&contended),
@@ -524,36 +723,72 @@ impl Emitter {
         self.wire(WireDirection::Response, method, request, bytes);
     }
 
-    fn emit(&self, event: Event) {
+    /// Says how an admitted request ended: `code` is the Host's error code, None for an output.
+    pub(super) fn answered(
+        &self,
+        sandbox: &Arc<str>,
+        key: &TaskKey,
+        request: u64,
+        code: Option<&str>,
+        duration: Duration,
+    ) {
+        let answer = Answer::of(code);
+        if answer.level() == Level::Debug && !self.debug {
+            return;
+        }
+        self.emit(Event::Pod(PodEvent::Answered {
+            answer,
+            duration_us: duration.as_micros().min(u128::from(u64::MAX)) as u64,
+            sandbox: Arc::clone(sandbox),
+            task: key.task_id.clone(),
+            create_seq: key.generation.create_sequence,
+            request,
+        }));
+    }
+
+    /// Whether the record was queued: the log's limits may drop it.
+    pub(super) fn accept_failed(&self, sandbox: &Arc<str>, code: i32, count: u64) -> bool {
+        self.emit(Event::Pod(PodEvent::AcceptFailed {
+            sandbox: Arc::clone(sandbox),
+            code,
+            count,
+        }))
+    }
+
+    /// Whether the record was queued.
+    fn emit(&self, event: Event) -> bool {
         let (level, _) = event.identity();
-        // A descheduled log thread must never hold up control admission or
-        // operations that hold lifecycle or deadline locks.
+        // A descheduled log thread must never hold up control admission,
+        // operations that hold lifecycle or deadline locks, or the net thread.
         let no_wait = matches!(
             event,
             Event::WorkerPanic(_)
                 | Event::HeapLimitReached
+                | Event::Pod(_)
                 | Event::Invoke {
                     kind: InvokeEvent::QueueFull(_)
+                        | InvokeEvent::NoRoom
                         | InvokeEvent::WatchdogClaimed
                         | InvokeEvent::KillClaimed,
                     ..
                 }
         );
+        let of_one_request = event.of_one_request();
         let entry = Entry::new(event);
         let mut state = if no_wait || level == Level::Debug {
             let Ok(state) = self.state.try_lock() else {
                 self.contended[level as usize].fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             };
             state
         } else {
             self.state.lock().unwrap()
         };
         if state.input.is_none() {
-            return;
+            return false;
         }
         state.stats.emitted[level as usize] += 1;
-        let priority = matches!(level, Level::Warn | Level::Error);
+        let priority = matches!(level, Level::Warn | Level::Error) && !of_one_request;
         let limit = if priority {
             CAPACITY
         } else {
@@ -561,26 +796,30 @@ impl Emitter {
         };
         if state.queued >= limit {
             state.note_drop(|drops| drops.queue += 1);
-            return;
+            return false;
         }
         let now = Instant::now();
         let admitted = if level == Level::Debug {
             state.debug.take(now, 100.0)
+        } else if of_one_request {
+            state.requests.take(now, 100.0)
         } else {
             state.general.take(now, 1.0) || priority && state.reserved.take(now, 2.0)
         };
         if !admitted {
             state.note_drop(|drops| drops.rate += 1);
-            return;
+            return false;
         }
         match state.input.as_ref().unwrap().try_send(entry) {
             Ok(()) => {
                 state.queued += 1;
                 state.stats.queue_high_water = state.stats.queue_high_water.max(state.queued);
+                return true;
             }
             Err(TrySendError::Full(_)) => state.note_drop(|drops| drops.queue += 1),
             Err(TrySendError::Disconnected(_)) => state.note_drop(|drops| drops.write += 1),
         }
+        false
     }
 }
 
@@ -760,6 +999,7 @@ fn write_entry(
         } => {
             kind.append(&mut line, &task, create_seq, &request);
         }
+        Event::Pod(event) => event.append(&mut line),
         Event::Dropped => line.push_str(r#","scope":"process","next":"none""#),
         Event::HostSummary => counters.append(&mut line, stats.dropped),
         Event::Summary => {
@@ -803,7 +1043,7 @@ impl InvokeEvent {
         match self {
             Self::Entered => (Level::Debug, "invoke.entered"),
             Self::Completed { .. } => (Level::Debug, "invoke.exited"),
-            Self::QueueFull(_) => (Level::Warn, "invoke.rejected"),
+            Self::QueueFull(_) | Self::NoRoom => (Level::Warn, "invoke.rejected"),
             Self::WatchdogClaimed => (Level::Warn, "execution.timeout_claimed"),
             Self::KillClaimed => (Level::Warn, "execution.killed"),
             Self::TimedOut { .. } | Self::Killed { .. } => (Level::Warn, "invoke.exited"),
@@ -818,6 +1058,7 @@ impl InvokeEvent {
                 (result, reason, "", class)
             }
             Self::QueueFull(_) => ("refused", "queue_full", "retry", ""),
+            Self::NoRoom => ("refused", "resource_exhausted", "retry", ""),
             Self::WatchdogClaimed => ("expired", "deadline_exceeded", "unknown_outcome", ""),
             Self::TimedOut { .. } => ("expired", "deadline_exceeded", "none", "timed_out"),
             Self::KillClaimed => ("ok", "task_killed", "none", ""),
@@ -863,7 +1104,11 @@ impl InvokeEvent {
                 };
                 write!(line, r#","claimed_by":"{claimed_by}""#).unwrap();
             }
-            Self::Entered | Self::Completed { .. } | Self::KillClaimed | Self::Killed { .. } => {}
+            Self::NoRoom
+            | Self::Entered
+            | Self::Completed { .. }
+            | Self::KillClaimed
+            | Self::Killed { .. } => {}
         }
     }
 }

@@ -310,6 +310,10 @@ func (m *Manager) beginDeleteDead(ctx context.Context, request api.DeleteDeadReq
 	waiting := unfinished && prior.Source == deleteSourceTaskService && !taskExitConfirmed(task)
 	alone := (live || waiting) && m.appEndsAloneLocked(task, lifetime, owner, live)
 	lost := live && !alone
+	if alone {
+		// Its kill is asked below, and the Delete is told of before that.
+		m.revokeFrontLocked(task)
+	}
 	intent, err := m.recordDeleteRequestLocked(current, deleteSourceCLI, lost)
 	if err != nil {
 		return nil, nil, err

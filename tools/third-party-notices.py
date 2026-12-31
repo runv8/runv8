@@ -8,9 +8,9 @@
 
 What is generated, and what is typed here:
   - Go modules: the modules `go list -deps` finds under ./cmd for linux/amd64, with the
-    license files in their module directories; the Go standard library from GOROOT.
+    license files in their module directories and below; the Go standard library from GOROOT.
   - Rust crates: the normal (not build-only, not proc-macro) dependencies of host/ from
-    `cargo metadata`, with the license files in their crate directories; the Rust standard
+    `cargo metadata`, with the license files in their crate directories and below; the Rust standard
     library and its own third-party crates from the toolchain's COPYRIGHT-library.html.
   - The prebuilt V8 archive (rusty_v8) is not a list the tools can read: UPSTREAM below is
     a table written by hand. It names what the archive links in, with the license files taken
@@ -162,6 +162,23 @@ def read_license_files(directory):
     return found
 
 
+def unreadable(error):
+    die("cannot look for license files in %s: %s" % (error.filename, error.strerror))
+
+
+def read_package_license_files(directory):
+    """Those of a package, as {path in the package: text}: code that it took from elsewhere can have
+    a license file beside it. None when the package has no license file of its own, at its top."""
+    found = read_license_files(directory)
+    if not found:
+        return None
+    for below, _, _ in os.walk(directory, onerror=unreadable):
+        if below != directory:
+            for name, text in read_license_files(below).items():
+                found[os.path.relpath(os.path.join(below, name), directory)] = text
+    return found
+
+
 def go_components():
     env = dict(os.environ, GOOS="linux", GOARCH="amd64")
     listing = run(["go", "list", "-deps", "-f",
@@ -170,7 +187,7 @@ def go_components():
     modules = sorted({tuple(line.split("\t")) for line in listing.splitlines() if line})
     components = []
     for path, version, directory in modules:
-        files = read_license_files(directory)
+        files = read_package_license_files(directory)
         if not files:
             die("Go module %s %s has no license file in %s" % (path, version, directory))
         components.append(("Go module " + path, version, "", files))
@@ -278,7 +295,7 @@ def rust_components():
             if package["version"] != V8_CRATE_VERSION:
                 die("host/Cargo.lock has v8 %s, the table here is for %s: update it" % (package["version"], V8_CRATE_VERSION))
             continue  # its license files come from the upstream table
-        files = read_license_files(os.path.dirname(package["manifest_path"]))
+        files = read_package_license_files(os.path.dirname(package["manifest_path"]))
         if not files:
             missing.append("%s %s (%s)" % (package["name"], package["version"], package["license"]))
             continue

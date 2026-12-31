@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -20,13 +20,14 @@ use crate::diag_log::{
     ConnectionEvent, Emitter, HostCounters, Invocation, InvokeEvent, WireDirection,
 };
 use crate::log_queue::{LogQueue, LogRecord};
+use crate::net;
 use crate::worker::{
     GatedInitializationEntry, GatedInvokeEntry, TurnInput, UsageBoard, Worker, initialize_v8,
 };
-use answer_room::{AnswerHold, AnswerRoom, TaskRoom};
 use command_queue::{CommandReceiver, CommandSender};
+use room::{Hold, Room, Seat, Seats, TaskRoom};
 use runv8_host::wire::{
-    self, EndMode, EndResult, EndState, ForgetResult, InitializeResult, InvokeResult,
+    self, CheckResult, EndMode, EndResult, EndState, ForgetResult, InitializeResult, InvokeResult,
     LogEventPayload, Method, PreparePayload, PrepareResult, Request, RequestPayload, Response,
     StatsResult, TerminationMode, WireError,
 };
@@ -34,8 +35,9 @@ use runv8_host::{DestroyAck, DestroyCause, DestroyExecutionKind, EngineError, Ta
 use serde::Serialize;
 use waiting::{TurnOf, WaitingCalls, WorkerShared};
 
-pub(crate) mod answer_room;
 mod command_queue;
+pub(crate) mod front;
+pub(crate) mod room;
 mod waiting;
 
 const DEFAULT_WORKER_COUNT: usize = 2;
@@ -114,7 +116,7 @@ struct WorkerReply {
     /// The receipt of the task this call ended, recorded by this call.
     receipt: Option<DestroyAck>,
     /// The room its output takes until the answer is written or dropped.
-    held: Option<AnswerHold>,
+    held: Option<Hold>,
 }
 
 impl WorkerReply {
@@ -128,7 +130,7 @@ impl WorkerReply {
     }
 
     /// A call's output, with the room it took as it was made.
-    fn output(output: String, held: AnswerHold) -> Self {
+    fn output(output: String, held: Hold) -> Self {
         Self {
             held: Some(held),
             ..Self::plain(Ok(WorkerResult::Output(output)))
@@ -184,6 +186,8 @@ type SharedDestroyLane = Arc<Mutex<VecDeque<DestroyRequest>>>;
 
 enum InvokeAdmissionError {
     Host(HostError),
+    /// As `Host`, for want of room: invoke.rejected has recorded it.
+    Rejected(HostError),
     QueueExpired(ErrorPublication),
 }
 
@@ -222,6 +226,9 @@ struct InvokeTicket {
     gate: Arc<ExecutionStartGate>,
     entered_reservation: EnteredInvokeReservation,
     response: Receiver<WorkerReply>,
+    /// The seat of a call of the Manager's connection, given back where the ticket goes. The
+    /// net thread keeps that of its own call beside the ticket.
+    _seat: Option<Seat>,
 }
 
 struct QueuedInvoke {
@@ -231,7 +238,40 @@ struct QueuedInvoke {
     gate: Arc<ExecutionStartGate>,
     entered_reservation: EnteredInvokeReservation,
     reply: ReplySender,
-    wake: Option<ResponseWake>,
+    wake: Option<CallerWake>,
+}
+
+/// Who waits for an Invoke's reply: a connection of the Manager's, or the net thread for a
+/// connection the Host accepted.
+enum CallerWake {
+    Connection(ResponseWake),
+    Front(Arc<front::FrontWake>),
+}
+
+impl CallerWake {
+    fn wake(&self) {
+        match self {
+            Self::Connection(wake) => wake.wake(),
+            Self::Front(wake) => wake.wake(),
+        }
+    }
+
+    fn reader_ended(&self) -> bool {
+        match self {
+            Self::Connection(wake) => wake.reader_ended(),
+            Self::Front(wake) => wake.gone(),
+        }
+    }
+
+    /// Keeps a caller the Host accepted from leaving while what it returns is held, so that
+    /// what is read of it still holds at an entry that follows. A connection of the Manager's
+    /// is only looked at.
+    fn stays(&self) -> Option<MutexGuard<'_, ()>> {
+        match self {
+            Self::Connection(_) => None,
+            Self::Front(wake) => Some(wake.stays()),
+        }
+    }
 }
 
 impl QueuedInvoke {
@@ -351,7 +391,18 @@ enum ControlAdmission {
     Pending(ControlResponseTicket),
 }
 
+/// A Check, which the net thread answers.
+struct CheckTicket {
+    request_id: String,
+    /// When the request was read. It only orders the answer.
+    read_at: Instant,
+    /// Whether a call is overdue.
+    answer: Receiver<bool>,
+    sequence: u64,
+}
+
 enum ConnectionResponseWork {
+    Check(CheckTicket),
     Invoke(InvokeResponseTicket),
     Initialize(InitializeResponseTicket),
     InvokeDirect {
@@ -431,7 +482,7 @@ struct TaskEntry {
     /// it chooses its receipt's cause. A receipt published by the run that a
     /// kill or a deadline ends takes its cause from that run.
     kill_override: Arc<AtomicBool>,
-    /// The output bytes of the task's answers not yet written (AnswerRoom).
+    /// The output bytes of the task's answers not yet written (`room.rs`).
     unsent_bytes: Arc<AtomicUsize>,
 }
 
@@ -514,7 +565,16 @@ struct Host {
     logs: Arc<LogQueue>,
     terminal_receipts: SharedTerminalReceipts,
     registry: SharedRegistry,
+    /// The sizes of the Host's rooms.
+    rooms: net::Sizes,
+    /// Taken in a hold of the lifecycle lock, given back in one or out of it.
+    seats: Arc<Seats>,
     diagnostics: Option<Emitter>,
+    /// One way (`Host::shut`): the Host accepts no further request itself.
+    shut: AtomicBool,
+    /// What the net thread is asked, and where it takes that from once it is started.
+    asks: net::AskSender,
+    asked: Mutex<Option<net::AskReceiver>>,
 }
 
 impl Host {
@@ -529,6 +589,30 @@ impl Host {
                 )))
             })
             .collect()
+    }
+
+    /// Starts the net thread on the road the Manager passed. One that cannot be
+    /// started closes the road, and nothing answers what it was to be asked.
+    fn open_road(self: &Arc<Self>, road: OwnedFd) {
+        let Some(asked) = self
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        net::open(
+            road,
+            front::FrontHost::new(Arc::downgrade(self)),
+            self.rooms,
+            asked,
+        );
+    }
+
+    fn ask(&self, ask: net::Ask) {
+        // It fails only when the net thread could not be started, which closed the road.
+        let _ = self.asks.send(ask);
     }
 
     fn new_destroy_lanes(worker_count: usize) -> Vec<SharedDestroyLane> {
@@ -546,7 +630,9 @@ impl Host {
         invoke_queues: Vec<SharedInvokeQueue>,
         destroy_lanes: Vec<SharedDestroyLane>,
         ack_wake: Arc<AckWake>,
+        rooms: net::Sizes,
     ) -> Self {
+        let (asks, asked) = net::asks();
         Self {
             invoke_queues,
             destroy_lanes,
@@ -556,8 +642,22 @@ impl Host {
             logs,
             terminal_receipts,
             registry,
+            rooms,
+            seats: rooms.seats(),
             diagnostics: None,
+            shut: AtomicBool::new(false),
+            asks,
+            asked: Mutex::new(Some(asked)),
         }
+    }
+
+    /// Run on noticing the end of the road, or of the control or invoke stream: the Manager can
+    /// no longer follow what the Host does, so from here on it accepts no more requests itself.
+    /// This stops new ones only: those already accepted go on.
+    fn shut(&self) {
+        self.shut.store(true, Ordering::SeqCst);
+        // By the asks' channel, so the drain does not wait behind the workers' commands.
+        self.ask(net::Ask::Drain);
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -896,7 +996,7 @@ impl Host {
             // Its Invokes that have not entered never enter: the waiting ones
             // and the one scheduled to the worker, whose command may wait
             // behind other tasks' work there.
-            (cancelled_invokes, reservation_freed) = queue.cancel_not_entered(&key);
+            (cancelled_invokes, reservation_freed) = queue.cancel_not_entered(&key, |_| true);
         }
         // An Initialize that has not crossed its entry gate never crosses it
         // now: a kill is pending on its gate, or a term cancels it here. The
@@ -1098,10 +1198,41 @@ impl Host {
         deadline: Instant,
         invoke_sequence: u64,
         diagnostic: Option<Invocation>,
-        wake: Option<ResponseWake>,
+        wake: Option<CallerWake>,
     ) -> Result<InvokeTicket, InvokeAdmissionError> {
-        let (reply, response) = mpsc::sync_channel(1);
         let mut registry = self.registry();
+        let length = input_json.len();
+        let (mut ticket, seat) = self.admit_invoke(
+            &mut registry,
+            key,
+            input_json,
+            // Refuses nothing while the Host accepts no request itself: the Manager counts its
+            // unanswered calls against bounds no looser than these.
+            |seats, key| seats.take(key, length),
+            deadline,
+            invoke_sequence,
+            diagnostic,
+            wake,
+        )?;
+        ticket._seat = Some(seat);
+        Ok(ticket)
+    }
+
+    /// Admits an Invoke in the caller's lifecycle hold: the task's state and limits are read
+    /// in it, with whatever else the caller has read there. `seat` takes the call's room in the
+    /// Host's seats, or refuses it, once the task is known to take calls.
+    fn admit_invoke<S>(
+        &self,
+        registry: &mut Registry,
+        key: TaskKey,
+        input_json: String,
+        seat: impl FnOnce(&Arc<Seats>, &TaskKey) -> Option<S>,
+        deadline: Instant,
+        invoke_sequence: u64,
+        diagnostic: Option<Invocation>,
+        wake: Option<CallerWake>,
+    ) -> Result<(InvokeTicket, S), InvokeAdmissionError> {
+        let (reply, response) = mpsc::sync_channel(1);
         let entry = registry.tasks.get_mut(&key).ok_or(HostError {
             code: "unknown_task",
             message: "unknown task",
@@ -1128,11 +1259,20 @@ impl Host {
             if let Some(diagnostic) = &diagnostic {
                 diagnostic.emit(&key, InvokeEvent::QueueFull(MAX_ACCEPTED_INVOKES_PER_TASK));
             }
-            return Err(InvokeAdmissionError::Host(HostError {
+            return Err(InvokeAdmissionError::Rejected(HostError {
                 code: "worker_busy",
                 message: "task invoke queue is full",
             }));
         }
+        let Some(seat) = seat(&self.seats, &key) else {
+            if let Some(diagnostic) = &diagnostic {
+                diagnostic.emit(&key, InvokeEvent::NoRoom);
+            }
+            return Err(InvokeAdmissionError::Rejected(HostError {
+                code: "worker_busy",
+                message: "task invoke queue is full",
+            }));
+        };
         let worker_id = entry.worker_id;
         let gate = Arc::new(ExecutionStartGate::for_invoke(diagnostic.clone()));
         let entered_reservation = Arc::new(Mutex::new(None));
@@ -1179,7 +1319,7 @@ impl Host {
                     diagnostic.emit(&key, InvokeEvent::QueueFull(MAX_WAITING_PER_TASK));
                 }
                 drop(value);
-                return Err(InvokeAdmissionError::Host(HostError {
+                return Err(InvokeAdmissionError::Rejected(HostError {
                     code: "worker_busy",
                     message: "task invoke queue is full",
                 }));
@@ -1192,14 +1332,16 @@ impl Host {
                 }));
             }
         }
-        Ok(InvokeTicket {
+        let ticket = InvokeTicket {
             key,
             invoke_sequence,
             worker_id,
             gate,
             entered_reservation,
             response,
-        })
+            _seat: None,
+        };
+        Ok((ticket, seat))
     }
 
     fn begin_scheduled_invoke(
@@ -1274,6 +1416,9 @@ impl Host {
         self.promote_worker_queue(worker_id, &mut queue);
     }
 
+    /// For the Manager's connection that has closed, the one a Host has for Invokes: the task's
+    /// calls that came by it and have not entered are ended. Those of requests the Host accepted
+    /// stay, and the worker's next is scheduled.
     fn cancel_queued_invokes(&self, worker_id: u16, key: &TaskKey) {
         let Some(queue) = self.invoke_queues.get(usize::from(worker_id)) else {
             return;
@@ -1281,9 +1426,11 @@ impl Host {
         let mut queue = queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (cancelled, _) = queue.cancel_not_entered(key, |work| {
+            matches!(work.wake, Some(CallerWake::Connection(_)))
+        });
         Self::fail_queued_invokes(
-            queue
-                .cancel_waiting(key)
+            cancelled
                 .into_iter()
                 .map(|work| (key.clone(), work))
                 .collect(),
@@ -1292,6 +1439,7 @@ impl Host {
                 message: "invoke connection closed before execution",
             },
         );
+        self.promote_worker_queue(worker_id, &mut queue);
     }
 
     fn complete_invoke(
@@ -1342,7 +1490,7 @@ impl Host {
                 .collect();
             Self::fail_expired_queued_invokes(expired, classified_at);
             if terminal {
-                let cancelled = queue.cancel_waiting(&ticket.key);
+                let cancelled = queue.cancel_waiting(&ticket.key, |_| true);
                 Self::fail_queued_invokes(
                     cancelled
                         .into_iter()
@@ -1936,11 +2084,15 @@ fn process_scheduled_invoke(
                     work.gate.cancel_before_entry();
                     WorkerReply::plain(Err(error))
                 }
-                EntryAttemptFailure::Engine(EngineError::QueueDeadlineExceeded) => {
-                    WorkerReply::queued_expiry(Instant::now())
-                }
                 EntryAttemptFailure::Engine(error) => {
-                    WorkerReply::plain(Err(host_error_from_engine(error)))
+                    // Cancelled here, so that a caller that leaves from now on did not end it.
+                    work.gate.cancel_before_entry();
+                    match error {
+                        EngineError::QueueDeadlineExceeded => {
+                            WorkerReply::queued_expiry(Instant::now())
+                        }
+                        error => WorkerReply::plain(Err(host_error_from_engine(error))),
+                    }
                 }
                 EntryAttemptFailure::RejectedToken { token, killed } => {
                     let result = worker
@@ -2339,6 +2491,22 @@ fn wait_for_input(stream: &UnixStream) {
     unsafe { libc::poll(&mut descriptor, 1, -1) };
 }
 
+/// Reads a stream and keeps the descriptor passed on it, if one is.
+struct DescriptorReader<'a> {
+    stream: &'a UnixStream,
+    passed: &'a mut Option<OwnedFd>,
+}
+
+impl io::Read for DescriptorReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let (read, passed) = net::receive_message(self.stream.as_raw_fd(), buffer, 0)?;
+        if let Some(passed) = passed {
+            *self.passed = Some(passed);
+        }
+        Ok(read)
+    }
+}
+
 fn serve_connection(
     stream: UnixStream,
     control_connection: bool,
@@ -2388,7 +2556,17 @@ fn serve_connection(
     let read_result = (|| {
         loop {
             wait_for_input(&reader);
-            let frame = match wire::read_connection_frame(&mut reader) {
+            // The Manager passes the road on the invoke connection.
+            let mut passed = None;
+            let read = if control_connection {
+                wire::read_connection_frame(&mut reader)
+            } else {
+                wire::read_connection_frame(&mut DescriptorReader {
+                    stream: &reader,
+                    passed: &mut passed,
+                })
+            };
+            let frame = match read {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
                     read_end = Some(ConnectionEvent::Closed);
@@ -2420,8 +2598,21 @@ fn serve_connection(
             };
             let (control_request, bytes) = frame;
             let decoded_at = Instant::now();
-            let request_id = match &control_request {
-                wire::ControlRequest::Task(request) => request.request_id.clone(),
+            // That frame, and no other, carries one descriptor.
+            let road = passed.take();
+            let request_id = match (&control_request, road) {
+                (wire::ControlRequest::Task(request), None) => request.request_id.clone(),
+                (wire::ControlRequest::RoadChannel, Some(road)) => {
+                    host.open_road(road);
+                    continue;
+                }
+                _ => {
+                    read_end = Some(ConnectionEvent::Violation("road_channel"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid host protocol frame",
+                    ));
+                }
             };
             let admission = request_ids
                 .lock()
@@ -2442,9 +2633,35 @@ fn serve_connection(
             {
                 log.wire(WireDirection::Request, request.method, &request_id, bytes);
             }
-            let wire::ControlRequest::Task(request) = control_request;
+            let wire::ControlRequest::Task(request) = control_request else {
+                continue;
+            };
             let method = Some(request.method);
             let response_deadline = request.response_deadline();
+            if control_connection && let RequestPayload::Check(check) = &request.payload {
+                // This thread never answers it: a net thread that does not serve has not
+                // answered either.
+                let (answer, answered) = mpsc::sync_channel(1);
+                response_sender
+                    .send(ConnectionResponseWork::Check(CheckTicket {
+                        request_id,
+                        read_at: decoded_at,
+                        answer: answered,
+                        sequence: 0,
+                    }))
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped")
+                    })?;
+                let wake = response_wake.clone();
+                host.ask(net::Ask::Check {
+                    grace: Duration::from_millis(check.answer_grace_ms),
+                    answer: Box::new(move |overdue| {
+                        let _ = answer.send(overdue);
+                        wake.wake();
+                    }),
+                });
+                continue;
+            }
             if control_connection {
                 let control_deadline = if request.method == Method::Stats {
                     Some(decoded_at + Duration::from_millis(250))
@@ -2522,7 +2739,7 @@ fn serve_connection(
                     host.diagnostics
                         .as_ref()
                         .map(|log| log.invocation(&request_id)),
-                    Some(response_wake.clone()),
+                    Some(CallerWake::Connection(response_wake.clone())),
                 ) {
                     Ok(ticket) => response_sender
                         .send(ConnectionResponseWork::Invoke(InvokeResponseTicket {
@@ -2541,7 +2758,9 @@ fn serve_connection(
                             }
                             io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped")
                         })?,
-                    Err(InvokeAdmissionError::Host(error)) => {
+                    Err(
+                        InvokeAdmissionError::Host(error) | InvokeAdmissionError::Rejected(error),
+                    ) => {
                         let response = failure_response(&request_id, error);
                         response_sender
                             .send(ConnectionResponseWork::InvokeDirect {
@@ -2582,12 +2801,13 @@ fn serve_connection(
                         response_deadline,
                         Some(response_wake.clone()),
                     ),
-                (Method::Prepare | Method::End | Method::Forget | Method::Stats, _) => {
-                    Err(HostError {
-                        code: "wrong_connection",
-                        message: "method is not available on this host connection",
-                    })
-                }
+                (
+                    Method::Prepare | Method::End | Method::Forget | Method::Stats | Method::Check,
+                    _,
+                ) => Err(HostError {
+                    code: "wrong_connection",
+                    message: "method is not available on this host connection",
+                }),
                 _ => Err(HostError {
                     code: "invalid_request",
                     message: "request payload does not match method",
@@ -2608,6 +2828,8 @@ fn serve_connection(
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped"))?;
         }
     })();
+    // However the reader came to stop, this stream has ended.
+    host.shut();
     if !control_connection {
         host.logs.set_wake(None);
         host.ack_wake.set_writer(None);
@@ -2675,7 +2897,7 @@ struct OutboundGroup {
     sequence: u64,
     // The room the answer's output takes, given back when the group is
     // written or dropped.
-    held: Option<AnswerHold>,
+    held: Option<Hold>,
 }
 
 enum OutboundStep {
@@ -3112,6 +3334,8 @@ fn response_dispatch_loop(
         Lost(&'static str),
     }
     let shutdown = |stream: &UnixStream, reason| {
+        // The writer has noticed the stream's end, maybe before the reader does.
+        host.shut();
         writer_shutdown.store(true, Ordering::Release);
         let _ = stream.shutdown(std::net::Shutdown::Both);
         WriterStop::Lost(reason)
@@ -3121,6 +3345,7 @@ fn response_dispatch_loop(
     let mut pending_initialize = Vec::<InitializeResponseTicket>::new();
     let mut pending_control =
         Vec::<ControlResponseTicket>::with_capacity(CONTROL_OWNER_OPERATION_CAPACITY);
+    let mut pending_check = Vec::<CheckTicket>::new();
     let mut ready = Vec::<OutboundGroup>::new();
     let mut current = None::<OutboundGroup>;
     let mut logs = None::<LogBatch>;
@@ -3148,6 +3373,10 @@ fn response_dispatch_loop(
             }
             let sequence = requests_taken;
             match work {
+                Ok(ConnectionResponseWork::Check(mut ticket)) => {
+                    ticket.sequence = sequence;
+                    pending_check.push(ticket);
+                }
                 Ok(ConnectionResponseWork::Invoke(mut ticket)) => {
                     ticket.sequence = sequence;
                     pending.push(ticket);
@@ -3490,6 +3719,49 @@ fn response_dispatch_loop(
             index += 1;
         }
 
+        // A Check's answer comes with a Wake. A stream that has ended, read or written, waits
+        // for none.
+        let mut index = 0;
+        while index < pending_check.len() {
+            let stream_ended = sender_closed || writer_stop.is_some();
+            let overdue = match pending_check[index].answer.try_recv() {
+                Ok(overdue) => Some(overdue),
+                Err(mpsc::TryRecvError::Empty) if !stream_ended => {
+                    index += 1;
+                    continue;
+                }
+                // Disconnected: no net thread is there to answer.
+                Err(_) => None,
+            };
+            let ticket = pending_check.remove(index);
+            progressed = true;
+            let Some(overdue) = overdue.filter(|_| !stream_ended) else {
+                request_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .complete(&ticket.request_id);
+                continue;
+            };
+            let response = success_response(&ticket.request_id, &CheckResult { overdue })
+                .unwrap_or_else(|error| failure_response(&ticket.request_id, error));
+            match make_outbound_group(
+                Some(Method::Check),
+                response,
+                Some(ticket.read_at),
+                None,
+                ticket.sequence,
+            ) {
+                Ok(group) => ready.push(group),
+                Err(error) => {
+                    request_ids
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .complete(&ticket.request_id);
+                    writer_stop = Some(shutdown(&stream, crate::diag_exit::exit_reason(&error)));
+                }
+            }
+        }
+
         if let Some(active) = current.as_mut() {
             let current_priority = active.selected_deadline();
             let earlier_waiting = ready
@@ -3735,6 +4007,7 @@ struct StartupOptions {
     // The descriptors of the inherited control and invoke listeners: 6 and 7
     // unless the starter names others (--managed-listeners=CONTROL,INVOKE).
     managed_listener_fds: (libc::c_int, libc::c_int),
+    rooms: net::Sizes,
     debug: bool,
 }
 
@@ -3760,7 +4033,7 @@ fn parse_managed_listener_fds(value: &str) -> io::Result<(libc::c_int, libc::c_i
 }
 
 const STARTUP_ARGS_EXPECTED: &str =
-    "expected socket paths, optional worker count, log level, and managed fd 3";
+    "expected socket paths, room bytes, optional worker count, log level, and managed fd 3";
 
 fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<StartupOptions> {
     let mut control = None;
@@ -3769,6 +4042,7 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
     let mut managed_ready_fd = false;
     let mut managed_listeners = false;
     let mut managed_listener_fds = DEFAULT_MANAGED_LISTENER_FDS;
+    let mut rooms = None;
     let mut debug = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -3799,6 +4073,21 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
                         ));
                     }
                 });
+            }
+            Some("--room-bytes") if rooms.is_none() => {
+                let value = args.next();
+                rooms = Some(
+                    value
+                        .as_deref()
+                        .and_then(|value| value.to_str())
+                        .and_then(net::Sizes::parse)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "room bytes must be three sizes: input,answer,waiting",
+                            )
+                        })?,
+                );
             }
             Some("--managed-ready-fd=3") if !managed_ready_fd => managed_ready_fd = true,
             Some("--managed-listeners") if !managed_listeners => managed_listeners = true,
@@ -3847,6 +4136,8 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
     if managed_listeners && !managed_ready_fd {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "managed listeners require managed readiness fd 3"));
     }
+    let rooms = rooms
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "room bytes are required"))?;
     Ok(StartupOptions {
         control_path,
         invoke_path,
@@ -3854,6 +4145,7 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
         managed_ready_fd,
         managed_listeners,
         managed_listener_fds,
+        rooms,
         debug: debug.unwrap_or(false),
     })
 }
@@ -4119,6 +4411,7 @@ pub(super) fn run() -> io::Result<()> {
 fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Result<()> {
     use crate::diag_log::Event;
     log.emit(Event::Start);
+    net::prepare()?;
     let control_path = options.control_path.clone();
     let invoke_path = options.invoke_path.clone();
     let inherited = if options.managed_listeners {
@@ -4168,7 +4461,7 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
     let (worker_ready_sender, worker_ready_receiver) = mpsc::sync_channel(options.worker_count);
     // Given to the workers once the Host is made.
     let shared_host = Arc::new(OnceLock::new());
-    let answer_room = Arc::new(AnswerRoom::default());
+    let answer_room = Room::new(options.rooms.answer);
     for worker_id in 0..options.worker_count {
         let (sender, receiver) = command_queue::channel();
         let shared = WorkerShared {
@@ -4230,6 +4523,7 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
         invoke_queues,
         destroy_lanes,
         ack_wake,
+        options.rooms,
     );
     host.diagnostics = Some(diagnostics);
     let host = Arc::new(host);

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::deadline::DeadlineToken;
 use crate::diag_log::CompletedInvoke;
-use crate::host_runtime::answer_room::{AnswerHold, TaskRoom};
+use crate::host_runtime::room::{Hold, TaskRoom};
 use crate::json::Unsent;
 use crate::worker::{call_reporting, caught, is_syntax_error, record_unless_stopped};
 use crate::{EngineError, module, reason};
@@ -79,7 +79,7 @@ struct WaitingCall {
 /// What a call's answer holds.
 pub(crate) enum Output {
     /// The output, with the room it has until it is written or dropped.
-    Held(Vec<u8>, AnswerHold),
+    Held(Vec<u8>, Hold),
     /// There was no room for the output, which was dropped at once.
     NoRoom,
     Failed(EngineError),

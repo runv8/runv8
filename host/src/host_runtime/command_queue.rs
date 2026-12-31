@@ -12,10 +12,11 @@ use super::WorkerCommand;
 /// names a reservation that is gone, and is replaced. Its turn stays where it was, and is received
 /// as a ReplacedInvoke.
 ///
-/// It holds at most 3 × 512 + 2 commands. A task has at most one Prepare, one Initialize and one
+/// It holds at most 3 × 512 + 3 commands. A task has at most one Prepare, one Initialize and one
 /// destruction's Wake here. One left by a task that is gone is ahead of the Prepare of the task in
 /// its place, which is neither initialized nor destroyed before the worker takes that Prepare. So
-/// there are at most 512 of each, the Wake for the end of the invoke connection, and the Invoke.
+/// there are at most 512 of each, the Wake for the end of the invoke connection, the Invoke, and
+/// the Wake of a nudge, which is queued only when nothing else is.
 pub(super) fn channel() -> (CommandSender, CommandReceiver) {
     let shared = Arc::new(Shared::default());
     (CommandSender(Arc::clone(&shared)), CommandReceiver(shared))
@@ -66,6 +67,23 @@ impl CommandSender {
             self.0.changed.notify_one();
         }
         Ok(())
+    }
+
+    /// Has the worker look around again before it waits, for something that is not a command.
+    /// Queued commands do that already: the worker takes them before it waits.
+    pub(super) fn nudge(&self) {
+        let mut state = self.0.state();
+        if state.receiver_gone || state.taken != state.sent {
+            return;
+        }
+        state.sent += 1;
+        let place = state.sent;
+        state.queued.push_back((place, WorkerCommand::Wake));
+        let wake = std::mem::take(&mut state.receiver_waits);
+        drop(state);
+        if wake {
+            self.0.changed.notify_one();
+        }
     }
 }
 
