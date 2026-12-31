@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/hostproto"
@@ -248,7 +249,47 @@ type httpInput struct {
 	URL          string              `json:"url"`
 	Headers      map[string]string   `json:"headers"`
 	HeaderValues map[string][]string `json:"headerValues,omitempty"`
-	Body         string              `json:"body"`
+	Body         *string             `json:"body,omitempty"`
+	// BodyBase64 holds a body that is not UTF-8, and Body is then empty: a
+	// string cannot carry its bytes without loss.
+	BodyBase64 []byte `json:"bodyBase64,omitempty"`
+	// Lost stands in place of Body where such a body is too large as Base64:
+	// its text, each byte that is not UTF-8 as U+FFFD. The name is as long as
+	// "body", so that the input is no longer for saying that bytes were lost.
+	Lost *string `json:"lost,omitempty"`
+}
+
+// encodeInput writes input with body in the first of these forms that is within
+// the limit on an input: with headerValues and then without, and each time, for
+// a body that is not UTF-8, as Base64 and then as text. When none is, the last
+// is returned, which is refused as too large.
+func encodeInput(input httpInput, body []byte) (encoded []byte, err error) {
+	text := string(body)
+	var forms []httpInput
+	if utf8.Valid(body) {
+		input.Body = &text
+		forms = []httpInput{input}
+	} else {
+		whole, lost := input, input
+		whole.Body, whole.BodyBase64 = new(string), body
+		lost.Lost = &text
+		forms = []httpInput{whole, lost}
+	}
+	for _, values := range []bool{true, false} {
+		if !values && input.HeaderValues == nil {
+			break
+		}
+		for _, form := range forms {
+			if !values {
+				form.HeaderValues = nil
+			}
+			encoded, err = json.Marshal(form)
+			if err != nil || len(encoded) <= hostproto.MaxJSONBytes {
+				return encoded, err
+			}
+		}
+	}
+	return encoded, err
 }
 
 // httpOutput is what handle returns. A string body is sent as it is, a missing
@@ -299,7 +340,7 @@ func (f *httpFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "runv8: request body exceeds 512 KiB", http.StatusRequestEntityTooLarge)
 		return
 	}
-	input := httpInput{Method: r.Method, URL: "http://" + r.Host + r.URL.RequestURI(), Headers: map[string]string{}, Body: string(body)}
+	input := httpInput{Method: r.Method, URL: "http://" + r.Host + r.URL.RequestURI(), Headers: map[string]string{}}
 	for name, values := range r.Header {
 		name = strings.ToLower(name)
 		separator := ", "
@@ -314,18 +355,10 @@ func (f *httpFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			input.HeaderValues[name] = append([]string(nil), values...)
 		}
 	}
-	encoded, err := json.Marshal(input)
+	encoded, err := encodeInput(input, body)
 	if err != nil {
 		http.Error(w, "runv8: encode request failed", http.StatusInternalServerError)
 		return
-	}
-	if len(encoded) > hostproto.MaxJSONBytes && input.HeaderValues != nil {
-		input.HeaderValues = nil
-		encoded, err = json.Marshal(input)
-		if err != nil {
-			http.Error(w, "runv8: encode request failed", http.StatusInternalServerError)
-			return
-		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), frontInvokeBudget)
 	defer cancel()

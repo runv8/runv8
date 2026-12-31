@@ -53,6 +53,14 @@ const InitializeSeats = 32
 // outside its heaps' limits, so the inputs are bounded apart from their number.
 const MaxPendingInputBytes = 224 << 20
 
+// MaxUnappliedOutputBytes is how many bytes of Invoke output the client holds at
+// most in results whose applier has not returned: answers are read whether or
+// not appliers get on. A success answer to an Invoke takes room only while what
+// its task then holds is no more than what is free; one there is no room for is
+// dropped, and its call alone gets too_large, as from a Host that had no room
+// for it.
+const MaxUnappliedOutputBytes = 224 << 20
+
 // recentRequestIDs is how many ended calls' IDs are kept, to refuse a caller's
 // ID used again soon and to ignore a response repeated soon. A written call
 // ends only with its response or its stream, so this does not have to cover
@@ -128,7 +136,9 @@ const (
 type Result struct {
 	Outcome Outcome
 	// Response is the answer when Outcome is Answered, its RequestID the
-	// caller's.
+	// caller's. A success answer to an Invoke comes without its Result, which
+	// is bytes of the frame read, or as the error too_large when there was no
+	// room for its output (MaxUnappliedOutputBytes).
 	Response hostproto.Response
 	// Decoded is what hostproto.DecodeResult made of a success answer's
 	// result, which the reader decodes to check it: an applier need not decode
@@ -173,6 +183,9 @@ type Applier func(Result)
 type queuedApply struct {
 	apply  Applier
 	result Result
+	// held is the call whose output's room is given back once apply returns;
+	// nil when the result holds none.
+	held *Call
 }
 
 type Client struct {
@@ -202,7 +215,8 @@ type Client struct {
 	// results in the order their calls were resolved, run by one goroutine
 	// that is started when the queue becomes nonempty and ends when it is
 	// empty again (applyIdle is signalled then). The client does not bound
-	// its length: the callers' own count of their calls does.
+	// its length: the callers' own count of their calls does. The Invoke
+	// outputs in it are bounded apart (MaxUnappliedOutputBytes).
 	applyMu      sync.Mutex
 	applyIdle    *sync.Cond
 	applyQueue   []queuedApply
@@ -234,21 +248,25 @@ type stream struct {
 	// but for a Check and those waiting, under Client.mu; waiting holds the
 	// writes of the Initializes waiting for a seat, the longest waiting
 	// first; invokes counts the Invokes among the pending calls, inputBytes
-	// their inputs' bytes, and taskInvokes both by task, with no entry for a
-	// task that has none; written holds the pending calls whose request was
+	// their inputs' bytes, outputBytes the bytes of the outputs not yet
+	// applied, and taskInvokes all three by task, with no entry for a task
+	// that has none of them; written holds the pending calls whose request was
 	// written, the one due first at its head.
 	pending     int
 	invokes     int
 	inputBytes  int
+	outputBytes int
 	taskInvokes map[hostproto.TaskKey]heldInvokes
 	waiting     []writeRequest
 	written     dueCalls
 }
 
-// heldInvokes is what one task's pending Invokes hold.
+// heldInvokes is what one task's Invokes hold: its pending ones, and the
+// outputs of those answered and not yet applied.
 type heldInvokes struct {
-	calls      int
-	inputBytes int
+	calls       int
+	inputBytes  int
+	outputBytes int
 }
 
 // dueCalls is a heap of calls by the time each must have been answered, so
@@ -303,6 +321,9 @@ type Call struct {
 	wireDeadline time.Time
 	// inputSize is an Invoke's input's length in bytes; zero for other calls.
 	inputSize int
+	// outputSize is the room an Invoke's output took when it was answered,
+	// set under Client.mu; zero for a call that took none.
+	outputSize int
 	// due is when the written request must have been answered, on the
 	// monotonic clock, set under Client.mu once the write completed; zero
 	// before. dueIndex is then the call's place in its stream's written.
@@ -677,11 +698,42 @@ func (s *stream) countInvokeLocked(call *Call, by int) {
 	held := s.taskInvokes[call.taskKey]
 	held.calls += by
 	held.inputBytes += by * call.inputSize
-	if held.calls == 0 {
-		delete(s.taskInvokes, call.taskKey)
+	s.keepInvokesLocked(call.taskKey, held)
+}
+
+// keepInvokesLocked sets what key's task holds, with no entry for nothing.
+func (s *stream) keepInvokesLocked(key hostproto.TaskKey, held heldInvokes) {
+	if held == (heldInvokes{}) {
+		delete(s.taskInvokes, key)
 		return
 	}
-	s.taskInvokes[call.taskKey] = held
+	s.taskInvokes[key] = held
+}
+
+// holdOutputLocked takes room for size bytes of output answered to call, an
+// Invoke, and reports whether there was room: what its task holds with them is
+// no more than what is free now.
+func (s *stream) holdOutputLocked(call *Call, size int) bool {
+	held := s.taskInvokes[call.taskKey]
+	if held.outputBytes+size > MaxUnappliedOutputBytes-s.outputBytes {
+		return false
+	}
+	call.outputSize = size
+	s.outputBytes += size
+	held.outputBytes += size
+	s.keepInvokesLocked(call.taskKey, held)
+	return true
+}
+
+// releaseOutput gives back the room call's output took, once it was applied.
+func (c *Client) releaseOutput(call *Call) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := call.stream
+	s.outputBytes -= call.outputSize
+	held := s.taskInvokes[call.taskKey]
+	held.outputBytes -= call.outputSize
+	s.keepInvokesLocked(call.taskKey, held)
 }
 
 // queueWriteLocked queues write for s's writer and tells it, under Client.mu.
@@ -760,7 +812,11 @@ func (c *Client) endLocked(call *Call, result Result) bool {
 		call.stopExpiry()
 	}
 	seated := c.removeLocked(call)
-	c.enqueueApply(queuedApply{apply: c.loggedApply(call), result: result})
+	item := queuedApply{apply: c.loggedApply(call), result: result}
+	if call.outputSize > 0 {
+		item.held = call
+	}
+	c.enqueueApply(item)
 	return seated
 }
 
@@ -810,6 +866,9 @@ func (c *Client) runApplies() {
 		c.applyQueue = c.applyQueue[1:]
 		c.applyMu.Unlock()
 		next.apply(next.result)
+		if next.held != nil {
+			c.releaseOutput(next.held)
+		}
 	}
 }
 
@@ -1065,6 +1124,14 @@ func (c *Client) deliverResponse(s *stream, response hostproto.Response, invoked
 		return fmt.Errorf("%w: %v", ErrProtocolViolation, err)
 	}
 	response.RequestID = call.callerRequestID
+	if call.method == hostproto.MethodInvoke && response.Error == nil {
+		// Result is bytes of the frame: nothing queued keeps it.
+		response.Result = nil
+		if !s.holdOutputLocked(call, len(answered.(hostproto.InvokeResult).OutputJSON)) {
+			answered = nil
+			response.Error = &hostproto.RemoteError{Code: "too_large", Message: "no room for the output among the answers not yet applied"}
+		}
+	}
 	c.resolveLocked(call, Result{Outcome: Answered, Response: response, Decoded: answered})
 	if !call.due.IsZero() {
 		c.armClockLocked(s)

@@ -13,7 +13,7 @@ use crate::diag_log::CompletedInvoke;
 use crate::host_runtime::room::{Hold, TaskRoom};
 use crate::json::Unsent;
 use crate::worker::{call_reporting, caught, is_syntax_error, record_unless_stopped};
-use crate::{EngineError, module, reason};
+use crate::{EngineError, body, module, reason};
 
 const SOURCE: &str = include_str!("workers.js");
 // V8 reads the source where it is instead of copying it into each isolate's heap.
@@ -177,8 +177,17 @@ pub(crate) fn install<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Adapter<'s
     let enter = v8::Function::new(scope, enter_callback)?;
     let current = v8::Function::new(scope, current_callback)?;
     let report = v8::Function::new(scope, report_callback)?;
+    let bytes_of = v8::Function::new(scope, body_bytes_callback)?;
+    let text_of = v8::Function::new(scope, body_text_callback)?;
     let receiver = v8::undefined(scope).into();
-    let arguments = [now.into(), enter.into(), current.into(), report.into()];
+    let arguments = [
+        now.into(),
+        enter.into(),
+        current.into(),
+        report.into(),
+        bytes_of.into(),
+        text_of.into(),
+    ];
     let functions = define.call(scope, receiver, &arguments)?.to_object(scope)?;
     Some(Adapter {
         call: function(scope, functions, "call")?.try_into().ok()?,
@@ -226,6 +235,35 @@ fn report_callback<'s>(
     };
     let line = reason::thrown_value(scope, call.room(), &call.run, MICROTASK_THREW, thrown);
     record_unless_stopped(&call.run, line);
+}
+
+/// A request's body as a new `ArrayBuffer`: the bytes of its Base64 when the second argument is
+/// true, or else the UTF-8 of its text.
+fn body_bytes_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut return_value: v8::ReturnValue,
+) {
+    let body = args.get(0).to_rust_string_lossy(scope);
+    let bytes = if args.get(1).is_true() {
+        body::from_base64(&body)
+    } else {
+        body.into_bytes()
+    };
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    return_value.set(v8::ArrayBuffer::with_backing_store(scope, &store).into());
+}
+
+/// The text of a body given as Base64, decoded as Fetch decodes UTF-8.
+fn body_text_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut return_value: v8::ReturnValue,
+) {
+    let bytes = body::from_base64(&args.get(0).to_rust_string_lossy(scope));
+    if let Some(text) = v8::String::new(scope, &String::from_utf8_lossy(&bytes)) {
+        return_value.set(text.into());
+    }
 }
 
 fn function<'s>(
