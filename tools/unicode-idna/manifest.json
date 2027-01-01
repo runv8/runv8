@@ -30,7 +30,7 @@
     "sha256": "03a3b92269da0ea598414e4bd3a1684731ab824ee00c25069f1229c8df07210d"
   },
   "output": {
-    "path": "host/src/workers/web_api/url_idna_data.js",
+    "path": "host/src/adapters/workers/url/url_idna_data.js",
     "sha256": "cf1ad551353da8ead287505a0b732083e13efca036c8e1059f7ff447902531e6"
   }
 }

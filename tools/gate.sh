@@ -25,12 +25,37 @@ sh tools/boundaries.sh || fail boundaries
 for f in deploy/*.sh deploy/runtime/*.sh; do # what an install runs or reads
 	sh -n "$f" || fail shell-syntax
 done
-${CARGO:-cargo} check --quiet --locked --manifest-path host/Cargo.toml --target-dir host/target || fail cargo-check
+${CARGO:-cargo} check --quiet --locked --workspace --manifest-path host/Cargo.toml --target-dir host/target || fail cargo-check
+
+# Cargo metadata includes optional, target-specific, build, and dev dependencies.
+host_metadata=$(${CARGO:-cargo} metadata --locked --no-deps --format-version 1 --manifest-path host/Cargo.toml) &&
+	printf '%s\n' "$host_metadata" | python3 -I -c '
+import json
+import sys
+from pathlib import Path
+
+packages = {package["manifest_path"]: package for package in json.load(sys.stdin)["packages"]}
+crates = Path("host/crates").resolve()
+allowed = {
+    "execution": set(),
+    "runtime": {("runv8-execution", str(crates / "execution"))},
+}
+for crate, dependencies in allowed.items():
+    name = f"runv8-{crate}"
+    package = packages.get(str(crates / crate / "Cargo.toml"))
+    if package is None or package["name"] != name:
+        sys.exit(f"gate: missing workspace package {name}")
+    for dependency in package["dependencies"]:
+        dep_name, dep_path = dependency["name"], dependency.get("path")
+        if (dep_name, dep_path) not in dependencies:
+            source = dep_path or dependency["source"]
+            sys.exit(f"gate: {name} cannot depend on {dep_name} ({source})")
+' || fail cargo-boundaries
 
 # Lazy Web API groups run after a module may have changed built-ins. Keep the factory wrapper
 # uniform and catch common ways of depending on ambient globals and iterators. Review still
 # checks what a factory can call and which intrinsics it takes from its private kit.
-for f in host/src/workers/web_api/*.js; do
+for f in host/src/adapters/workers/*/*.js; do
 	awk '
 		function reject() { print FILENAME ":" FNR ": invalid Web API group syntax"; bad = 1 }
 		FNR == 1 && $0 != "(function (kit) {" { reject() }
@@ -47,14 +72,14 @@ for f in host/src/workers/web_api/*.js; do
 done
 
 # The supervisor keeps its process records itself: no other part names them.
-if grep -rnF --include='*.go' -e ProcessRecordKind cmd internal | grep -v '^internal/supervisor/' >&2; then
+if grep -rnF --include='*.go' -e ProcessRecordKind cmd internal | grep -v '^internal/adapters/linux/process/supervisor/' >&2; then
 	fail supervisor-records
 fi
 
 # The Manager places at most as many tasks on a Host as the Host takes: the two
 # constants are written apart, in Go and in Rust.
-go_tasks=$(sed -n 's/^[[:space:]]*MaxTasksPerHost:[[:space:]]*\([0-9][0-9]*\),$/\1/p' cmd/runv8-manager/limits_linux_amd64.go)
-host_tasks=$(sed -n 's/^const MAX_TASKS: usize = \([0-9][0-9]*\);$/\1/p' host/src/host_runtime.rs)
+go_tasks=$(sed -n 's/^[[:space:]]*MaxTasksPerHost:[[:space:]]*\([0-9][0-9]*\),$/\1/p' internal/wiring/limits_linux_amd64.go)
+host_tasks=$(sed -n 's/^const MAX_TASKS: usize = \([0-9][0-9]*\);$/\1/p' host/src/driver/host_runtime.rs)
 [ -n "$go_tasks" ] && [ "$go_tasks" = "$host_tasks" ] || fail max-tasks
 
 # No product code calls the builtin recover(). The Create and Delete transitions

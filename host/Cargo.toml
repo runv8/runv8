@@ -3,12 +3,22 @@ name = "runv8-host"
 version = "0.2.1"
 edition = "2024"
 
+[workspace]
+members = ["crates/execution", "crates/runtime"]
+
+[workspace.package]
+version = "0.2.1"
+edition = "2024"
+publish = false
+
 [dependencies]
 http-body-util = "=0.1.4"
 hyper = { version = "=1.11.0", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio"] }
 libc = "0.2"
 ring = "=0.17.14"
+runv8-execution = { path = "crates/execution" }
+runv8-runtime = { path = "crates/runtime" }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

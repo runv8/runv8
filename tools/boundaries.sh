@@ -40,139 +40,211 @@ if [ "${1:-}" = report ]; then
 	exit 0
 fi
 
+# Check the full graph so standard-library and third-party imports are visible.
+# Domain packages share rules only within their area. Use cases and node state
+# can use those rules, and node use cases can also call node state. Wiring
+# supplies cross-area operations and adapters through the use cases' contracts.
+# The standard packages below support value handling, errors and coordination.
+# Check in review that domain uses time for values and fmt for formatting only.
+layer_violations=$(awk -v m="$module" '
+	function in_tree(p, root) { return p == root || index(p, root "/") == 1 }
+	{
+		from = substr($1, length(m) + 2)
+		split(from, path, "/")
+		area = path[2]
+		layer = path[3]
+		if (path[1] != "internal" || area !~ /^(workload|placement|node)$/) next
+		if (layer !~ /^(domain|usecase)$/ && !(area == "node" && layer == "state")) next
+		domain = m "/internal/" area "/domain"
+		for (i = 2; i <= NF; i++) {
+			to = $i
+			if (in_tree(to, domain)) continue
+			if (layer == "usecase" && area == "node" && in_tree(to, m "/internal/node/state")) continue
+			if (to ~ /^(crypto\/sha256|encoding\/binary|encoding\/hex|errors|fmt|math|path|strings|time|unicode\/utf8)$/) continue
+			if (layer == "usecase" && to ~ /^(bytes|context|iter|slices|sort|sync)$/) continue
+			if (layer == "state" && to == "sync") continue
+			print "boundaries: FAIL rule " layer " imports: " from " -> " to
+		}
+	}' <<GRAPH
+$graph
+GRAPH
+) || { echo "boundaries: the layer imports could not be checked" >&2; exit 1; }
+
 # Named rules: "name|from|to ...|reason" (to: one or more packages, space-separated).
-# The reason is also the package comment's sentence on what the package must not import.
+# The reason explains how the packages connect.
 rules=$(cat <<'RULES'
-manager-hostclient|internal/manager|internal/hostclient|the Manager does not import the Host client: it reaches Hosts through the Host pool
-manager-taskservice|internal/manager|internal/taskservice|the Manager does not import the task service: cmd wires it in, and the two meet only through interfaces
-manager-podfront|internal/manager|internal/podfront|the Manager does not import the Pod front: it declares the interface it needs and cmd wires the registry in
-hostpool|internal/hostpool|internal/manager internal/podfront internal/taskservice internal/launchsvc internal/rolerun|the Host pool imports neither the Manager nor another role: its user drives it through its methods and the interfaces it declares (Processes, EventHandler)
-launchsvc|internal/launchsvc|internal/manager internal/hostpool internal/podfront internal/taskservice internal/hostclient internal/supervisor|the launcher transport imports neither the Manager nor a role: the Manager is its Handler, and it knows only the wire (api, bundle) and the files it guards (fsguard)
-fsguard|internal/fsguard|internal/manager internal/hostpool internal/launchsvc internal/podfront internal/taskservice internal/hostclient internal/supervisor internal/rolerun internal/privatedir internal/diag internal/diaglog internal/bundle internal/hostproto internal/podcgroup internal/rootfs internal/stdio internal/version|fsguard is a leaf: it imports no product package but api, so every role can use it
-podfront|internal/podfront|internal/manager internal/hostpool internal/taskservice internal/launchsvc internal/hostclient|the Pod front imports neither the Manager nor another role: cmd wires it to the Manager (SetInvoke and the Manager's interfaces)
-taskservice|internal/taskservice|internal/manager internal/hostpool internal/podfront internal/launchsvc internal/hostclient internal/supervisor|the task service imports neither the Manager nor another role: it reaches the Manager only through the ManagerClient and ManagerRegistrar it is given
+manager-hostclient|internal/adapters/roles/manager|internal/adapters/hostlink/hostclient|the Manager reaches Hosts through the Host pool
+manager-taskservice|internal/adapters/roles/manager|internal/adapters/task/taskservice|wiring connects the Manager and the task service through their interfaces
+manager-podfront|internal/adapters/roles/manager|internal/adapters/http|wiring supplies the Pod front registry through the interface declared by the Manager
+hostpool|internal/adapters/hostlink/hostpool|internal/adapters/roles/manager internal/adapters/http internal/adapters/task/taskservice internal/adapters/bootstrap/launchsvc internal/adapters/roles/rolerun|the Host pool imports neither the Manager nor another role: its user drives it through its methods and the interfaces it declares (Processes, EventHandler)
+launchsvc|internal/adapters/bootstrap/launchsvc|internal/adapters/roles/manager internal/adapters/hostlink/hostpool internal/adapters/http internal/adapters/task/taskservice internal/adapters/hostlink/hostclient internal/adapters/linux/process/supervisor|the launcher transport imports neither the Manager nor a role: the Manager is its Handler, and it knows only the wire (api, bundle) and the files it guards (fsguard)
+fsguard|internal/adapters/linux/files/fsguard|internal/adapters/roles/manager internal/adapters/hostlink/hostpool internal/adapters/bootstrap/launchsvc internal/adapters/http internal/adapters/task/taskservice internal/adapters/hostlink/hostclient internal/adapters/linux/process/supervisor internal/adapters/roles/rolerun internal/adapters/linux/files/privatedir internal/adapters/logs/diag internal/adapters/logs/diaglog internal/adapters/oci internal/adapters/hostlink/hostproto internal/adapters/linux/cgroup internal/adapters/linux/rootfs internal/adapters/linux/stdio internal/version|fsguard is a leaf: it imports no product package but api, so every role can use it
+podfront|internal/adapters/http|internal/adapters/roles/manager internal/adapters/hostlink/hostpool internal/adapters/task/taskservice internal/adapters/bootstrap/launchsvc internal/adapters/hostlink/hostclient|wiring connects the Pod front to the Manager through SetInvoke and the Manager's interfaces
+taskservice|internal/adapters/task/taskservice|internal/adapters/roles/manager internal/adapters/hostlink/hostpool internal/adapters/http internal/adapters/bootstrap/launchsvc internal/adapters/hostlink/hostclient internal/adapters/linux/process/supervisor|the task service imports neither the Manager nor another role: it reaches the Manager only through the ManagerClient and ManagerRegistrar it is given
 RULES
 )
 
 allowed=$(cat <<'ALLOWED'
-cmd/containerd-shim-runv8-v2 -> internal/diag
-cmd/containerd-shim-runv8-v2 -> internal/diaglog
-cmd/containerd-shim-runv8-v2 -> internal/taskservice
-cmd/containerd-shim-runv8-v2 -> internal/version
-cmd/runv8-manager -> internal/api
-cmd/runv8-manager -> internal/bundle
-cmd/runv8-manager -> internal/criruntime
-cmd/runv8-manager -> internal/dedicatedjournal
-cmd/runv8-manager -> internal/diag
-cmd/runv8-manager -> internal/diaglog
-cmd/runv8-manager -> internal/egress
-cmd/runv8-manager -> internal/fsguard
-cmd/runv8-manager -> internal/hostpool
-cmd/runv8-manager -> internal/hostproto
-cmd/runv8-manager -> internal/keylock
-cmd/runv8-manager -> internal/launchsvc
-cmd/runv8-manager -> internal/manager
-cmd/runv8-manager -> internal/placement
-cmd/runv8-manager -> internal/podcgroup
-cmd/runv8-manager -> internal/podfront
-cmd/runv8-manager -> internal/privatedir
-cmd/runv8-manager -> internal/rolerun
-cmd/runv8-manager -> internal/supervisor
-cmd/runv8-manager -> internal/taskservice
-cmd/runv8-manager -> internal/timing
-internal/api -> internal/bundle
-internal/bundle -> internal/criruntime
-internal/bundle -> internal/hostproto
-internal/bundle -> internal/jsontext
-internal/bundle -> internal/podcgroup
-internal/dedicatedjournal -> internal/fsguard
-internal/dedicatedjournal -> internal/hostproto
-internal/dedicatedjournal -> internal/podcgroup
-internal/dedicatedjournal -> internal/privatedir
-internal/diag -> internal/api
-internal/diag -> internal/bundle
-internal/diaglog -> internal/diag
-internal/diaglog -> internal/version
-internal/egress -> internal/diag
-internal/egress -> internal/diaglog
-internal/egress -> internal/grant
-internal/egress -> internal/hostproto
-internal/fsguard -> internal/api
-internal/hostclient -> internal/diag
-internal/hostclient -> internal/diaglog
-internal/hostclient -> internal/grant
-internal/hostclient -> internal/hostproto
-internal/hostclient -> internal/logbuf
-internal/hostclient -> internal/timing
-internal/hostpool -> internal/api
-internal/hostpool -> internal/diag
-internal/hostpool -> internal/diaglog
-internal/hostpool -> internal/fsguard
-internal/hostpool -> internal/grant
-internal/hostpool -> internal/hostclient
-internal/hostpool -> internal/hostproto
-internal/hostpool -> internal/logbuf
-internal/hostpool -> internal/privatedir
-internal/hostpool -> internal/supervisor
-internal/hostpool -> internal/timing
-internal/hostproto -> internal/jsontext
-internal/launchsvc -> internal/api
-internal/launchsvc -> internal/bundle
-internal/launchsvc -> internal/fsguard
-internal/manager -> internal/api
-internal/manager -> internal/bundle
-internal/manager -> internal/criruntime
-internal/manager -> internal/diag
-internal/manager -> internal/diaglog
-internal/manager -> internal/fsguard
-internal/manager -> internal/grant
-internal/manager -> internal/hostpool
-internal/manager -> internal/hostproto
-internal/manager -> internal/launchsvc
-internal/manager -> internal/logbuf
-internal/manager -> internal/podcgroup
-internal/manager -> internal/privatedir
-internal/manager -> internal/rolerun
-internal/manager -> internal/supervisor
-internal/manager -> internal/timing
-internal/placement -> internal/bundle
-internal/placement -> internal/fsguard
-internal/placement -> internal/keylock
-internal/placement -> internal/privatedir
-internal/placement -> internal/systembus
-internal/podcgroup -> internal/criruntime
-internal/podfront -> internal/api
-internal/podfront -> internal/bundle
-internal/podfront -> internal/hostproto
-internal/podfront -> internal/keylock
-internal/podfront -> internal/podcgroup
-internal/podfront -> internal/rolerun
-internal/podfront -> internal/supervisor
-internal/podfront -> internal/timing
-internal/rolerun -> internal/diag
-internal/rolerun -> internal/diaglog
-internal/stdio -> internal/api
-internal/supervisor -> internal/dedicatedjournal
-internal/supervisor -> internal/diag
-internal/supervisor -> internal/diaglog
-internal/supervisor -> internal/fsguard
-internal/supervisor -> internal/hostproto
-internal/supervisor -> internal/keylock
-internal/supervisor -> internal/podcgroup
-internal/supervisor -> internal/systembus
-internal/taskservice -> internal/api
-internal/taskservice -> internal/bundle
-internal/taskservice -> internal/criruntime
-internal/taskservice -> internal/diag
-internal/taskservice -> internal/diaglog
-internal/taskservice -> internal/fsguard
-internal/taskservice -> internal/logbuf
-internal/taskservice -> internal/placement
-internal/taskservice -> internal/privatedir
-internal/taskservice -> internal/rolerun
-internal/taskservice -> internal/rootfs
-internal/taskservice -> internal/stdio
-internal/taskservice -> internal/version
+cmd/containerd-shim-runv8-v2 -> internal/adapters/bootstrap/shim
+cmd/containerd-shim-runv8-v2 -> internal/adapters/logs/diaglog
+cmd/runv8-image -> internal/adapters/image
+cmd/runv8-manager -> internal/wiring
+internal/adapters/bootstrap/launchsvc -> internal/adapters/linux/files/fsguard
+internal/adapters/bootstrap/launchsvc -> internal/adapters/oci
+internal/adapters/bootstrap/launchsvc -> internal/adapters/task/api
+internal/adapters/bootstrap/shim -> internal/adapters/logs/diag
+internal/adapters/bootstrap/shim -> internal/adapters/logs/diaglog
+internal/adapters/bootstrap/shim -> internal/adapters/task/taskservice
+internal/adapters/bootstrap/shim -> internal/version
+internal/adapters/containerd -> internal/adapters/task/criruntime/contract
+internal/adapters/crio -> internal/adapters/task/criruntime/contract
+internal/adapters/hostlink/hostclient -> internal/adapters/hostlink/grant
+internal/adapters/hostlink/hostclient -> internal/adapters/hostlink/hostproto
+internal/adapters/hostlink/hostclient -> internal/adapters/logs/diag
+internal/adapters/hostlink/hostclient -> internal/adapters/logs/diaglog
+internal/adapters/hostlink/hostclient -> internal/adapters/logs/logbuf
+internal/adapters/hostlink/hostclient -> internal/adapters/settings/timing
+internal/adapters/hostlink/hostpool -> internal/adapters/hostlink/grant
+internal/adapters/hostlink/hostpool -> internal/adapters/hostlink/hostclient
+internal/adapters/hostlink/hostpool -> internal/adapters/hostlink/hostproto
+internal/adapters/hostlink/hostpool -> internal/adapters/linux/files/fsguard
+internal/adapters/hostlink/hostpool -> internal/adapters/linux/files/privatedir
+internal/adapters/hostlink/hostpool -> internal/adapters/linux/process
+internal/adapters/hostlink/hostpool -> internal/adapters/linux/process/supervisor
+internal/adapters/hostlink/hostpool -> internal/adapters/logs/diag
+internal/adapters/hostlink/hostpool -> internal/adapters/logs/diaglog
+internal/adapters/hostlink/hostpool -> internal/adapters/logs/logbuf
+internal/adapters/hostlink/hostpool -> internal/adapters/settings/timing
+internal/adapters/hostlink/hostpool -> internal/adapters/task/api
+internal/adapters/hostlink/hostproto -> internal/adapters/jsontext
+internal/adapters/http -> internal/adapters/hostlink/hostproto
+internal/adapters/http -> internal/adapters/linux/cgroup
+internal/adapters/http -> internal/adapters/linux/process/supervisor
+internal/adapters/http -> internal/adapters/locking
+internal/adapters/http -> internal/adapters/oci
+internal/adapters/http -> internal/adapters/roles/rolerun
+internal/adapters/http -> internal/adapters/settings/timing
+internal/adapters/http -> internal/adapters/task/api
+internal/adapters/linux/cgroup -> internal/adapters/task/criruntime
+internal/adapters/linux/egress -> internal/adapters/hostlink/grant
+internal/adapters/linux/egress -> internal/adapters/hostlink/hostproto
+internal/adapters/linux/egress -> internal/adapters/logs/diag
+internal/adapters/linux/egress -> internal/adapters/logs/diaglog
+internal/adapters/linux/egress -> internal/node/usecase/access
+internal/adapters/linux/files/fsguard -> internal/adapters/task/api
+internal/adapters/linux/process/supervisor -> internal/adapters/hostlink/hostproto
+internal/adapters/linux/process/supervisor -> internal/adapters/linux/cgroup
+internal/adapters/linux/process/supervisor -> internal/adapters/linux/files/fsguard
+internal/adapters/linux/process/supervisor -> internal/adapters/locking
+internal/adapters/linux/process/supervisor -> internal/adapters/logs/diag
+internal/adapters/linux/process/supervisor -> internal/adapters/logs/diaglog
+internal/adapters/linux/process/supervisor -> internal/adapters/records/dedicatedjournal
+internal/adapters/linux/process/supervisor -> internal/adapters/systemd
+internal/adapters/linux/stdio -> internal/adapters/task/api
+internal/adapters/logs/diag -> internal/adapters/oci
+internal/adapters/logs/diag -> internal/adapters/task/api
+internal/adapters/logs/diaglog -> internal/adapters/logs/diag
+internal/adapters/logs/diaglog -> internal/version
+internal/adapters/oci -> internal/adapters/hostlink/hostproto
+internal/adapters/oci -> internal/adapters/jsontext
+internal/adapters/oci -> internal/adapters/linux/cgroup
+internal/adapters/oci -> internal/adapters/task/criruntime
+internal/adapters/oci -> internal/workload/domain
+internal/adapters/oci -> internal/workload/usecase
+internal/adapters/records/dedicatedjournal -> internal/adapters/hostlink/hostproto
+internal/adapters/records/dedicatedjournal -> internal/adapters/linux/cgroup
+internal/adapters/records/dedicatedjournal -> internal/adapters/linux/files/fsguard
+internal/adapters/records/dedicatedjournal -> internal/adapters/linux/files/privatedir
+internal/adapters/records/dedicatedjournal -> internal/node/domain/hosts
+internal/adapters/records/dedicatedjournal -> internal/node/usecase/recover
+internal/adapters/records/placement -> internal/adapters/linux/files/fsguard
+internal/adapters/records/placement -> internal/adapters/linux/files/privatedir
+internal/adapters/records/placement -> internal/adapters/locking
+internal/adapters/records/placement -> internal/adapters/oci
+internal/adapters/records/placement -> internal/adapters/systemd
+internal/adapters/roles/manager -> internal/adapters/bootstrap/launchsvc
+internal/adapters/roles/manager -> internal/adapters/hostlink/grant
+internal/adapters/roles/manager -> internal/adapters/hostlink/hostpool
+internal/adapters/roles/manager -> internal/adapters/hostlink/hostproto
+internal/adapters/roles/manager -> internal/adapters/linux/cgroup
+internal/adapters/roles/manager -> internal/adapters/linux/files/fsguard
+internal/adapters/roles/manager -> internal/adapters/linux/files/privatedir
+internal/adapters/roles/manager -> internal/adapters/linux/process/supervisor
+internal/adapters/roles/manager -> internal/adapters/logs/diag
+internal/adapters/roles/manager -> internal/adapters/logs/diaglog
+internal/adapters/roles/manager -> internal/adapters/logs/logbuf
+internal/adapters/roles/manager -> internal/adapters/oci
+internal/adapters/roles/manager -> internal/adapters/roles/rolerun
+internal/adapters/roles/manager -> internal/adapters/settings/timing
+internal/adapters/roles/manager -> internal/adapters/task/api
+internal/adapters/roles/manager -> internal/adapters/task/criruntime
+internal/adapters/roles/manager -> internal/node/domain/access
+internal/adapters/roles/manager -> internal/node/domain/hosts
+internal/adapters/roles/manager -> internal/node/domain/instance
+internal/adapters/roles/manager -> internal/node/domain/routing
+internal/adapters/roles/manager -> internal/node/state
+internal/adapters/roles/manager -> internal/node/usecase/create
+internal/adapters/roles/manager -> internal/node/usecase/invoke
+internal/adapters/roles/manager -> internal/node/usecase/observe
+internal/adapters/roles/manager -> internal/node/usecase/recover
+internal/adapters/roles/manager -> internal/node/usecase/start
+internal/adapters/roles/manager -> internal/node/usecase/stop
+internal/adapters/roles/manager -> internal/placement/domain
+internal/adapters/roles/manager -> internal/placement/usecase
+internal/adapters/roles/rolerun -> internal/adapters/logs/diag
+internal/adapters/roles/rolerun -> internal/adapters/logs/diaglog
+internal/adapters/settings -> internal/adapters/hostlink/hostproto
+internal/adapters/settings -> internal/adapters/logs/diag
+internal/adapters/settings -> internal/adapters/settings/timing
+internal/adapters/settings -> internal/node/domain/hosts
+internal/adapters/settings -> internal/placement/domain
+internal/adapters/task/api -> internal/adapters/oci
+internal/adapters/task/criruntime -> internal/adapters/containerd
+internal/adapters/task/criruntime -> internal/adapters/crio
+internal/adapters/task/criruntime -> internal/adapters/task/criruntime/contract
+internal/adapters/task/taskservice -> internal/adapters/linux/files/fsguard
+internal/adapters/task/taskservice -> internal/adapters/linux/files/privatedir
+internal/adapters/task/taskservice -> internal/adapters/linux/rootfs
+internal/adapters/task/taskservice -> internal/adapters/linux/stdio
+internal/adapters/task/taskservice -> internal/adapters/logs/diag
+internal/adapters/task/taskservice -> internal/adapters/logs/diaglog
+internal/adapters/task/taskservice -> internal/adapters/logs/logbuf
+internal/adapters/task/taskservice -> internal/adapters/oci
+internal/adapters/task/taskservice -> internal/adapters/records/placement
+internal/adapters/task/taskservice -> internal/adapters/roles/rolerun
+internal/adapters/task/taskservice -> internal/adapters/task/api
+internal/adapters/task/taskservice -> internal/adapters/task/criruntime
+internal/adapters/task/taskservice -> internal/version
+internal/node/usecase/access -> internal/node/domain/access
+internal/node/usecase/observe -> internal/node/domain/hosts
+internal/node/usecase/recover -> internal/node/domain/hosts
+internal/node/usecase/start -> internal/node/domain/instance
+internal/placement/usecase -> internal/placement/domain
+internal/wiring -> internal/adapters/bootstrap/launchsvc
+internal/wiring -> internal/adapters/hostlink/hostpool
+internal/wiring -> internal/adapters/hostlink/hostproto
+internal/wiring -> internal/adapters/http
+internal/wiring -> internal/adapters/linux/cgroup
+internal/wiring -> internal/adapters/linux/egress
+internal/wiring -> internal/adapters/linux/files/fsguard
+internal/wiring -> internal/adapters/linux/files/privatedir
+internal/wiring -> internal/adapters/linux/process/supervisor
+internal/wiring -> internal/adapters/locking
+internal/wiring -> internal/adapters/logs/diag
+internal/wiring -> internal/adapters/logs/diaglog
+internal/wiring -> internal/adapters/oci
+internal/wiring -> internal/adapters/records/dedicatedjournal
+internal/wiring -> internal/adapters/records/placement
+internal/wiring -> internal/adapters/roles/manager
+internal/wiring -> internal/adapters/roles/rolerun
+internal/wiring -> internal/adapters/settings
+internal/wiring -> internal/adapters/settings/timing
+internal/wiring -> internal/adapters/task/api
+internal/wiring -> internal/adapters/task/criruntime
+internal/wiring -> internal/adapters/task/taskservice
+internal/wiring -> internal/placement/domain
+internal/wiring -> internal/placement/usecase
+internal/workload/usecase -> internal/workload/domain
 ALLOWED
 )
 
@@ -180,9 +252,22 @@ ALLOWED
 # re-exports the type, so a package may use it without importing its owner.
 # Each must be listed here ("package.Name = package.Type").
 aliases_allowed=$(cat <<'ALIASES'
-internal/manager.FrontIdentity = internal/rolerun.Identity
-internal/manager.JSONMessage = internal/api.Message
-internal/podfront.FrontIdentity = internal/rolerun.Identity
+internal/adapters/http.FrontIdentity = internal/adapters/roles/rolerun.Identity
+internal/adapters/roles/manager.FrontIdentity = internal/adapters/roles/rolerun.Identity
+internal/adapters/roles/manager.JSONMessage = internal/adapters/task/api.Message
+internal/adapters/roles/manager.hostUsage = internal/node/state.ReservationUsage
+internal/adapters/roles/manager.invokeCorrelation = internal/node/state.InvokeCorrelation
+internal/adapters/roles/manager.taskEndWant = internal/node/domain/instance.EndMode
+internal/adapters/roles/manager.taskSettle = internal/node/domain/instance.Settlement
+internal/adapters/task/criruntime.Container = internal/adapters/task/criruntime/contract.Container
+internal/adapters/task/criruntime.EndedRuns = internal/adapters/crio.EndedRuns
+internal/adapters/task/criruntime.ExitMarkers = internal/adapters/crio.ExitMarkers
+internal/adapters/task/criruntime.ExitNotices = internal/adapters/task/criruntime/contract.ExitNotices
+internal/adapters/task/criruntime.Limits = internal/adapters/task/criruntime/contract.Limits
+internal/adapters/task/criruntime.NoExitNotices = internal/adapters/containerd.NoExitNotices
+internal/adapters/task/criruntime.Pod = internal/adapters/task/criruntime/contract.Pod
+internal/adapters/task/criruntime.RepeatedExit = internal/adapters/crio.RepeatedExit
+internal/wiring.configFile = internal/adapters/settings.File
 ALIASES
 )
 # find hands the names to awk itself, so that none is read again as a shell word, and ends with a failure
@@ -212,6 +297,10 @@ aliases=$(find cmd internal -name '*.go' ! -name '*_test.go' -exec awk -v m="$mo
 aliases=$(echo "$aliases" | sort -u) || exit 1
 
 failed=0
+if [ -n "$layer_violations" ]; then
+	echo "$layer_violations" >&2
+	failed=1
+fi
 while IFS='|' read -r name from targets reason; do
 	[ -n "$name" ] || continue
 	for to in $targets; do

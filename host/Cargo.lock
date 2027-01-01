@@ -641,6 +641,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "runv8-execution"
+version = "0.2.1"
+
+[[package]]
 name = "runv8-host"
 version = "0.2.1"
 dependencies = [
@@ -650,6 +654,8 @@ dependencies = [
  "hyper-util",
  "libc",
  "ring",
+ "runv8-execution",
+ "runv8-runtime",
  "rustls",
  "serde",
  "serde_json",
@@ -659,6 +665,13 @@ dependencies = [
  "tokio-rustls",
  "v8",
  "webpki-roots",
+]
+
+[[package]]
+name = "runv8-runtime"
+version = "0.2.1"
+dependencies = [
+ "runv8-execution",
 ]
 
 [[package]]

@@ -59,4 +59,4 @@ build:
 check:
 	sh tools/gate.sh
 	python3 -I tools/third-party-notices.py --check-local
-	$(CARGO) clippy --locked --all-targets --manifest-path $(HOST)/Cargo.toml --target-dir $(HOST)/target -- -D warnings $(CLIPPY_ALLOWED)
+	$(CARGO) clippy --locked --workspace --all-targets --manifest-path $(HOST)/Cargo.toml --target-dir $(HOST)/target -- -D warnings $(CLIPPY_ALLOWED)

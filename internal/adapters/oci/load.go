@@ -1,0 +1,311 @@
+package bundle
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+
+	"github.com/runv8/runv8/internal/adapters/task/criruntime"
+	"github.com/runv8/runv8/internal/workload/domain"
+	"github.com/runv8/runv8/internal/workload/usecase"
+)
+
+const (
+	MaxModuleBytes   = 1 << 20
+	MaxManifestBytes = 64 << 10
+	maxConfigBytes   = 1 << 20
+)
+
+var (
+	ErrInvalidBundle              = domain.ErrInvalidBundle
+	ErrInvalidIdentifier          = domain.ErrInvalidIdentifier
+	ErrInvalidAnnotations         = criruntime.ErrInvalidAnnotations
+	ErrInvalidManifest            = domain.ErrInvalidManifest
+	ErrUnsupportedManifestAPI     = domain.ErrUnsupportedManifestAPI
+	ErrUnsupportedManifestVersion = domain.ErrUnsupportedManifestVersion
+	ErrUnsupportedProfile         = errors.New("unsupported synthetic OCI profile")
+	ErrUnsupportedStopSignal      = domain.ErrUnsupportedStopSignal
+	ErrPathEscape                 = domain.ErrPathEscape
+	ErrModuleTooLarge             = errors.New("module exceeds the 1 MiB limit")
+	ErrManifestTooLarge           = errors.New("manifest exceeds the 64 KiB limit")
+	ErrFileTooLarge               = errors.New("file exceeds its read limit")
+	ErrNotRegularFile             = errors.New("bundle file is not a regular file")
+	ErrBirthTimeUnsupported       = errors.New("bundle filesystem does not report birth time")
+	ErrSecurePathUnsupported      = errors.New("secure bundle path resolution requires linux/amd64 openat2")
+)
+
+const (
+	AnnotationStopSignal  = "org.opencontainers.image.stopSignal"
+	AnnotationImageDigest = reservedAnnotationPrefix + "image-digest"
+	// AnnotationHostGroup is a Pod annotation naming the Host group, passed
+	// through by the container runtime where it is configured to.
+	AnnotationHostGroup = podAnnotationPrefix + "host-group"
+
+	// podAnnotationPrefix and reservedAnnotationPrefix are the one domain the
+	// product names, runv8.dev, in its two spellings: a Kubernetes annotation
+	// takes the domain as a prefix, an OCI annotation reverses it. A change of
+	// domain changes both here.
+	podAnnotationPrefix      = "runv8.dev/"
+	reservedAnnotationPrefix = "dev.runv8."
+
+	ContainerTypeSandbox   = domain.ContainerTypeSandbox
+	ContainerTypeContainer = domain.ContainerTypeContainer
+	EngineAPI              = domain.EngineAPI
+)
+
+// Manifest identifies the single module supported by the bundle profile.
+type Manifest struct {
+	FormatVersion int    `json:"format_version"`
+	Entrypoint    string `json:"entrypoint"`
+	EngineAPI     string `json:"engine_api"`
+}
+
+// Bundle owns a private copy of the module bytes. Code returns another copy so
+// callers cannot mutate the bytes covered by Digest.
+//
+// Digest is the module SHA-256 as bare lowercase hex: the one representation
+// carried unchanged by CreateRequest.BundleDigest, the manager task record and
+// the host wire's Prepare.module_digest. ImageDigest
+// is the separate OCI image digest and keeps its "sha256:" prefix. A sandbox
+// bundle has no module, so its Digest is empty.
+type Bundle struct {
+	// RootPath is the OCI root.path: where the rootfs is, or where a runtime
+	// that passes the rootfs as mounts expects it.
+	RootPath string
+	Identity Identity
+	// CgroupsPath and CgroupParent are copied from the same validated config
+	// as the sandbox identity; the Pod lookup must not reopen an unchecked config.
+	CgroupsPath  string
+	CgroupParent string
+	// NetworkNSPath is the Pod's network namespace a sandbox config names
+	// (a CRI pins it under a directory of its own); the Front listens there.
+	NetworkNSPath string
+	// Namespace and HostGroup feed the Manager's group_by policy.
+	Namespace        string
+	HostGroup        string
+	ContainerType    string
+	AnnotationFamily string
+	SandboxID        string
+	// PodLimits is what a sandbox bundle says of its Pod's limits; the
+	// launcher and the Manager decide on it before a task service starts.
+	PodLimits PodLimits
+	// DedicatedLimits contains OCI app limits for the dedicated cgroup caller to enforce.
+	DedicatedLimits *DedicatedLimits
+	Digest          string
+	module          []byte
+	env             map[string]string
+	// bindingMounts is what Bindings judges.
+	bindingMounts []bindingMount
+}
+
+// Code returns a copy of the module bytes pinned by this Bundle.
+func (b Bundle) Code() []byte {
+	return bytes.Clone(b.module)
+}
+
+// Environment returns the app's environment without exposing the pinned copy.
+func (b Bundle) Environment() map[string]string {
+	return maps.Clone(b.env)
+}
+
+// LoadConfig validates config.json alone and reads no module: it identifies a
+// bundle whose rootfs is not mounted yet, as when the launcher starts for a
+// runtime that passes the rootfs as mounts. Create still pins the module with LoadRoot.
+// The caller authenticates the bundle root walk and passes its pinned proc-fd
+// path when this identity will authorize a Create or CLI delete; LoadConfig
+// alone does not establish trust in a pathname.
+func LoadConfig(ctx context.Context, bundleDir string) (Bundle, error) {
+	return load(ctx, bundleDir, false, nil)
+}
+
+// LoadDedicatedConfig opts into the dedicated-cgroup resource policy.
+// The caller must establish and enforce the exact Pod cgroup before execution.
+func LoadDedicatedConfig(ctx context.Context, bundleDir string) (Bundle, error) {
+	return load(ctx, bundleDir, true, nil)
+}
+
+// LoadRoot validates config.json and reads application code through a borrowed
+// root directory FD. The caller has checked and pinned that root and retains
+// ownership of the descriptor. The bundle's root.path is not reopened.
+func LoadRoot(ctx context.Context, bundleDir string, rootFD int) (Bundle, error) {
+	return load(ctx, bundleDir, false, rootModules(rootFD))
+}
+
+// LoadDedicatedRoot applies the dedicated policy and reads code through rootFD.
+func LoadDedicatedRoot(ctx context.Context, bundleDir string, rootFD int) (Bundle, error) {
+	return load(ctx, bundleDir, true, rootModules(rootFD))
+}
+
+func load(ctx context.Context, bundleDir string, dedicated bool, root *usecase.ModuleSource) (Bundle, error) {
+	source := usecase.ConfigSource[runtimeConfig, Identity]{
+		Read: func(directory string) ([]byte, Identity, func(), error) {
+			data, identity, fd, err := readConfig(directory)
+			if err != nil {
+				return nil, Identity{}, nil, fmt.Errorf("read OCI config: %w", err)
+			}
+			return data, identity, func() { _ = closeRootFS(fd) }, nil
+		},
+		Decode: func(data []byte) (runtimeConfig, string, error) {
+			config, err := parseRuntimeConfigPolicy(data, dedicated)
+			return config, config.containerType, err
+		},
+	}
+	loaded, err := usecase.Load(ctx, bundleDir, source, root)
+	if err != nil {
+		return Bundle{}, err
+	}
+	config := loaded.Config
+	return Bundle{
+		Identity:         loaded.Identity,
+		RootPath:         config.rootPath,
+		CgroupsPath:      config.cgroupsPath,
+		CgroupParent:     config.cgroupParent,
+		NetworkNSPath:    config.networkNSPath,
+		Namespace:        config.namespace,
+		HostGroup:        config.hostGroup,
+		ContainerType:    config.containerType,
+		AnnotationFamily: config.annotationFamily,
+		SandboxID:        config.sandboxID,
+		PodLimits:        config.podLimits,
+		env:              config.env,
+		bindingMounts:    config.bindingMounts,
+		DedicatedLimits:  config.dedicatedLimits,
+		module:           loaded.Code,
+		Digest:           loaded.Digest,
+	}, nil
+}
+
+func rootModules(rootFD int) *usecase.ModuleSource {
+	return &usecase.ModuleSource{
+		CheckRoot: func() error {
+			if rootFD < 0 {
+				return fmt.Errorf("%w: invalid root descriptor", ErrInvalidBundle)
+			}
+			return nil
+		},
+		ReadManifest: func() (domain.Manifest, error) {
+			data, err := readRootFile(rootFD, "runv8/manifest.json", MaxManifestBytes)
+			if errors.Is(err, ErrFileTooLarge) {
+				return domain.Manifest{}, ErrManifestTooLarge
+			}
+			if err != nil {
+				return domain.Manifest{}, fmt.Errorf("read runv8 manifest: %w", err)
+			}
+			manifest, err := decodeManifest(data)
+			return domain.Manifest(manifest), err
+		},
+		ReadModule: func(entrypoint string) ([]byte, error) {
+			module, err := readRootFile(rootFD, entrypoint, MaxModuleBytes)
+			if errors.Is(err, ErrFileTooLarge) {
+				return nil, ErrModuleTooLarge
+			}
+			if err != nil {
+				return nil, fmt.Errorf("read runv8 module: %w", err)
+			}
+			if len(module) > MaxModuleBytes {
+				return nil, ErrModuleTooLarge
+			}
+			return module, nil
+		},
+	}
+}
+
+func decodeManifest(data []byte) (Manifest, error) {
+	if len(data) > MaxManifestBytes {
+		return Manifest{}, ErrManifestTooLarge
+	}
+	if err := rejectDuplicateJSONKeys(data); err != nil {
+		return Manifest{}, fmt.Errorf("%w: %v", ErrInvalidManifest, err)
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var manifest Manifest
+	if err := decoder.Decode(&manifest); err != nil {
+		return Manifest{}, fmt.Errorf("%w: %v", ErrInvalidManifest, err)
+	}
+	if err := requireJSONEOF(decoder); err != nil {
+		return Manifest{}, fmt.Errorf("%w: %v", ErrInvalidManifest, err)
+	}
+	return manifest, nil
+}
+
+func rejectDuplicateJSONKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := consumeJSONValue(decoder); err != nil {
+		return err
+	}
+	return requireJSONEOF(decoder)
+}
+
+func consumeJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delimiter, isDelimiter := token.(json.Delim)
+	if !isDelimiter {
+		return nil
+	}
+
+	switch delimiter {
+	case '{':
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return fmt.Errorf("object key is not a string")
+			}
+			if _, duplicate := seen[key]; duplicate {
+				return fmt.Errorf("duplicate object key %q", key)
+			}
+			seen[key] = struct{}{}
+			if err := consumeJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		end, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if end != json.Delim('}') {
+			return fmt.Errorf("unterminated JSON object")
+		}
+	case '[':
+		for decoder.More() {
+			if err := consumeJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		end, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if end != json.Delim(']') {
+			return fmt.Errorf("unterminated JSON array")
+		}
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delimiter)
+	}
+	return nil
+}
+
+func requireJSONEOF(decoder *json.Decoder) error {
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return fmt.Errorf("multiple JSON values")
+		}
+		return err
+	}
+	return nil
+}
