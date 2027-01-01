@@ -12,6 +12,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const gatewayStopPrefix = "gateway-stop-"
+
 // gatewayStopEvidenceName binds each record to a unit and an invocation.
 func gatewayStopEvidenceName(instance string, invocation [16]byte) (string, []byte, error) {
 	if !id128(instance) || invocation == [16]byte{} {
@@ -22,7 +24,7 @@ func gatewayStopEvidenceName(instance string, invocation [16]byte) (string, []by
 		return "", nil, err
 	}
 	data := append(id, invocation[:]...)
-	return "gateway-stop-" + instance + "-" + hex.EncodeToString(invocation[:]), data, nil
+	return gatewayStopPrefix + instance + "-" + hex.EncodeToString(invocation[:]), data, nil
 }
 
 // StoreGatewayStopEvidence records a stopped unit and its known old invocation.

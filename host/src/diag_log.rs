@@ -27,6 +27,8 @@ pub(super) enum Event {
     Exit(Exit),
     WorkerPanic(mpsc::Sender<()>),
     HeapLimitReached,
+    /// V8 refused a built-in script's code cache: isolates compile the source from now on.
+    CodeCacheRefused(&'static str),
     Connection(ConnectionEvent),
     Isolate(IsolateEvent),
     Wire {
@@ -439,6 +441,7 @@ impl Event {
             Self::Exit(_) => (Level::Error, "host.exit"),
             Self::WorkerPanic(_) => (Level::Error, "worker.panic"),
             Self::HeapLimitReached => (Level::Warn, "heap.limit_reached"),
+            Self::CodeCacheRefused(_) => (Level::Warn, "host.code_cache_refused"),
             Self::Connection(ConnectionEvent::Closed) => (Level::Info, "host.connection_closed"),
             Self::Connection(ConnectionEvent::Lost(_)) => (Level::Warn, "host.connection_lost"),
             Self::Connection(ConnectionEvent::Violation(_)) => (Level::Warn, "wire.violation"),
@@ -704,6 +707,10 @@ impl Emitter {
 
     pub(super) fn heap_limit_reached(&self) {
         self.emit(Event::HeapLimitReached);
+    }
+
+    pub(super) fn code_cache_refused(&self, source: &'static str) {
+        self.emit(Event::CodeCacheRefused(source));
     }
 
     pub(super) fn wire(
@@ -990,6 +997,10 @@ fn write_entry(
         }
         Event::HeapLimitReached => {
             line.push_str(r#","reason":"heap_limit","scope":"host","next":"operator""#);
+        }
+        Event::CodeCacheRefused(source) => {
+            let source = serde_json::to_string(source).unwrap();
+            write!(line, r#","scope":"host","next":"none","source":{source}"#).unwrap();
         }
         Event::Connection(ConnectionEvent::Closed) => {
             line.push_str(r#","reason":"eof","scope":"host""#);

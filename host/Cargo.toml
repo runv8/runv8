@@ -1,6 +1,6 @@
 [package]
 name = "runv8-host"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 
 [dependencies]
@@ -8,14 +8,19 @@ http-body-util = "=0.1.4"
 hyper = { version = "=1.11.0", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio"] }
 libc = "0.2"
+ring = "=0.17.14"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+subtle = { version = "=2.6.1", default-features = false }
 thiserror = "2"
 tokio = { version = "=1.53.1", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12"] }
 v8 = "=158.1.0"
 webpki-roots = "=1.0.10"
+
+[build-dependencies]
+cc = "=1.4.1"
 
 [profile.dev]
 opt-level = 1

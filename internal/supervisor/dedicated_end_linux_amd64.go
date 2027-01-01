@@ -75,12 +75,13 @@ func (MountKiller) Kill(ctx context.Context, r dedicatedjournal.Record) error {
 	return err
 }
 
-// killLeaf writes cgroup.kill to the leaf cgroup leaf is open on. A leaf that
-// vanishes under the write (or is already gone) is what the kill wants, so
-// ENOENT, ENODEV and ESTALE are success. It is the one place a dedicated Host's
-// cgroup is killed.
+// killLeaf writes cgroup.kill on the same mount as the pinned leaf. A leaf
+// that is already gone or vanishes during the operation needs no kill.
 func killLeaf(leaf *os.File) error {
-	err := writeAtFile(int(leaf.Fd()), "cgroup.kill", []byte("1"))
+	control, err := OpenCgroupControl(int(leaf.Fd()), "cgroup.kill", unix.O_WRONLY)
+	if err == nil {
+		err = writeAndCloseFile(control, []byte("1"))
+	}
 	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENODEV) || errors.Is(err, unix.ESTALE) {
 		return nil
 	}

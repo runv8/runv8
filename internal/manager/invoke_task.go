@@ -2,7 +2,6 @@ package manager
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -19,8 +18,9 @@ import (
 
 // invokeOutcome is what an Invoke's applier hands its caller.
 type invokeOutcome struct {
-	output json.RawMessage
-	err    error
+	output  hostproto.InvokeResult
+	release func()
+	err     error
 }
 
 // invokeAdmitsLocked is the record's part of the test an Invoke passes in the
@@ -41,8 +41,9 @@ func (m *Manager) invokeAdmitsLocked(task *taskRecord) bool {
 // correlation, one of invokes and one of the Host life's calls, and writes
 // the Invoke in this hold: built, its request built and checked before this
 // hold, so only its sequence is written here (Backend.CallBuilt, which
-// never waits). The outcome comes on the returned channel.
-func (m *Manager) writeTaskInvokeLocked(ctx context.Context, task *taskRecord, request InvokeRequest, built *hostproto.InvokeBuild) (<-chan invokeOutcome, error) {
+// never waits). The returned channel holds the outcome or a marker from the
+// caller that it has stopped waiting.
+func (m *Manager) writeTaskInvokeLocked(ctx context.Context, task *taskRecord, request InvokeRequest, built *hostproto.InvokeBuild) (chan invokeOutcome, error) {
 	switch {
 	case m.poisoned || m.lifecycleContext().Err() != nil:
 		return nil, ErrManagerNotReady
@@ -81,8 +82,26 @@ func (m *Manager) writeTaskInvokeLocked(ctx context.Context, task *taskRecord, r
 	if task.fetches && m.deps.Egress != nil {
 		m.deps.Egress.Road(task.backend)
 	}
-	task.backend.CallBuilt(m.hostCallContext(ctx), built.Sequenced(sequence),
-		func(result hostpool.CallResult) { out <- m.applyInvokeCall(task, life, sequence, result) })
+	task.backend.CallBuilt(m.hostCallContext(ctx), built.Sequenced(sequence), func(result hostpool.CallResult) {
+		outcome := m.applyInvokeCall(task, life, sequence, result)
+		if outcome.err == nil {
+			// The Host client still counts this output. Take the HTTP
+			// reservation before handing it to the waiting Front.
+			size := int64(len(outcome.output.OutputJSON)) + int64(len(outcome.output.Body))
+			outcome.release = m.frontResponses.reserve(task.SandboxID, size)
+			if outcome.release == nil {
+				outcome = invokeOutcome{err: ErrResourceExhausted}
+			}
+		}
+		select {
+		case out <- outcome:
+		default:
+			// The caller left its marker in the slot.
+			if outcome.release != nil {
+				outcome.release()
+			}
+		}
+	})
 	return out, nil
 }
 
@@ -92,7 +111,8 @@ func (m *Manager) writeTaskInvokeLocked(ctx context.Context, task *taskRecord, r
 // once invokes is 0 (row 5).
 func (m *Manager) applyInvokeCall(task *taskRecord, life *hostLife, sequence uint64, result hostpool.CallResult) invokeOutcome {
 	// An answer's result, most of which is its output, was decoded by the
-	// client that read it; one that was not is decoded here, before the hold.
+	// client that read it. An unparsed legacy answer can be decoded here
+	// before the hold. An encoded byte response requires the client's room.
 	invoked := invokeDecoded{decoded: result.Decoded}
 	if result.Outcome == hostpool.CallAnswered && result.Response.Error == nil && invoked.decoded == nil {
 		invoked.decoded, invoked.err = hostproto.DecodeResult(hostproto.MethodInvoke, result.Response.Result)
@@ -223,7 +243,7 @@ func (m *Manager) applyInvokeResultLocked(task *taskRecord, life *hostLife, sequ
 	if err := m.retireInvokeCorrelationLocked(task, index, nil); err != nil {
 		return invokeOutcome{err: ErrResultUnknown}
 	}
-	return invokeOutcome{output: json.RawMessage(invoked.OutputJSON)}
+	return invokeOutcome{output: invoked}
 }
 
 // invokeAnswerFailed identifies the nonterminal failures the Manager accepts

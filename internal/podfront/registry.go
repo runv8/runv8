@@ -11,12 +11,13 @@ import (
 	"syscall"
 	"time"
 
-	"encoding/json"
 	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/keylock"
 	"github.com/runv8/runv8/internal/podcgroup"
 	"github.com/runv8/runv8/internal/rolerun"
 	"github.com/runv8/runv8/internal/supervisor"
+	"github.com/runv8/runv8/internal/timing"
 	"golang.org/x/sys/unix"
 )
 
@@ -45,6 +46,8 @@ var (
 type RegistryConfig struct {
 	ManagerBootID  string
 	StartupTimeout time.Duration
+	// Times are those in force: each Front serves its HTTP requests by them.
+	Times timing.Times
 }
 
 // RegistryDependencies: Runs holds the sandboxes' Fronts as runs of the
@@ -170,7 +173,7 @@ type frontRetiredRecord struct {
 }
 
 func NewRegistry(config RegistryConfig, dependencies RegistryDependencies) (*Registry, error) {
-	if config.ManagerBootID == "" || config.StartupTimeout < 0 || dependencies.Runs == nil || dependencies.LifetimeContext == nil {
+	if config.ManagerBootID == "" || config.StartupTimeout < 0 || config.Times.Check() != nil || dependencies.Runs == nil || dependencies.LifetimeContext == nil {
 		return nil, ErrInvalidRegistryConfig
 	}
 	lifetime, cancelLifetime := context.WithCancel(dependencies.LifetimeContext)
@@ -266,7 +269,7 @@ func (r *Registry) SetHandlers(failed func(context.Context, FrontIdentity) error
 // SetInvoke installs, once and before the first Ensure, the Manager call that
 // answers the Fronts' requests. The parameter is DirectInvoke's unnamed type,
 // so that the Manager can declare the method without this package.
-func (r *Registry) SetInvoke(invoke func(ctx context.Context, sandboxID, requestID, inputJSON string) (output json.RawMessage, code, message string)) error {
+func (r *Registry) SetInvoke(invoke func(ctx context.Context, sandboxID, requestID, inputJSON string) (output hostproto.InvokeResult, release func(), code, message string)) error {
 	if invoke == nil {
 		return ErrInvokeUnset
 	}
@@ -398,7 +401,8 @@ func (r *Registry) ensureLocked(sandboxID string, pod *podcgroup.Target) (FrontI
 	}
 	netnsPath := frontNetNS(pod)
 	config := FrontConfig{Runner: r.runs, SandboxID: sandboxID, NetNSPath: netnsPath, Invoke: r.invoke, ListenPodHTTP: r.listenPodHTTP,
-		Ending: r.endingHandler, Listening: func(listener net.Listener) func() { return r.listening(sandboxID, listener) }}
+		Ending: r.endingHandler, Listening: func(listener net.Listener) func() { return r.listening(sandboxID, listener) },
+		Times: r.config.Times}
 	if pod != nil {
 		config.NetNS = NetNSIdentity{Device: pod.NetworkNSDevice, Inode: pod.NetworkNSInode}
 	}

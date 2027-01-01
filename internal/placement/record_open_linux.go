@@ -9,8 +9,12 @@ import "golang.org/x/sys/unix"
 // where it may not replace), so the record stays as it was until the mount is
 // gone. With O_CREAT the file is made with mode 0600.
 func openRecord(dir int, name string, flags int) (int, error) {
+	// openat2 accepts only path flags for O_PATH. There is no I/O to block.
+	if flags&unix.O_PATH == 0 {
+		flags |= unix.O_NONBLOCK
+	}
 	how := unix.OpenHow{
-		Flags:   uint64(flags | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK),
+		Flags:   uint64(flags | unix.O_NOFOLLOW | unix.O_CLOEXEC),
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
 	}
 	if flags&unix.O_CREAT != 0 {

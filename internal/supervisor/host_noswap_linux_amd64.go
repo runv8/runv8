@@ -9,11 +9,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 var errHostTasksChanging = errors.New("Host task set changed during census")
@@ -53,7 +56,7 @@ func configureHostCgroup(fd int, memoryMax uint64) error {
 		if err := writeAtFile(fd, control.name, []byte(control.value)); err != nil {
 			return fmt.Errorf("set Host %s: %w", control.name, err)
 		}
-		data, err := readAtFile(fd, control.name, 128)
+		data, err := readCgroupControlAt(fd, control.name)
 		if err != nil {
 			return fmt.Errorf("read Host %s: %w", control.name, err)
 		}
@@ -75,36 +78,13 @@ func (s *Supervisor) CheckHostNoSwap(ctx context.Context, identity ProcessIdenti
 	if s == nil || s.state == nil || ctx == nil || identity.Validate() != nil || identity.Role != RoleHost {
 		return ErrIdentityMismatch
 	}
-	unlock, locked := s.state.locks.LockUnless(identity.SpawnID, ctx.Done(), nil)
-	if !locked {
-		return ctx.Err()
-	}
-	defer unlock()
+	return s.checkProcessObservation(ctx, identity, func(process ProcessRecord) error {
+		return s.observeHostNoSwap(ctx, process)
+	})
+}
+
+func (s *Supervisor) observeHostNoSwap(ctx context.Context, process ProcessRecord) error {
 	if err := ctx.Err(); err != nil {
-		return err
-	}
-	process, err := s.loadRecord(identity)
-	if err != nil {
-		return err
-	}
-	if err := recordStateLiveness(process.State); err != nil {
-		return err
-	}
-	managed := s.managedFor(identity)
-	s.state.mu.Lock()
-	ready := managed != nil && readySeen(s.state.active, managed, identity)
-	s.state.mu.Unlock()
-	if !ready {
-		return ErrNotLive
-	}
-	pidfd, owned, err := s.pidfdFor(identity, managed)
-	if err != nil {
-		return err
-	}
-	if owned {
-		defer syscall.Close(pidfd)
-	}
-	if err := incarnationLive(pidfd, identity.PID, identity.StartTimeTicks); err != nil {
 		return err
 	}
 	if err := s.verifyRoot(); err != nil {
@@ -116,33 +96,13 @@ func (s *Supervisor) CheckHostNoSwap(ctx context.Context, identity ProcessIdenti
 		return err
 	}
 	defer leaf.Close()
-	// The leaf lies below the Supervisor's own subtree for a shared Host and
-	// below the Pod's cgroup for a dedicated one: cgroupBase names where.
-	_, leafPath, ok := s.cgroupBase(process.CgroupPath)
-	if !ok {
-		return ErrIdentityMismatch
-	}
-	expected, err := cgroupProcPath(leafPath)
+	expected, err := s.expectedCgroupPath(process)
 	if err != nil {
 		return err
 	}
-	censusErr := retryHostTaskCensus(ctx, func() error {
+	return retryHostTaskCensus(ctx, func() error {
 		return checkHostNoSwapFiles(ctx, int(leaf.Fd()), process.PID, expected, "/proc")
 	})
-	// The final pidfd poll runs whatever the census found: a proof it gives
-	// (not live, another start time) answers before a census that could not
-	// tell.
-	liveErr := incarnationLive(pidfd, identity.PID, identity.StartTimeTicks)
-	if errors.Is(liveErr, ErrNotLive) || errors.Is(liveErr, ErrIdentityMismatch) {
-		return liveErr
-	}
-	if censusErr != nil {
-		return censusErr
-	}
-	if liveErr != nil {
-		return liveErr
-	}
-	return ctx.Err()
 }
 
 func checkHostNoSwapFiles(ctx context.Context, leafFD, pid int, expected, procRoot string) error {
@@ -165,26 +125,26 @@ func checkHostNoSwapFiles(ctx context.Context, leafFD, pid int, expected, procRo
 	if err != nil || len(before) == 0 {
 		return errors.Join(ErrLivenessUnknown, err)
 	}
-	var threads map[string]bool
-	for _, name := range []string{"cgroup.procs", "cgroup.threads"} {
-		data, err := readAtFile(leafFD, name, 1<<20)
-		if err != nil {
-			return fmt.Errorf("%w: read %s: %v", ErrLivenessUnknown, name, err)
+	found, err := cgroupHasPID(ctx, leafFD, pid)
+	if err != nil {
+		return fmt.Errorf("%w: read cgroup.procs: %w", ErrLivenessUnknown, err)
+	}
+	if !found {
+		return ErrIdentityMismatch
+	}
+	threads := make(map[int]bool, len(before))
+	for _, tid := range before {
+		id, _ := strconv.Atoi(tid) // hostTaskNames validated it.
+		threads[id] = false
+	}
+	err = walkCgroupIDs(ctx, leafFD, "cgroup.threads", func(tid int) bool {
+		if _, wanted := threads[tid]; wanted {
+			threads[tid] = true
 		}
-		// A list read whole but not made of IDs says nothing; one made of
-		// IDs that lacks the Host's names another membership.
-		members := make(map[string]bool)
-		for _, member := range strings.Fields(string(data)) {
-			if id, err := strconv.Atoi(member); err != nil || id <= 0 {
-				return fmt.Errorf("%w: malformed %s", ErrLivenessUnknown, name)
-			}
-			members[member] = true
-		}
-		if name == "cgroup.threads" {
-			threads = members
-		} else if !members[strconv.Itoa(pid)] {
-			return ErrIdentityMismatch
-		}
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("%w: read cgroup.threads: %w", ErrLivenessUnknown, err)
 	}
 	for _, tid := range before {
 		if err := ctx.Err(); err != nil {
@@ -197,7 +157,7 @@ func checkHostNoSwapFiles(ctx context.Context, leafFD, pid int, expected, procRo
 			}
 			return fmt.Errorf("%w: open task %s: %v", ErrLivenessUnknown, tid, err)
 		}
-		data, readErr := readAtFile(fd, "cgroup", 4096)
+		data, readErr := readKernelControlAt(fd, "cgroup", unix.PROC_SUPER_MAGIC)
 		closeErr := syscall.Close(fd)
 		if readErr != nil || closeErr != nil {
 			if (errors.Is(readErr, os.ErrNotExist) || errors.Is(readErr, syscall.ESRCH)) && closeErr == nil {
@@ -205,22 +165,11 @@ func checkHostNoSwapFiles(ctx context.Context, leafFD, pid int, expected, procRo
 			}
 			return errors.Join(ErrLivenessUnknown, readErr, closeErr)
 		}
-		// The unified row names the thread's cgroup; a file without one
-		// says nothing.
-		unified, matched := false, false
-		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(line, "0::") {
-				unified = true
-				matched = matched || line == "0::"+expected
-			}
+		if err := checkCgroupPath(data, expected); err != nil {
+			return fmt.Errorf("task %s cgroup membership: %w", tid, err)
 		}
-		if !unified {
-			return fmt.Errorf("%w: task %s has no unified cgroup row", ErrLivenessUnknown, tid)
-		}
-		if !matched {
-			return ErrIdentityMismatch
-		}
-		if !threads[tid] {
+		id, _ := strconv.Atoi(tid)
+		if !threads[id] {
 			return errHostTasksChanging
 		}
 	}
@@ -231,10 +180,10 @@ func checkHostNoSwapFiles(ctx context.Context, leafFD, pid int, expected, procRo
 	if err != nil {
 		return err
 	}
-	if strings.Join(before, ",") != strings.Join(after, ",") {
+	if !slices.Equal(before, after) {
 		return errHostTasksChanging
 	}
-	data, err := readAtFile(leafFD, "memory.swap.max", 128)
+	data, err := readCgroupControlAt(leafFD, "memory.swap.max")
 	if err != nil {
 		return err
 	}

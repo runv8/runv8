@@ -627,6 +627,7 @@ func (h *DirectOwner) Close() error {
 func (h *DirectOwner) Create(ctx context.Context, request api.CreateRequest) (api.Created, error) {
 	request.BundleIdentity = cloneBundleIdentity(request.BundleIdentity)
 	request.Env = maps.Clone(request.Env)
+	request.Bindings = request.Bindings.Clone()
 	r := directCall(h, ctx, api.MethodCreate, func(ctx context.Context, owner ownerEndpoint) (api.Created, error) {
 		return h.server.ownerCreate(ctx, owner, request)
 	})

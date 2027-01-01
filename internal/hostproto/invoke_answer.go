@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// A Host writes a successful Invoke's answer in one form: the version, the
+// The legacy form of a successful Invoke's answer contains the version, the
 // request ID and a result holding output_json alone, with no space between
 // them. These are its fixed parts.
 var (
@@ -20,10 +20,10 @@ var (
 
 // DecodeInvokeAnswer reads a successful Invoke's answer written in that form,
 // going over its output once instead of at every step of the general
-// decoding. When ok, response is what DecodeResponse gives for body and result
-// what DecodeResult(MethodInvoke, response.Result) gives, which shares body's
-// bytes. Every other message, valid or not, is not ok and is left to those two,
-// which accept or refuse it.
+// decoding. When ok, response matches DecodeResponse with its Result borrowing
+// body's bytes, and result matches DecodeResult(MethodInvoke, response.Result).
+// A byte response starts its result with body_base64 and goes through general
+// decoding.
 func DecodeInvokeAnswer(body []byte) (response Response, result InvokeResult, ok bool) {
 	rest, found := bytes.CutPrefix(body, invokeAnswerHead)
 	if !found {

@@ -2,6 +2,8 @@
 
 This page starts with the containerd that k3s brings. For CRI-O, under k3s or another Kubernetes distribution, see [With CRI-O](#with-cri-o); what is not repeated there is the same.
 
+If only some nodes in the cluster will run runv8, first [restrict both RuntimeClasses to those nodes](#installing-on-selected-nodes).
+
 ```sh
 make                      # the three Go binaries (-trimpath) and the Host (release build). The Host needs RUSTY_V8_ARCHIVE (see the Quick start in ../README.md)
 sudo sh deploy/install.sh
@@ -19,6 +21,8 @@ sudo sh deploy/install.sh --single-manager
 sudo systemctl restart k3s   # after you switch layouts (the drop-in of the k3s unit changes)
 ```
 
+For shared sandboxes left behind during a switch, see [Recovering after a layout switch](#recovering-after-a-layout-switch).
+
 What `install.sh` installs (the executables in `bin/`, and what both layouts install; with `--cri-o`, the containerd drop-in is replaced by the files of [With CRI-O](#with-cri-o)):
 
 | File | Where |
@@ -26,7 +30,7 @@ What `install.sh` installs (the executables in `bin/`, and what both layouts ins
 | `bin/runv8-{manager,host,image}`, `bin/containerd-shim-runv8-v2` (installed under the handler names, as two files, `containerd-shim-runv8-shared-v2` and `containerd-shim-runv8-dedicated-v2`; it is not installed under the bare name, and one a previous install placed is removed) | `/usr/local/bin/` |
 | `runv8-manager.service` (default: the placement Manager. `--single-manager`: `single/runv8-manager.service`) | `/etc/systemd/system/` |
 | `runv8-manager-prestart` (prepares `/run/runv8`. `--single-manager`: `single/runv8-manager-prestart`) | `/usr/local/libexec/runv8/` |
-| `runv8-delegate-memory` (starts a Manager that runs Hosts, after it has delegated the memory controller in the unit's cgroup) | `/usr/local/libexec/runv8/` |
+| `runv8-delegate-memory` (starts the Manager or Gateway with a request to verify its unit's cgroup and delegate the memory controller) | `/usr/local/libexec/runv8/` |
 | `policy.json` (the prestart copies it to the Manager's runtime directory; while a Manager runs on that directory, the prestart fails and leaves its copy as it is. Kept if it already exists) | `/etc/runv8/` |
 | `containerd-runv8.toml` | `/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.d/runv8.toml` |
 | `60-runv8-placement.conf` (written by `install.sh`: the identifier `RUNV8_DROP_INS` described above. In the default layout it also has what `runv8-placement.conf` says, `RUNV8_PLACEMENT=1`: the runtime's service starts the launcher, which with it takes a `runv8-shared` Pod through the placement Manager to a Gateway and a `runv8-dedicated` Pod to `runv8-dedicated.service`) | `/etc/systemd/system/k3s.service.d/` (with `--cri-o`: `crio.service.d/`) |
@@ -45,17 +49,23 @@ What only the default (Gateway) layout installs (`--single-manager` removes thes
 
 What the node gets once a Manager is running: for each parent slice that holds Pods (`kubepods.slice` and, under it, `kubepods-burstable.slice` and `kubepods-besteffort.slice`), one empty slice (`kubepods-runv8.slice`, `kubepods-burstable-runv8.slice` and `kubepods-besteffort-runv8.slice`, created when a runv8 Pod is first placed under that parent). kubelet stops a running Pod when the cpuset controller is not available in the Pod's cgroup. systemd keeps cpuset enabled under a parent slice only while some unit under it asks for cpuset. This slice asks for it (nothing runs in it). It stays after the Pods are gone.
 
-`install.sh` creates the user the dedicated Hosts run as and its group (`runv8-host`, UID/GID 61001, a system account, no shell). It keeps an existing `runv8-host` user with UID and primary GID 61001, whatever its group is called, and creates the group only if the name `runv8-host` and GID 61001 are both free. The name and the UID must lead to the same account, or neither may exist. If the name or a number belongs to a different user or, when there is no `runv8-host` user yet, to a different group, it replaces nothing and stops. It asks `getent`, so on a node that takes accounts from a directory service, run it while that service answers.
+`install.sh` creates, in both layouts, the user that the Hosts of the Gateways run as and its group (`runv8-host`, UID/GID 61001, a system account, no shell). Dedicated Hosts run as dynamic users and need no account. It keeps an existing `runv8-host` user with UID and primary GID 61001, whatever its group is called, and creates the group only if the name `runv8-host` and GID 61001 are both free. The name and the UID must lead to the same account, or neither may exist. If the name or a number belongs to a different user or, when there is no `runv8-host` user yet, to a different group, it replaces nothing and stops. It asks `getent`, so on a node that takes accounts from a directory service, run it while that service answers.
 
-`install.sh` does not build. If any of the 4 files in `bin/` is older than what it is built from, it replaces nothing and stops. It looks at the Go, Rust and JavaScript files, `Cargo.toml` and `Cargo.lock` under `cmd/`, `internal/` and `host/`, except in directories named `target`, and at `go.mod`, `go.sum` and the `Makefile`. For every file except `runv8-image` it also looks at `CHANGELOG.md`, which supplies the version, and for the Host at `rust-toolchain.toml`. It compares only the times of the files, for the whole tree at once: a change to the Host alone also makes the Go binaries count as old, and it does not notice a file that was removed, one that was put back with an older time, or a different `VERSION`.
+`install.sh` does not build. If any of the 4 files in `bin/` is older than what it is built from, it replaces nothing and stops. It looks at the Go, Rust and JavaScript files, `Cargo.toml` and `Cargo.lock` under `cmd/`, `internal/` and `host/`, and at C sources (`*.c`) and headers (`*.h`) under `host/`. It skips directories named `target`. It also looks at `go.mod`, `go.sum` and the `Makefile`. For every file except `runv8-image` it also looks at `CHANGELOG.md`, which supplies the version, and for the Host at `rust-toolchain.toml`. It compares only the times of the files, for the whole tree at once: a change to the Host alone also makes the Go binaries count as old, and it does not notice a file that was removed, one that was put back with an older time, or a different `VERSION`.
 
 `install.sh` first checks what it can and copies each new file next to its place. Only then does it stop the Managers, the Gateways and the Hosts of dedicated Pods. Once they have stopped, it moves the copies into place and removes the files that are no longer used (CRI-O's drop-in has an additional filesystem requirement: see [With CRI-O](#with-cri-o)). If one of the services does not stop, or systemd does not say that it has, `install.sh` replaces nothing and tries to restart the Managers that were running before; if one does not start, it says so. The placement Manager starts a Gateway when it next places a Pod there, and kubelet recreates the stopped containers according to each Pod's restart policy. If `install.sh` fails after the first file has been replaced and before systemd has read the new units, the services stay stopped, and it says so: fix what it reported and run it again. Once systemd has read them, `install.sh` tries to enable and start each Manager of the layout. It tries to start a Manager even if enabling it fails. If `/usr/local/bin/k3s` is an executable file, it also tries to apply the RuntimeClasses. If one of these steps fails, it still tries the others, but keeps the RuntimeClass `runv8` of an earlier version, then reports the failure and ends with an error. The new files stay in place, and the new Managers may already be running: fix what it reported and run it again. From the start of the service shutdown until it has tried to start the Managers, `install.sh` ignores Ctrl-C and the signals HUP, TERM and PIPE. After a `kill -9` or a power failure, run the installer again with the same files and options. It removes leftover copies subject to the checks below. The account, the directories and a first `policy.json` that it has made stay whatever happens afterwards. Its checks also make systemd read all unit files again (`systemctl daemon-reload`), even if it then refuses to install.
+
+**Keep the executables, units and `runv8-delegate-memory` wrapper from one version together**, also when you replace them by hand or go back to an earlier version. The wrapper and Manager work together to set up the unit's supervisor cgroup. `install.sh` replaces these files while the services are stopped, so run it again if it is cut off. A unit that passes `--dedicated-host-user=UID:GID`, as those of 0.2.0 do, works with a newer Manager, which writes one `manager.option_value_unused` record at each start. A unit that passes `--dedicated-host-user=dynamic` does not work with a Manager of 0.2.0 or earlier: that Manager does not start with it. So before you go back, change `dynamic` to `UID:GID` in any drop-in of your own too. `install.sh` stops the Hosts of dedicated Pods before it replaces anything. If you replace only the Manager by hand, a dedicated Host that the earlier Manager started may keep running with the rights it had until the new Manager has ended it: the Manager tries when it starts, and again while it cannot confirm that the Host has ended.
 
 After replacing the files on a node with SELinux, `install.sh` runs `restorecon` on the installed files, their directories and some of the directories above. That includes directories shared with other software, such as `/usr/local/bin`, `/usr/local/libexec`, `/etc/systemd/system`, `/var/lib/rancher` and `/var/lib/rancher/k3s` (with `--cri-o`, `/etc/crio`), but not other files in them. It also includes an existing `/etc/runv8/policy.json` and `/etc/runv8/config.json`. This can undo a label that was set for the time being, with `chcon` for example. File context rules set with `semanage fcontext` stay in effect.
 
 Only one `install.sh` runs at a time on a node; a second one stops at once (that of 0.1.1 and earlier does not, so do not run one of those beside it). While it runs, nothing else may start a service of runv8 (neither you nor a monitor or timer that restarts services), update or restart the runtime, or change the policy, the config file, the drop-ins of these services, the files that `install.sh` replaces or removes, the file names it reserves (listed below), the mounts on the way to any of these, or the directory you install from. What starts while the files are replaced can be a mix of two versions, and a file that appears at one of these paths just after the installer has checked it can be replaced or removed. The installer checks file identities again after stopping the runv8 services. It does not recheck the contents of every file.
 
 runv8 reserves service names that begin with `runv8-gw@` or `runv8-app-`, followed by exactly 32 lowercase hexadecimal digits and `.service`. The installer stops every matching service loaded by systemd. Do not use these names for your own services.
+
+Before stopping any runv8 service, `install.sh` checks the cgroups of both Managers and the loaded Gateways and dedicated Hosts. It refuses an overlapping mount in either its own view or systemd's, including a bind mount of a control file. It checks again before stopping each unit and verifies that any remaining cgroup belongs to the stopped unit before removing it. Keep the mounts in these cgroups and the units' slice assignments stable during the install.
+
+For a remaining cgroup, `--cgroup-cleanup-attempts=N` sets the maximum number of cleanup attempts per stop (default 100, positive integer). `--cgroup-retry-interval=DURATION` sets the wait between attempts (default `100ms`, positive duration such as `250ms` or `1s`). The first attempt starts immediately. These options apply to the installer and do not change systemd's stop jobs or the running Manager's settings.
 
 `install.sh` reserves the following file names for its temporary copies, for both layouts and both container runtimes. Before making its own copies, it removes any regular file that its first check has found at these paths with a hard link count of one, regardless of who created it. This can happen even if the installation later fails. Before each run, including a retry, move any files you want to keep out of these paths:
 
@@ -185,6 +195,15 @@ skopeo copy oci-archive:runv8-http.tar docker://registry.example.com/runv8-http:
 
 From a registry, change the image name in `examples/http.yaml` and its `imagePullPolicy: Never`.
 
+**Port forwarding.** CRI-O versions such as 1.36.8 and 1.37.5 do not relay `kubectl port-forward` traffic for `runtime_type = "vm"`, which both `runv8-shared` and `runv8-dedicated` use. The local connection can open and still give an empty HTTP reply. Forwarding to a Service or Deployment has the same limitation because `kubectl` selects a Pod.
+
+For [the HTTP example](../examples/http.yaml), run either command from a Pod in the same namespace with `curl` available. Find the address for `POD_IP` with `kubectl get pods -l app=runv8-http -o wide`. Enclose an IPv6 address in brackets.
+
+```sh
+curl http://runv8-http:80/hello
+curl http://POD_IP:8080/hello
+```
+
 **Usage figures.** With CRI-O at its default socket, kubelet reads cgroups itself, so runv8 Pods do not appear in `/stats/summary`, `/metrics/resource` or `kubectl top`. With kubelet's feature gate `PodAndContainerStatsFromCRI`, kubelet takes the figures from CRI-O, which asks runv8 (checked with Kubernetes 1.36.5). The gate is alpha in Kubernetes 1.36 and carries a risk for the whole node, described below; without it, only the figures of runv8 Pods are missing.
 
 Set the gate only on the nodes that run runv8 Pods, then reboot each of them; what runs there stops meanwhile. With k3s, put this in a `.yaml` file in `/etc/rancher/k3s/config.yaml.d/`:
@@ -208,9 +227,51 @@ kubectl get --raw "/api/v1/nodes/NODE/proxy/stats/summary" >/dev/null
 
 **What has been checked.** Single nodes with CRI-O 1.36.8 and no SELinux labels on containers (`selinux = false`): k3s 1.36.5, with `runc` as CRI-O's runtime for other containers, and a kubeadm cluster of Kubernetes 1.36.5 on Debian 13, with `crun` and with Cilium 1.20.3 in place of kube-proxy. The usage figures of runv8 Pods, with the gate, were checked in `/stats/summary` on k3s and, on the kubeadm node, in `/metrics/resource` and with Metrics Server 0.9.2: `kubectl top pod` listed shared and dedicated Pods, and a HorizontalPodAutoscaler on CPU took a Deployment of each from 1 Pod to 4 under load and back to 1 after it.
 
+## Installing on selected nodes
+
+For the k3s containerd installation, select only nodes that run `k3s.service`. The installer puts the runv8 drop-in, including `RUNV8_PLACEMENT=1` in the default layout, on that service. Nodes that run `k3s-agent.service` are outside this installation procedure.
+
+Kubernetes assumes that a RuntimeClass without a scheduling constraint is supported on every node. Before installing runv8 on only part of a cluster, add `scheduling.nodeSelector` to both RuntimeClasses in your copy of `deploy/runtimeclass.yaml`. Put `scheduling` at the same level as `handler`.
+
+```yaml
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: runv8-shared
+handler: runv8-shared
+scheduling:
+  nodeSelector:
+    runv8.dev/enabled: "true"
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: runv8-dedicated
+handler: runv8-dedicated
+scheduling:
+  nodeSelector:
+    runv8.dev/enabled: "true"
+```
+
+Use the customized `deploy/runtimeclass.yaml` on every install and upgrade. With either runtime, if `/usr/local/bin/k3s` is executable on the install node, the installer runs that node's `k3s kubectl`. It needs permission to apply both RuntimeClasses and read the legacy `runv8` RuntimeClass. It also needs permission to delete the legacy class if it still uses the `runv8` handler. These permissions are required even if you already applied the customized file from another machine.
+
+For a CRI-O node without an executable `/usr/local/bin/k3s`, apply the customized file from a machine where an administrator's `kubectl` works. Run `kubectl apply -f deploy/runtimeclass.yaml` there.
+
+On each selected node, install runv8 and make sure the runtime has loaded both handlers. Load any local images the Pods will use into that node's image store. Then label the node, replacing `NODE` with its name.
+
+```sh
+kubectl label node NODE runv8.dev/enabled=true
+```
+
+When Kubernetes admits a new Pod, it merges the RuntimeClass selector with the Pod's own `nodeSelector`. Nodes must match both, and Kubernetes rejects the Pod if the selectors give different values for the same label. Recreate existing Pods to pick up the new selector. See [RuntimeClass scheduling](https://kubernetes.io/docs/concepts/containers/runtime-class/#scheduling).
+
 ## A Host of the Pod's own (RuntimeClass `runv8-dedicated`)
 
-A Pod with `runtimeClassName: runv8-dedicated` is not put on a shared Host. It gets a dedicated Host that runs in the Pod's own cgroup (a transient systemd unit). The Host's CPU and memory limits are the Pod's `resources.limits`, and it cannot use swap. After LimitRange defaults are applied, a Pod whose `limits` lack CPU or memory, or whose memory limit is below `host.overhead` plus `container.heap` (192 MiB with the default [settings](#settings-etcrunv8configjson): the Host's own 128 MiB plus the 64 MiB heap of one task), is refused when its sandbox starts, with the reason `pod_limits_required` (shown by `kubectl describe pod`). A dedicated Host runs as the non-root user given by `--dedicated-host-user` (UID:GID). Both layouts `install.sh` installs pass UID/GID 61001.
+A Pod with `runtimeClassName: runv8-dedicated` is not put on a shared Host. It gets a dedicated Host that runs in the Pod's own cgroup (a transient systemd unit). The Host's CPU and memory limits are the Pod's `resources.limits`, and it cannot use swap. After LimitRange defaults are applied, a Pod whose `limits` lack CPU or memory, or whose memory limit is below `host.overhead` plus `container.heap` (192 MiB with the default [settings](#settings-etcrunv8configjson): the Host's own 128 MiB plus the 64 MiB heap of one task), is refused when its sandbox starts, with the reason `pod_limits_required` (shown by `kubectl describe pod`).
+
+Each dedicated Host runs as a user of its own, which systemd gives its unit and takes back when the unit ends, and its unit confines it: see [What confines a dedicated Host](../SECURITY.md#what-confines-a-dedicated-host) for what that does and does not keep from it. The units of both layouts turn dedicated Hosts on with `--dedicated-host-user=dynamic`. A `UID:GID` there, as in a unit of an earlier version, turns them on too but names no user, and the Manager writes `manager.option_value_unused` at each start. A dedicated Host needs a systemd and kernel that can apply its system call filter, and a UID and GID in systemd's default range of dynamic users (61184 to 65519). Where the Host has no filter, or the UID or GID it was given is outside that range, the Manager refuses the Host and the Pod does not start. Because that range belongs to dynamic users, neither a Manager nor a Gateway starts with a `--host-user` whose UID or GID is in it.
+
+The unit runs the Manager's executable, which then runs the Host's, both as that user. So each of the two files, and each directory above it, has to let a user that is neither its owner nor in its group execute or pass it, as they are in `/usr/local/bin`. A directory at or below `/home`, `/root`, `/run`, `/var`, `/tmp` or `/dev/shm` need not, as the unit makes its own there. Where the permission bits keep that user out, a dedicated Pod does not start. When the unit is refused the execution of one of the files or the change to the Host's directory, the `spawn.failed` record may name what could not be reached in `resource`: `gate_executable` (the Manager's executable), `host_executable` or `host_working_directory` (the directory of the Host's). With the last two the record has the `errno` that the Host's start got. With `gate_executable` it has none: the Manager infers that one from the permission bits when it has heard nothing from the unit. SELinux sets a limit of its own. Under its default policy (seen on RHEL 10.2, with a transient unit of the same settings), systemd can be refused the place to bind a file that is below `/home`, `/root` or `/run/user`. The unit then does not start, and the `spawn.failed` record may not name the file. So keep both files out of these three places. The path given by `--host-executable` must also not itself be a symbolic link: as before, a Manager or Gateway that runs Hosts does not start with one.
 
 A `runv8-shared` Pod is the opposite. With a CPU limit, a memory limit or both, it is refused when its sandbox starts, with the reason `pod_limits_declared` (in the `FailedCreatePodSandBox` event of `kubectl describe pod`), because a shared Host runs outside the Pod's cgroup and cannot enforce the Pod's limits. For both RuntimeClasses, runv8 checks the limits that the Pod has after LimitRange defaults are applied. So where a LimitRange supplies a CPU or memory limit, a `runv8-shared` Pod does not run, though kubelet keeps trying. In such a namespace use `runv8-dedicated`, with a CPU limit and a memory limit of at least that amount.
 
@@ -250,7 +311,7 @@ In both, with the default restart policy, kubelet recreates the containers of th
 
 ## Settings (`/etc/runv8/config.json`)
 
-The memory of Hosts and containers, and two limits of `fetch()`, can be set in `/etc/runv8/config.json`. `install.sh` neither creates nor changes this file. Without it every value is the default, and only what it writes changes:
+The memory of Hosts and containers, the limits of `fetch()` and timers, where kubelet keeps the Pods' volumes, the limits on [binding reads](#binding-reads), [HTTP responses held for delivery](#http-responses-held-for-delivery) and [launcher requests and Gateway activations](#launcher-requests-and-gateway-activations), and [the times](#times) of requests, of the watch on Hosts, of the end of containers and of Host answer priority can be set in `/etc/runv8/config.json`. `install.sh` neither creates nor changes this file. Without it every value is the default, and only what it writes changes:
 
 ```json
 {"version":1,"host":{"memory":"8Gi"},"container":{"heap":"128Mi"}}
@@ -271,15 +332,20 @@ If a drop-in of your own replaces the `ExecStart=` of `runv8-manager.service` or
 | `container.heap` | `64Mi` | The V8 heap limit of each app container, and the memory counted for it |
 | `host.rss_admission_limit` | `5Gi` | A Host takes no further app container while its resident memory is at or above this, or at or above `host.memory` less `container.heap` if that is lower (for a dedicated Host, the Pod's memory limit less `container.heap`). It may be larger than `host.memory` |
 | `fetch.response_body` | `8Mi` | The most the body of one response of `fetch()` may have |
-| `fetch.requests_per_call` | `50` | The most times one call of a module may call `fetch()`. A whole number, not a string |
+| `fetch.requests_per_call` | `50` | The most times one call of a module may call `fetch()` and `get()` on a binding, together. A whole number, not a string |
+| `fetch.concurrent_requests_per_call` | `6` | How many `fetch()` and binding `get()` requests may wait for response headers or a file at once for one call of a module |
+| `request.max_timers` | `10000` | The most `setTimeout()`, `setInterval()` and `AbortSignal.timeout()` timers one call of a Workers module may have at once, counted together |
+| `kubelet.root` | `/var/lib/kubelet` | The directory kubelet keeps its Pods' volumes under (its `--root-dir`), where runv8 reads the volumes a Pod mounts at `/bindings/<NAME>`. A string |
 
 Limits of the values:
 
+- `kubelet.root` is an absolute path other than `/`, without `.` or `..` components, repeated slashes or a trailing slash. Write it as the container runtime writes the source of a mount: containerd and CRI-O follow symbolic links there, so where `/var/lib/kubelet` is a link, give the path it leads to. A Pod with a binding whose volume is not under this directory is refused when its container is created.
 - `container.heap` is at least 2883584 bytes, because V8 cannot hold a heap to less. V8 is given it cut down to whole pages of 256 KiB.
 - `host.memory` is cut down to whole memory pages, as the kernel does, and must then hold `host.overhead` plus one `container.heap`. A shared Host takes at most as many app containers as fit this way, and never more than 512.
 - A dedicated Pod needs a memory limit of at least `host.overhead` plus `container.heap`, rounded up to whole pages: 192 MiB with the defaults. The requests, answers and connections of the Pod are held in this memory too, so give a Pod that takes many large ones at a time more than the least. The connections on which no request is with the module may take a third of what the limit leaves beside these two values, but at least about 35 MiB (which is what a limit below about 298 MiB gives with the defaults) and at most 224 MiB. 35 MiB is room for 65 bodies of 512 KiB that are being received, when their headers are small and nothing else is waiting; beyond it the Host closes connections.
-- `fetch.response_body` is at most `108Mi`. The `fetch()` requests of a Host share one room of memory, 224 MiB on a shared Host, and a container takes more of it only while what it then holds is no more than what is free, so allow twice `fetch.response_body` for a body that comes without a length: its buffer grows by doubling. A dedicated Host's room is a third of what the Pod's limit leaves beside `host.overhead` and `container.heap`, at most 224 MiB, and at least twice `fetch.response_body` plus 8 MiB: 24 MiB with the default. A larger `response_body` raises that least, also for a Pod whose limit is too small to hold it.
-- `fetch.requests_per_call` is from 1 to 4294967295. Requests beyond the six that may be without a response wait to be sent. A body given as bytes is copied when `fetch()` is called, and the copies (at most 512 KiB each) are outside the V8 heap limit, so a larger number lets waiting requests take more memory.
+- `fetch.response_body` is at most `108Mi`. The `fetch()` requests and binding reads of a Host share one room of memory, 224 MiB on a shared Host, and a container takes more of it only while what it then holds is no more than what is free, so allow twice `fetch.response_body` for a body that comes without a length: its buffer grows by doubling. A dedicated Host's room is a third of what the Pod's limit leaves beside `host.overhead` and `container.heap`, at most 224 MiB, and at least twice `fetch.response_body` plus 8 MiB: 24 MiB with the default. A larger `response_body` raises that least, also for a Pod whose limit is too small to hold it.
+- `fetch.requests_per_call`, `fetch.concurrent_requests_per_call` and `request.max_timers` are JSON integers from 1 to 4294967295. At most `min(fetch.concurrent_requests_per_call, fetch.requests_per_call)` requests from a call can be waiting for their headers or file at once. Further valid requests within the total limit wait to start in the order they were made. Cancelling a fetch before it receives headers frees any concurrent slot it holds and still counts toward the total. A body given as bytes is copied when `fetch()` is called, and the copies (at most 512 KiB each) are outside the V8 heap limit, so a larger total lets waiting requests take more memory.
+- `AbortSignal.timeout()` uses the timer limit and answer deadline of the call that creates it. A timer due at or after the deadline counts toward the limit and never fires. See [Events and abort signals](../examples/README.md#events-and-abort-signals).
 
 **Take care when you make `host.memory` or `host.overhead` smaller.** Only the heaps reserved for the containers and `host.overhead` are counted against a Host's memory. Modules, connections, the inputs of requests, answers that are not sent yet and queued log records are not counted, and `host.overhead` is an estimate that nothing enforces. When a Host runs out of memory, all app containers on it end together.
 
@@ -291,7 +357,7 @@ sudo /usr/local/bin/runv8-manager --check-config=/etc/runv8/config.json && sudo 
 
 `--check-config` starts nothing. If the file passes, it lists the values then in force and where each is from; if not, it prints the reason and ends with 1. The file must be there: after you remove it to go back to the defaults, restart without the check. `install.sh` makes the same check of an existing file before it stops a service or replaces a file, and installs nothing if it does not pass.
 
-- Default (Gateway) layout: restarting `runv8-manager` publishes the new copy. A Gateway that is running keeps the values it started with until it ends, also for Pods placed on it later, and `runv8-dedicated` keeps its own until it is restarted. To apply the file to every Pod of the node (this stops their containers; with the default restart policy, kubelet recreates them):
+- Default (Gateway) layout: restarting `runv8-manager` applies the new values to the placement Manager and publishes the copy for Gateways that start afterwards. A Gateway that is running keeps the values it started with until it ends, also for Pods placed on it later, and `runv8-dedicated` keeps its own until it is restarted. To apply the file to every Pod of the node (this stops their containers; with the default restart policy, kubelet recreates them):
 
   ```sh
   sudo systemctl stop runv8-manager
@@ -307,6 +373,197 @@ A Manager whose file does not pass does not start (`manager.start` with `reason`
 To see which values a Manager or Gateway runs with, look at its `manager.ready` record: `config_sha256` is the SHA-256 of the file it judged (of `{"version":1}` where there is none), `config_changed` names the keys whose values are not the defaults (it is left out when all are), and `host_memory`, of a single Manager and of a Gateway, is the memory of each shared Host in bytes.
 
 `--host-memory-max-bytes=<bytes>` sets for the one Manager or Gateway that has it what `host.memory` sets. Write one of the two, or the same value in both: different values are refused. A file that passes only together with the argument is refused too, because others read it without the argument, so write the value in the file. A placement Manager takes no value but the default, 17179869184. `install.sh` checks the file without your arguments, so if you added this one to a unit, give it to `--check-config` as well (with `--placement` for the placement Manager).
+
+### Binding reads
+
+These settings apply to [volumes mounted as bindings](../examples/README.md#bindings).
+
+| Key | Default | What it sets |
+|---|---|---|
+| `bindings.file_bytes` | `1Mi` | The largest regular file one `get()` can read |
+| `bindings.name_bytes` | `128` | The maximum length of `NAME` in `/bindings/NAME`, in bytes |
+| `bindings.key_bytes` | `1024` | The maximum UTF-8 byte length of the relative path passed to `get()` |
+| `bindings.volume_bytes` | `255` | The maximum byte length of the volume directory's final component under kubelet's plugin directory |
+| `bindings.concurrent_reads` | `4` | How many binding reads can be in flight at once on each Host connection to its Manager or Gateway |
+| `bindings.copy_chunk_bytes` | `32Ki` | The copy buffer per active file read, capped at `bindings.file_bytes + 1` |
+| `bindings.read_overhead` | `4Ki` | The base amount charged to the Host's fetch memory budget for one binding read |
+| `bindings.read_retries` | `1` | How many times a read can reopen the file after its first attempt |
+| `diagnostics.binding_name_bytes` | `160` | How many bytes of an invalid binding name or mount destination a refusal message quotes, before escaping |
+
+For example, allow files up to 2 MiB, eight reads per Host connection and up to two retries per read.
+
+```json
+{"version":1,"bindings":{"file_bytes":"2Mi","concurrent_reads":8,"read_retries":2}}
+```
+
+All sizes are positive. The Linux limits for `name_bytes` and `volume_bytes` are 255 bytes, and
+`key_bytes` can be at most 4095 bytes to leave room for the path terminator. Filesystem limits on
+individual path components still apply. `read_overhead` is at least 426 bytes to cover the fixed
+request fields and task identifiers. The configured limits must satisfy
+`read_overhead + name_bytes + key_bytes + file_bytes ≤ min(112 MiB, 4 MiB + fetch.response_body)`.
+At runtime, the Host charges the base amount and the actual name, key and file lengths.
+Concurrent fetches and binding reads can exhaust the available room.
+
+`concurrent_reads` is a JSON integer from 1 to 4294967295. The per-call limits on `fetch()` and
+`get()` above also apply. `read_retries` is a JSON integer from 0 to 4294967295, with 0 allowing
+only the first attempt. A retry can follow a missing file (`ENOENT`), a temporary lookup failure
+(`EAGAIN`), or a file that changed during the copy. Waiting for the Host or Manager read slots,
+copying and retries all use the same `fetch.get_time` budget once the read starts its turn.
+The diagnostic quote must fit in the 4 KiB message limit, allowing four output bytes per input byte
+plus quotation marks, an ellipsis and the fixed refusal text.
+
+Larger files and more concurrent reads can use more memory. Per Host connection, the Manager
+requires `concurrent_reads × (roundUpToPage(file_bytes + 1) + min(copy_chunk_bytes, file_bytes + 1))`
+to fit in a signed 64-bit byte count. An active copy can hold up to four file descriptors. Copies
+already sent, data held by the Host, and other process memory and file descriptors are additional
+costs. The Host's fetch budget is an accounting limit, and the node and service resource limits
+also apply.
+
+The Manager or Gateway passes the effective limits needed by each Host at startup. Apply changes
+with the [configuration restart steps](#settings-etcrunv8configjson). After reducing a limit,
+existing containers can still be queried and deleted, and the Manager can recover their records
+for cleanup. Recreating an app container uses the new limits.
+
+### HTTP responses held for delivery
+
+`http.manager_response_bytes` limits the combined size of successful Host results a Manager or Gateway
+holds while delivering HTTP responses. The default is `224Mi`. The minimum is `1Mi`, the largest
+[output of a single call](../examples/README.md#http-bodies), and the maximum is 9223372036854775807 bytes.
+For example, set the limit to 64 MiB with this file.
+
+```json
+{"version":1,"http":{"manager_response_bytes":"64Mi"}}
+```
+
+Each Manager or Gateway that serves Pod HTTP has one limit shared by all its Pods, Hosts and
+connections. A placement Manager reads and passes on the setting through its config copy. Responses
+on connections accepted directly by a Host use the Host's own limits.
+
+The limit counts the result JSON and any body carried separately as raw bytes, measured before
+HTTP conversion. A result counts until the Manager finishes writing the response or the connection
+closes. Slow clients can keep part of the limit in use. Copies made during conversion, expanded
+headers, HTTP and TCP buffers, and other memory use are outside this byte count.
+
+To admit another result, the free space must fit that result plus the bytes already held for its
+Pod. When there is too little space, the request gets HTTP 503. The call has already run and may
+have had side effects. Low free space can also cause HTTP 503 for requests from other Pods.
+
+### Launcher requests and Gateway activations
+
+| Key | Default | What it sets |
+|---|---|---|
+| `manager.max_launch_connections` | `256` | For each launcher socket, how many connections can be read at once and, in a separate set of slots of the same size, how many start requests can be processed at once |
+| `placement.max_activations` | `32` | For each Gateway, how many sandbox assignments it can receive and register at once on its activation socket |
+
+Both take JSON integers from 1 to 4294967295. The launcher limit applies to the placement Manager, each Gateway, the dedicated Manager and the single Manager, with either container runtime. The activation limit applies to Gateways in the default layout. Pods and groups served by the same socket share its slots.
+
+When all slots for reading launcher requests or for Gateway activations are in use, further connections wait in the socket queue, subject to its capacity. Once read, a start request takes a start-processing slot when one is available. A launcher Delete request also needs a slot while it is read and then bypasses the start-processing slots. Smaller values can make requests, including Delete, reach their deadlines while waiting.
+
+Higher limits can increase file descriptor and memory use as more connections and assignments are handled at once. The service's file descriptor and memory limits still apply.
+
+### Times
+
+A time is a string, written as Go and Kubernetes write a duration: `"30s"`, `"1m30s"`, `"500ms"`. It is a whole number of milliseconds, from 1 ms to 4294967295 ms. This lets a request wait for 90 seconds and run for 2:
+
+```json
+{"version":1,"request":{"wait_time":"90s","run_time":"2s"}}
+```
+
+| Key | Default | What it sets |
+|---|---|---|
+| `request.queue_time` | `4s` | How long a request can wait for its JavaScript to start |
+| `request.run_time` | `1s` | How long the JavaScript of one request runs in total, waits not counted |
+| `request.wait_time` | `30s` | How long from its start a request has to be answered, its waits included. Only a [Workers-style module](../examples/README.md#modules-written-the-way-cloudflare-workers-are) can wait |
+| `container.initialize_time` | `1s` | How long a module can take to load. It is less where the request to start the container has an earlier deadline |
+| `fetch.response_time` | `request.wait_time` | How long one request of `fetch()` has, from when it is started, after any wait for its turn, until its whole response has come. Looking up the name, connecting and TLS count too |
+| `fetch.get_time` | `10s` | How long one `get()` of a binding has, from the start of its turn, including read slot waits, copying and retries |
+| `fetch.idle_time` | `5s` | How long an unused connection of `fetch()` is kept for a later request |
+| `http.read_header_timeout` | `10s` | How long the headers of an incoming HTTP request can take to arrive |
+| `http.response_margin` | `3s` | How much longer than a request may take its HTTP answer is waited for |
+| `host.answer_margin` | `8s` | How much longer than a request may take the Manager waits for it before it gives up the Host |
+| `host.control_answer_timeout` | a formula, `40s` | How long the Manager waits for a Host to answer a command, such as to start or end a container |
+| `host.check_interval` | `10s` | The period of the Manager's watch on a Host (see [When runv8 gives up a Host](#when-runv8-gives-up-a-host)) |
+| `manager.container_end_timeout` | `60s` | One step of ending a container: one that has not ended this long after it was told to stop is killed, and the Manager gives up a Host that has not shown the end this long after that kill. For a container of a Workers-style module, the first of these two steps is the larger of this and `request.queue_time` + `request.run_time` + `request.wait_time` + `late` (below) + `host.answer_margin` |
+| `manager.max_wire_deadline` | `30s` | The furthest ahead the Manager sets the deadline by which a Host has to start a request or to load a module |
+| `transport.undated_priority_after` | `1s` | How far from reading a Prepare, End or Forget command the Host ranks its answer against Stats. Also sets the rank of an undated answer from its first selection for writing |
+| `transport.stats_priority_after` | `250ms` | How far from reading a Stats command the Host ranks its answer |
+
+Several of the rules and times below use how late the answer of a request can be. Here it is called `late`: `request.run_time` plus the larger of `request.run_time` and `container.initialize_time`, 2 seconds with the defaults. Two defaults follow other values, and are used where the file does not write the key:
+
+- `fetch.response_time` is `request.wait_time`.
+- `host.control_answer_timeout` is the larger of 20 × `late` and `manager.max_wire_deadline` + `host.check_interval`.
+
+The times take effect as the other settings do (above). A Host takes its times when it is started, from the Manager or Gateway that starts it, and keeps them. As for the other settings, `--check-config` lists their values, and `manager.ready` only names, in `config_changed`, those that are not at their defaults.
+
+The transport times let a ready Prepare, End or Forget answer move ahead of later Stats answers. The Host compares the two ranks when it has a turn to send a command answer. Check keeps its place among those turns. These times determine write order. The Manager still uses `host.control_answer_timeout` for its watch and the statistics caller has its own wait.
+
+The Manager passes the times and the fetch, timer and binding limits needed by each Host it starts.
+Use the Manager, Host and service units from the same release. A Host fails to start if its
+Manager uses a different version of the binding read protocol. `install.sh` stops the Managers,
+Gateways and Hosts before replacing their files.
+
+The `[runv8]` line of a request that was not answered in time and the `TypeError` of a `get()` that ran out of time give the time in force. By default the line says `it did not answer within 30 s`, and the `TypeError` says `no answer within 10 seconds`. A time that is not in whole seconds is given in milliseconds. Other messages about a time that ran out, such as the error for a module that did not load in time, do not give it.
+
+When a waiting Workers call resumes, it can use any positive amount of its remaining
+`request.run_time`, even less than 1 ms. The answer deadline and whether runv8 has detected
+the caller leaving are checked when the turn starts. If the call has no running time left,
+it gets HTTP 504 and the container exits.
+
+#### What the settings do not change
+
+- The rules by which the Manager watches a Host and ends a container are as they were: the same questions, the same way of counting the end of a wait, the same steps from stop to kill to giving up the Host. Only the times are now settings, and with the defaults each is what it was.
+
+#### How the times go together
+
+The Manager refuses a file, and `--check-config` says why, unless all of these hold:
+
+- `request.run_time` is at most `request.wait_time`.
+- `request.queue_time` + `request.run_time` is at most `manager.max_wire_deadline`.
+- `container.initialize_time` is at most `manager.max_wire_deadline`.
+- `fetch.response_time` and `fetch.get_time` are at most `request.wait_time`.
+- `host.control_answer_timeout`, if written, is no less than its default above.
+- `host.check_interval` is at least 1 second.
+- `transport.stats_priority_after` is at most `transport.undated_priority_after`, which is less than `host.control_answer_timeout`.
+- `manager.container_end_timeout` is more than `late` + 1 second.
+- The times that runv8 works out from these, such as how long an HTTP answer is waited for, are at most 4294967295 ms too.
+
+So a `request.wait_time` under 10 seconds needs a `fetch.get_time`, 10 seconds by default, that is no longer. With `{"version":1,"request":{"wait_time":"5s"}}` alone, `--check-config` says (after the path of the file):
+
+```
+invalid config file: fetch.get_time: 10s is more than request.wait_time, 5s
+```
+
+A `host.control_answer_timeout` of `20s` with the other defaults gives:
+
+```
+invalid config file: host.control_answer_timeout: 20s is less than 40s, the larger of 20 x (request.run_time + the larger of request.run_time and container.initialize_time) and manager.max_wire_deadline + host.check_interval
+```
+
+#### When you make the waits longer
+
+What is outside runv8 does not follow these settings. Look at these too:
+
+- **The Pod's `terminationGracePeriodSeconds`.** A container that is told to stop takes no new request. Those it has can still be answered until it is killed. From the moment it is told to stop, they can need up to `request.queue_time` + `request.run_time` + `request.wait_time` + `late`: 37 seconds with the defaults, which is already more than the 30 seconds a Pod has by default. A shorter grace period can cut a waiting request off without an answer. runv8 itself kills a container of a Workers-style module that was told to stop after the larger of `manager.container_end_timeout` and `request.queue_time` + `request.run_time` + `request.wait_time` + `late` + `host.answer_margin` (60 seconds with the defaults, 108 with the file of the example above), however long the grace period is. For a module that exports `handle`, that time is `manager.container_end_timeout` alone. For a Workers-style module, it follows `request.wait_time` and `host.answer_margin` only while the sum is the larger of the two: with the other times at their defaults, while `request.wait_time` is more than 45 seconds.
+- **The timeouts of proxies, load balancers and clients in front of runv8.** The answer of an HTTP request is waited for `request.queue_time` + `request.run_time` + `request.wait_time` + `late` + `http.response_margin` once the request has been read: 40 seconds with the defaults. A shorter timeout in front gives up first.
+- **The `timeoutSeconds` of liveness and readiness probes.** A probe is an ordinary request, and kubelet gives up on it after its own timeout, 1 second by default, whatever these settings are. The requests of a Pod run their JavaScript one at a time, so a probe can be held behind others: keep this in mind for the liveness probe when you raise `request.run_time` or `request.queue_time`.
+
+With the file of the example above (`wait_time` 90s, `run_time` 2s), `late` is 4 seconds, the requests of a container that is told to stop can need 100 seconds, the answer of an HTTP request is waited for 103 seconds, and `host.control_answer_timeout` becomes 80 seconds.
+
+#### When runv8 gives up a Host
+
+The Manager ends a Host that stays silent too long, with all the app containers on it. It goes by time alone: a Host that is only slow, on a busy node for example, is treated as a stuck one, and the shorter these times are, the likelier that is.
+
+- A request without an answer: after the larger of `request.wait_time` + `late` + `host.answer_margin` and `host.control_answer_timeout`, counted from the deadline by which it had to start (`request.queue_time` + `request.run_time` after it came), or, for a request that the Manager sends to the Host, from when the Manager has finished writing it, if that is later. Both are 40 seconds by default, so **a smaller `host.answer_margin` alone does not shorten this**: the longer `host.control_answer_timeout` applies. (`host.answer_margin` is also in the time a container of a Workers-style module has after it is told to stop, above: the larger of `manager.container_end_timeout` and `request.queue_time` + `request.run_time` + `request.wait_time` + `late` + `host.answer_margin`. With the defaults that is `manager.container_end_timeout`, 60 seconds, so a smaller margin does not shorten it either. A container of a module that exports `handle` has `manager.container_end_timeout` alone.)
+- A command without an answer, such as to start or end a container: after `host.control_answer_timeout`, counted for a start from the deadline by which the module had to load, or from when the Manager has finished writing the command that loads it, if that is later. It cannot be written below its default formula, and a longer `request.run_time` or `container.initialize_time` can raise that through 20 × `late`.
+
+`host.check_interval` has four uses:
+
+1. The Manager does not see the requests that a Host accepts itself, so it asks the Host whether one is overdue. It asks every Host that it has given a channel for `fetch()`, `get()` and handing over a Pod's socket. It gives one to a Host that is to accept a Pod's requests itself, and also, when it sends a request of a Workers-style module to a Host, to one that accepts none. The first question comes this long after the Host has been given the channel, each further one this long after the answer to the one before.
+2. A Host that does not answer that question within this time is given up.
+3. A Host that takes none of what the Manager is writing to it for this long is given up.
+4. The last part, this long, of the time the Manager allows a Host for an answer is not taken from the clock but counted in 10 periods, and up to 10 more while something from the Host is waiting to be read. A time in which the Manager itself was held up counts as no more than one of these periods, however long it was.
+
+It is also in the formula of `host.control_answer_timeout`.
 
 ## What usage looks like (`kubectl top`)
 The CPU and memory of the app container are the values of that Pod's isolate, and they come through containerd and kubelet (`crictl stats`, kubelet's `/stats/summary` and `/metrics/resource`). On a cluster with metrics-server installed, `kubectl top pod` (also with `--containers`) shows them. With CRI-O at its default socket, kubelet needs the feature gate described in [With CRI-O](#with-cri-o).
@@ -335,6 +592,22 @@ The node's Pod CIDR is /24 by default, so Pod IPs run out at about 250. To place
 
 Leave room for replacing Pods. During a rolling update, a Deployment can have up to `maxSurge` Pods above its replica count (25% by default, rounded up), and Pods that are terminating can still hold resources, so the node can need room for more than `replicas + maxSurge`: under `max-pods`, among the Pod IPs and, with `group_by: node`, among the tasks of the shared Host. A lower `maxSurge` needs less extra room, but even `maxSurge: 0` (with `maxUnavailable: 1`) can overlap with Pods that are terminating.
 
+## Supervisor cgroups at startup
+
+The installed single Manager, dedicated Manager and Gateway units start through `runv8-delegate-memory`. The Manager or Gateway verifies its systemd delegation and the `--supervisor-cgroup-subtree` path before setting up the memory controller. A single or dedicated Manager can then clean up cgroups left under its own `supervisor` subtree. The dedicated Manager recovers Hosts in Pod cgroups separately using its journal. A Gateway requires an unpopulated subtree at startup. The placement-only Manager has no supervisor subtree.
+
+For a custom systemd service using the wrapper, set `Delegate=yes` and `DelegateSubgroup=manager` and reserve the sibling `supervisor` subtree exclusively for one Manager or Gateway. Set `--supervisor-cgroup-subtree` to that unit's `supervisor` directory. In `ExecStart=`, run `/usr/local/libexec/runv8/runv8-delegate-memory` with the absolute path of your unit's cgroup as its first argument, followed by the Manager executable and its arguments. Use the installed unit as a guide. For a Gateway managed by the placement Manager, customize its `runv8-gw@.service` template or add a drop-in for it.
+
+A single or dedicated Manager started directly, including by a custom unit without the wrapper, requires a cgroup v2 subtree with the memory controller available. A single Manager also needs `memory` enabled in the subtree's `cgroup.subtree_control` for its shared Hosts. Keep the Manager's own process outside that subtree. Without an inherited directory file descriptor, startup refuses a subtree that contains processes or child cgroups. It leaves them in place.
+
+To recover a nonempty subtree from an earlier manual deployment, have the launcher that manages the delegation hand the Manager an open directory file descriptor.
+
+1. Verify from the launcher's own delegation configuration that the entire subtree belongs exclusively to this Manager, including any cgroups left by its previous run. Ensure there is no other active Manager using it. The launcher's source of this information must be independent of `--supervisor-cgroup-subtree`.
+2. Open the directory identified by that delegation. Pass the descriptor through to the Manager process with close-on-exec cleared in the child. Use an unused descriptor above standard input, output and error, and distinct from the readiness descriptor if you use one.
+3. Start the Manager with `--supervisor-cgroup-fd=N`, where `N` is the inherited descriptor number, and set `--supervisor-cgroup-subtree` to the absolute path of the same directory. Startup verifies that both refer to the same cgroup v2 directory before cleaning up its children.
+
+Use this file descriptor option with a direct single or dedicated Manager launch only. If the launcher cannot establish exclusive ownership, leave the subtree in place and have the administrator responsible for its delegation inspect it.
+
 ## Stopping and restarting the Manager (the `--single-manager` layout)
 
 In the default (Gateway) layout, stop them with `systemctl stop runv8-manager`, `systemctl stop runv8-dedicated` and `systemctl stop 'runv8-gw@*.service'` (the Gateways). On a reinstall, `install.sh` stops all of them before it replaces them. While a runv8 service runs, do not replace `/run/runv8` with another directory: a lock on it keeps a single Manager and Gateways apart.
@@ -352,6 +625,27 @@ The rest of this section describes the `--single-manager` layout.
 - `systemctl start runv8-manager` (or `restart`): the Manager does not take over the previous state and starts empty. With the default restart policy, kubelet recreates the containers of the runv8 Pods.
 - When the Manager stops, containerd asks once for each runv8 Pod to be cleaned up, and gives up after a few seconds. If the Manager is not back by then, containerd can leave a small directory (about 30 KB) for that Pod under `/run/k3s/containerd`, even after the Pod is deleted. Restarting k3s removes these directories.
 - To stop everything: first remove the runv8 Pods (scale the Deployment to 0, or drain the node), then `systemctl stop runv8-manager`.
+
+## Recovering after a layout switch
+
+When switching from the Gateway layout to `--single-manager`, a containerd or CRI-O launcher can
+still be publishing a task claim for a shared sandbox after its Gateway has stopped. The single
+Manager keeps that sandbox's assignment and the records needed for recovery. It logs the
+incomplete cleanup in `journalctl -u runv8-manager`, cleans up other sandboxes, and continues
+starting. Once the launcher releases the assignment, the next single Manager startup or placement
+recovery in the Gateway layout can clear it and any late claim for that same assignment. Dedicated
+Hosts are recovered from their [journals](#a-host-of-the-pods-own-runtimeclass-runv8-dedicated).
+
+Startup cleanup stops at mount points. A mount at or below `/run/runv8/task-services` or
+`/run/runv8/assignments` can leave records or task directories behind. A leftover task directory
+without an assignment can block placement of the same sandbox. Recovery also relies on the original
+assignment being present when cleanup starts. A launcher can still hold the file after an earlier
+release removed its name.
+
+Once any launcher has finished and any blocking mount is gone, retry cleanup with
+`sudo systemctl restart runv8-manager` if you are still in the single Manager layout. This stops all
+runv8 containers on the node. If you already switched back to the Gateway layout and an affected
+sandbox still cannot be placed, recreate its Pod.
 
 ## Cleaning up abandoned sandboxes
 

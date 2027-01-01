@@ -112,6 +112,9 @@ const (
 	EventManagerStopEnd     = "manager.stop_end"
 	EventManagerExit        = "manager.exit"
 	EventManagerLogFallback = "manager.log_fallback"
+	// EventManagerOptionValueUnused: a value of option was taken but is not
+	// used; reason says why.
+	EventManagerOptionValueUnused = "manager.option_value_unused"
 	// EventManagerAdmissionClosed: the Manager found that it can no longer
 	// trust its records and takes no more work until it is restarted. Written
 	// once, for the first cause: reason and class say what was wrong, stage
@@ -261,6 +264,10 @@ const (
 
 	EventTaskServiceStdioOpenFailed = "stdio.open_failed"
 	EventTaskServiceWaitLimit       = "wait.limit_reached"
+
+	// V8 refused the code cache of the Host's Workers globals, which its
+	// isolates compile without one from then on. At most once for each Host.
+	EventHostCodeCacheRefused = "host.code_cache_refused"
 )
 
 var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, EventManagerStart, EventManagerReady,
@@ -277,7 +284,7 @@ var events = set(EventDiagDropped, EventDiagSummary, EventDiagProcFallback, Even
 	EventHostStart, EventHostReady, EventHostStop, EventHostConfigRefused, EventHostConnectionClosed, EventHostConnectionLost,
 	EventHostSummary, EventHostCallForget, EventIsolateCreated, EventIsolateDestroyed, EventInvokeEntered, EventInvokeExited,
 	EventInvokeRejected, EventExecutionTimeoutClaimed, EventExecutionKilled, EventWireViolation,
-	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerAdmissionClosed, EventNodeRootsUnreadable, EventFetchRoots)
+	EventHostExit, EventWorkerPanic, EventHeapLimitReached, EventWireRequest, EventWireResponse, EventTaskServiceLogDropped, EventTaskServiceStdioOpenFailed, EventTaskServiceWaitLimit, EventTaskDeleteRefused, EventTaskEnd, EventTaskEndFailed, EventTaskEndWaiting, EventSandboxRecordsPruned, EventRoleStarted, EventRoleEnded, EventFrontAcceptFailed, EventNodeLimitNotHeld, EventNodeCpusetNotKept, EventManagerAdmissionClosed, EventNodeRootsUnreadable, EventFetchRoots, EventManagerOptionValueUnused, EventHostCodeCacheRefused)
 
 // Reason codes. A reason is a stable code from this fixed vocabulary.
 var reasons = set(
@@ -287,6 +294,8 @@ var reasons = set(
 	"args", "config_file", "writer_lock", "policy_file", "start_empty", "boot_id", "supervisor_init", "hostpool_init", "front_init",
 	"recovery", "socket_owner", "ipc_bind", "activation_bind", "serve", "log_open", "bundle_filesystems", "pod_cgroup_init",
 	"runtime_lock",
+	// manager.option_value_unused: dedicated Hosts run as dynamic users.
+	"dynamic_user",
 	// Supervisor deadlines.
 	"deadline",
 	// Classified Manager operation answers.

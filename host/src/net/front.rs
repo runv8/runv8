@@ -38,8 +38,10 @@ use super::Listen;
 use super::gohttp::{self, Input, Returned};
 use super::tokio::says_close;
 use crate::diag_log::HostCounters;
+use crate::host_runtime::InvokeOutput;
 use crate::host_runtime::front::{Answered, Calls, FrontHost, Grant, Grants};
 use crate::host_runtime::room::Seat;
+use crate::times;
 
 mod room;
 
@@ -57,8 +59,6 @@ pub(super) const MAX_HEAD: usize = (1 << 20) + 4096;
 /// task then holds is no more than what is free.
 pub(super) const MAX_CALLS: usize = 4096 - 32;
 
-const HEAD_TIME: Duration = Duration::from_secs(10);
-const CALL_TIME: Duration = Duration::from_secs(40);
 /// How long a failed accept is left before the next, as `net/http` has it: doubled with each
 /// that fails in a row, up to the most.
 const ACCEPT_RETRY: Duration = Duration::from_millis(5);
@@ -524,8 +524,9 @@ impl Head {
     }
 }
 
-/// The connection with `net/http`'s time for a request's head: 10 s from the accept for the
-/// first, 10 s from its first byte for a later one. A kept connection may idle without end.
+/// The connection with `net/http`'s time for a request's head: `read_header_timeout` from the
+/// accept for the first, as long from its first byte for a later one. A kept connection may idle
+/// without end.
 /// What is read of a head is weighed as it comes.
 struct Timed {
     stream: TcpStream,
@@ -576,7 +577,9 @@ impl AsyncRead for Timed {
         }
         if length > 0 && self.head.awaited.get() {
             if self.head.due.get().is_none() {
-                self.head.due.set(Some(Instant::now() + HEAD_TIME));
+                self.head
+                    .due
+                    .set(Some(Instant::now() + times::get().read_header_timeout));
                 let _ = self.expired(cx);
                 self.place.waits_anew();
             }
@@ -695,7 +698,7 @@ async fn connection(spawned: Spawned<TcpStream, Accepted>) {
     let place = accepted.place.clone();
     let head = Rc::new(Head {
         awaited: Cell::new(true),
-        due: Cell::new(Some(Instant::now() + HEAD_TIME)),
+        due: Cell::new(Some(Instant::now() + times::get().read_header_timeout)),
         written: Cell::new(false),
         handed: Notify::new(),
         closing: Cell::new(false),
@@ -1098,17 +1101,21 @@ async fn serve(
     // Counted with the input from here on: it is not closed to make room.
     place.leave();
     app.connection = connection;
-    let answered = before.unless_left(timeout(CALL_TIME, answer)).await;
+    let answered = before
+        .unless_left(timeout(times::get().http_answer_time, answer))
+        .await;
     let Some(Ok(Ok(Answered { result, held }))) = answered else {
         return status_error(502);
     };
     app.answer = held;
-    match result {
-        Ok(output) => match gohttp::returned(&output) {
-            Ok(returned) => response(&parts.method, returned),
-            Err(message) => error(502, message),
-        },
-        Err(code) => status_error(status_of(code)),
+    let returned = match result {
+        Ok(InvokeOutput::Json(output)) => gohttp::returned(&output, None),
+        Ok(InvokeOutput::Bytes { metadata, body }) => gohttp::returned(&metadata, Some(body)),
+        Err(code) => return status_error(status_of(code)),
+    };
+    match returned {
+        Ok(returned) => response(&parts.method, returned),
+        Err(message) => error(502, message),
     }
 }
 

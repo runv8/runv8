@@ -97,7 +97,7 @@ func (c *Client) writeRoad(s *stream, road *os.File) bool {
 	defer road.Close()
 	frame := binary.BigEndian.AppendUint32(nil, uint32(len(roadChannelFrame)))
 	frame = append(frame, roadChannelFrame...)
-	err := writeWhole(s.conn, net.Buffers{frame}, syscall.UnixRights(int(road.Fd())))
+	err := writeWhole(s.conn, net.Buffers{frame}, syscall.UnixRights(int(road.Fd())), c.times.CheckInterval)
 	_ = s.conn.SetWriteDeadline(time.Time{})
 	if err != nil {
 		c.failStream(s, fmt.Errorf("%w: write failed: %v", ErrConnectionLost, err), false)

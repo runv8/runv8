@@ -5,7 +5,6 @@ package supervisor
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path"
@@ -30,16 +29,17 @@ func dedicatedResources(pod DedicatedPod) (quota, period, memory uint64, err err
 }
 
 // SpawnDedicated starts a dedicated Host: a transient unit placed in its Pod's
-// cgroup, run as the user cfg.HostIdentity names, with the Pod's limits and
-// network namespace. The order is the dedicated journal's Reserve, the unit's
+// cgroup, run as a dynamic user that systemd gives the unit and confined by the
+// unit's settings (dedicatedUnitProperties), with the Pod's limits and network
+// namespace. The order is the dedicated journal's Reserve, the unit's
 // submission and commit (submitDedicated), then the Host's READY; the Host is
 // returned as a ProcessIdentity whose cgroup is the unit's leaf below the Pod.
 //
-// The Host's listeners are bound here, as root, at the paths cfg.HostIdentity
-// names and handed over with the COMMIT, exactly as the shared path hands them
-// over: the Host, a different user, could not bind them in the Manager's
-// private directory. Without cfg.HostIdentity (no Host user is configured), or
-// without a journal, nothing is started: ErrInvalidConfig.
+// The Host's listeners are bound here, as root, at cfg.DedicatedSockets and
+// handed over with the COMMIT, exactly as the shared path hands them over: the
+// Host, a different user, could not bind them in the Manager's private
+// directory. Without those paths, with a cfg.HostIdentity, or without a
+// journal, nothing is started: ErrInvalidConfig.
 //
 // A failure leaves nothing started, or ErrUncertainSpawn when the cleanup could
 // not prove that: the identity returned with it names the generation (its
@@ -49,7 +49,7 @@ func dedicatedResources(pod DedicatedPod) (quota, period, memory uint64, err err
 // the cleanup has a budget of its own, so the call takes at most the startup
 // budget (MaxStartupTimeout at most) plus dedicatedSettleBudget.
 func (s *Supervisor) SpawnDedicated(ctx context.Context, cfg ProcessConfig, pod DedicatedPod) (_ ProcessIdentity, spawnErr error) {
-	if s == nil || s.state == nil || s.state.cfg.DedicatedJournal == nil || cfg.HostIdentity == nil {
+	if s == nil || s.state == nil || s.state.cfg.DedicatedJournal == nil || cfg.HostIdentity != nil || !validHostSockets(cfg.DedicatedSockets) {
 		return ProcessIdentity{}, ErrInvalidConfig
 	}
 	stage := "validate"
@@ -104,7 +104,7 @@ func (s *Supervisor) SpawnDedicated(ctx context.Context, cfg ProcessConfig, pod 
 		return ProcessIdentity{}, err
 	}
 	defer netns.Close()
-	listeners, err := bindHostListeners(cfg.HostIdentity)
+	listeners, err := bindHostListeners(cfg.DedicatedSockets)
 	if err != nil {
 		return ProcessIdentity{}, err
 	}
@@ -142,8 +142,8 @@ func (s *Supervisor) SpawnDedicated(ctx context.Context, cfg ProcessConfig, pod 
 	s.putRecord(process)
 	started, err := submitDedicated(startCtx, dedicatedStart{
 		Journal: s.state.cfg.DedicatedJournal, Observer: s.DedicatedObserver(), Killer: s.DedicatedKiller(),
-		Record: record, UID: uint32(cfg.HostIdentity.UID), GID: uint32(cfg.HostIdentity.GID),
-		Mount: mount, NetNS: netns, Ready: readyWrite, Listeners: listeners,
+		Record: record,
+		Mount:  mount, NetNS: netns, Ready: readyWrite, Listeners: listeners,
 	})
 	if err != nil {
 		if errors.Is(err, ErrUncertainSpawn) {
@@ -183,6 +183,8 @@ func (s *Supervisor) SpawnDedicated(ctx context.Context, cfg ProcessConfig, pod 
 	}
 	s.state.active[spawnID] = &managedProcess{identity: identity, pidfd: pidfd}
 	s.state.mu.Unlock()
+	// A Host that could not enter its working directory or be executed says so
+	// in place of READY: the failure names the step (dedicatedAccessError).
 	if err := awaitDedicatedReady(startCtx, readyRead); err != nil {
 		return s.failCommittedDedicated(ctx, started, identity, err)
 	}
@@ -218,7 +220,8 @@ func (s *Supervisor) failCommittedDedicated(parent context.Context, started *ded
 }
 
 // awaitDedicatedReady reads the Host's READY: exactly one byte 'R', or the
-// errno the gate reports when it could not execute the Host.
+// errno the gate reports when it could not enter the Host's working directory
+// or execute the Host.
 func awaitDedicatedReady(ctx context.Context, ready *os.File) error {
 	result := make(chan []byte, 1)
 	go func() {
@@ -232,9 +235,12 @@ func awaitDedicatedReady(ctx context.Context, ready *os.File) error {
 		_ = ready.Close()
 		return ctx.Err()
 	}
-	if len(data) == 3 && data[0] == gateExecFailed {
+	if len(data) == 3 && (data[0] == gateExecFailed || data[0] == gateChdirFailed) {
 		if errno := syscall.Errno(uint16(data[1]) | uint16(data[2])<<8); errno > 0 && errno <= 4095 {
-			return fmt.Errorf("execute configured process: %w", errno)
+			if data[0] == gateChdirFailed {
+				return &dedicatedAccessError{stage: "chdir", resource: "host_working_directory", errno: errno}
+			}
+			return &dedicatedAccessError{stage: "exec", resource: "host_executable", errno: errno}
 		}
 	}
 	if len(data) != 1 || data[0] != readyByte {
@@ -262,13 +268,13 @@ func (s *Supervisor) endCommittedDedicated(parent context.Context, started *dedi
 }
 
 // bindHostListeners makes the Host's control and invoke sockets: bound at the
-// paths id names, mode 0600, listening, owned by root, in the private directory
+// paths given, mode 0600, listening, owned by root, in the private directory
 // those paths are in. It returns them in that order.
-func bindHostListeners(id *HostIdentity) ([]*os.File, error) {
-	if !validHostIdentity(id) || unix.Geteuid() != 0 {
+func bindHostListeners(paths HostSockets) ([]*os.File, error) {
+	if !validHostSockets(paths) || unix.Geteuid() != 0 {
 		return nil, ErrInvalidConfig
 	}
-	dir, err := openAbsoluteDirectory(filepath.Dir(id.ControlSocket))
+	dir, err := openAbsoluteDirectory(filepath.Dir(paths.Control))
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +293,7 @@ func bindHostListeners(id *HostIdentity) ([]*os.File, error) {
 		}
 		return nil, err
 	}
-	for _, socketPath := range []string{id.ControlSocket, id.InvokeSocket} {
+	for _, socketPath := range []string{paths.Control, paths.Invoke} {
 		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 		if err != nil {
 			return fail(err)

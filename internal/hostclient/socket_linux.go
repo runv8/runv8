@@ -13,19 +13,20 @@ import (
 )
 
 // A Host is failed for being late only by a Manager that was there to read its
-// answers. The last checkTime of a request's grace is not taken from the clock
-// but counted in answerPeriods periods the stream's reader lived through: a time
-// the Manager was held up, however long, counts as one of them. If that was the
-// last one, an answer the Host had ready by then is still read: a period follows
-// while bytes wait, up to as many again. A request unanswered after those is
-// late whatever waits: the reader was there for nearly twice checkTime.
+// answers. The last check interval of a request's time to be answered is not
+// taken from the clock but counted in answerPeriods periods the stream's reader
+// lived through: a time the Manager was held up, however long, counts as one of
+// them. If that was the last one, an answer the Host had ready by then is still
+// read: a period follows while bytes wait, up to as many again. A request
+// unanswered after those is late whatever waits: the reader was there for nearly
+// twice the check interval.
 
 const answerPeriods = 10
 
 // answerReader is what a stream's frames are read from, by its reader alone.
 // The read deadline passing says only that a call may be overdue. If one is due
-// by then (judgedAt), reading goes on for answerPeriods periods, each
-// checkTime/answerPeriods long, and for another one each time bytes wait to be
+// by then (judgedAt), reading goes on for answerPeriods periods, each a check
+// interval/answerPeriods long, and for another one each time bytes wait to be
 // read as the last so far ends, 2*answerPeriods in all at most. The stream fails
 // if a call due by judgedAt is still unanswered when reading stops.
 type answerReader struct {
@@ -61,7 +62,7 @@ func (r *answerReader) deadlinePassed() error {
 			r.client.mu.Unlock()
 			return nil
 		}
-		r.judgedAt, r.periods, r.periodEnd = now, 0, now.Add(checkTime/answerPeriods)
+		r.judgedAt, r.periods, r.periodEnd = now, 0, now.Add(r.client.times.CheckInterval/answerPeriods)
 	case !now.Before(r.periodEnd):
 		r.periods++
 		waiting := false
@@ -73,7 +74,7 @@ func (r *answerReader) deadlinePassed() error {
 			r.client.mu.Unlock()
 			return ErrCallOverdue
 		}
-		r.periodEnd = now.Add(checkTime / answerPeriods)
+		r.periodEnd = now.Add(r.client.times.CheckInterval / answerPeriods)
 	}
 	// Within a period, it was armClockLocked that set an earlier deadline.
 	_ = r.stream.conn.SetReadDeadline(r.periodEnd)
@@ -95,15 +96,15 @@ func (r *answerReader) frameHandled() {
 	r.client.mu.Unlock()
 }
 
-// writeWhole writes frame on conn, a checkTime at a time for as long as each
+// writeWhole writes frame on conn, a period at a time for as long as each
 // puts some of it in. A period that puts none in is followed by one send that
 // does not wait, and the write fails if that puts none in either. rights, when
 // not nil, are control messages that go with the first send that puts any of
 // the frame in, and with none after it; conn is then a *net.UnixConn. It leaves
 // conn's write deadline set.
-func writeWhole(conn net.Conn, frame net.Buffers, rights []byte) error {
+func writeWhole(conn net.Conn, frame net.Buffers, rights []byte, period time.Duration) error {
 	for {
-		if err := conn.SetWriteDeadline(time.Now().Add(checkTime)); err != nil {
+		if err := conn.SetWriteDeadline(time.Now().Add(period)); err != nil {
 			return fmt.Errorf("set write deadline: %w", err)
 		}
 		n, err := writeSome(conn, &frame, &rights)

@@ -24,6 +24,7 @@ type runtimeConfig struct {
 	sandboxID        string
 	podLimits        PodLimits
 	dedicatedLimits  *DedicatedLimits
+	bindingMounts    []bindingMount
 }
 
 func parseRuntimeConfig(data []byte) (runtimeConfig, error) {
@@ -103,13 +104,15 @@ func parseRuntimeConfigPolicy(data []byte, dedicated bool) (runtimeConfig, error
 		_ = value
 	}
 
+	var bindings []bindingMount
 	if mounts, exists := fields["mounts"]; exists && !bytes.Equal(bytes.TrimSpace(mounts), []byte("null")) {
 		var entries []json.RawMessage
 		if err := json.Unmarshal(mounts, &entries); err != nil {
 			return config, fmt.Errorf("%w: invalid mounts", ErrInvalidBundle)
 		}
-		// Mounts are not made: the module reads nothing but its rootfs files.
-		_ = entries
+		// Mounts are not made: the module reads its rootfs files and, through
+		// env, the volumes at /bindings (bindings.go).
+		bindings = bindingMounts(entries)
 	}
 	if hooks, exists := fields["hooks"]; exists && !bytes.Equal(bytes.TrimSpace(hooks), []byte("null")) {
 		var lists map[string][]json.RawMessage
@@ -217,6 +220,7 @@ func parseRuntimeConfigPolicy(data []byte, dedicated bool) (runtimeConfig, error
 		if dedicated && config.dedicatedLimits == nil {
 			config.dedicatedLimits = &DedicatedLimits{}
 		}
+		config.bindingMounts = bindings
 	}
 	config.annotationFamily = validatedAnnotations.runtime.Name()
 	config.sandboxID = validatedAnnotations.SandboxID

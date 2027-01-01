@@ -76,6 +76,7 @@ func createRequestFromAPI(request api.CreateRequest) CreateRequest {
 		OwnerSession: request.OwnerSession, CreateSequence: request.CreateSequence, TaskID: request.TaskID, SandboxID: request.SandboxID,
 		BundleDir: request.BundleDir, TaskKind: TaskKind(request.TaskKind), BundleDigest: request.BundleDigest, CodeUTF8: request.CodeUTF8,
 		Env:       maps.Clone(request.Env),
+		Bindings:  request.Bindings.Clone(),
 		HeapBytes: request.HeapBytes, SharingGroup: request.SharingGroup, Stdout: request.Stdout, Stderr: request.Stderr, Terminal: request.Terminal,
 		BundleIdentity: cloneBundleIdentity(request.BundleIdentity), AnnotationFamily: request.AnnotationFamily,
 	}

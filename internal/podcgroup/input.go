@@ -72,6 +72,46 @@ func parseInput(driver, cgroupsPath, parent string) (string, error) {
 	return fromPath, nil
 }
 
+// ValidPodUID reports whether uid can be a Pod's UID in a path: one component
+// of at most 255 bytes. It has no fixed form, as a static Pod keeps the UID its
+// author wrote.
+func ValidPodUID(uid string) bool {
+	return uid != "" && uid != "." && uid != ".." && len(uid) <= 255 && !strings.ContainsAny(uid, "/\x00")
+}
+
+// PodUID is the UID of the Pod that a container's linux.cgroupsPath lies in, as
+// the kubelet names that Pod's cgroup with the systemd driver
+// (<slice>:<prefix>:<name>, the slice ending in -pod<uid>.slice with "_" for
+// "-") or the cgroupfs one (.../pod<uid>/<container>).
+func PodUID(cgroupsPath string) (string, bool) {
+	var uid string
+	if strings.HasPrefix(cgroupsPath, "/") {
+		if !cleanCgroupPath(cgroupsPath) {
+			return "", false
+		}
+		name, found := strings.CutPrefix(path.Base(path.Dir(cgroupsPath)), "pod")
+		if !found {
+			return "", false
+		}
+		uid = name
+	} else {
+		parts := strings.Split(cgroupsPath, ":")
+		if len(parts) != 3 || !validSlice(parts[0]) {
+			return "", false
+		}
+		slice := strings.TrimSuffix(parts[0], ".slice")
+		at := strings.LastIndex(slice, "-pod")
+		if at < 0 {
+			return "", false
+		}
+		uid = strings.ReplaceAll(slice[at+len("-pod"):], "_", "-")
+	}
+	if !ValidPodUID(uid) {
+		return "", false
+	}
+	return uid, true
+}
+
 func below(root, child string) bool {
 	return cleanCgroupPath(root) && cleanCgroupPath(child) && child != root &&
 		strings.HasPrefix(child, strings.TrimSuffix(root, "/")+"/")

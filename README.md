@@ -4,12 +4,14 @@ Run JavaScript tasks in V8 on Linux x86-64 as Kubernetes Pods. A Pod with
 `runtimeClassName: runv8-shared` is served by a V8 isolate: the Pod's own HTTP endpoint (the
 Front, port 8080) calls the module's `handle` function, or the `fetch` method of its default export
 as [Cloudflare Workers write it](examples/README.md#modules-written-the-way-cloudflare-workers-are),
-which can also [`fetch()`](examples/README.md#fetch) from other servers over HTTP and HTTPS (the
-responses a module returns are text only so far). Kubernetes places, restarts and exposes (Service)
-these Pods like any other, and `kubectl` shows their logs and events. runv8 is installed on a single
-node, for the containerd that k3s brings or for CRI-O (under k3s or another Kubernetes
-distribution). What `kubectl top` shows of these Pods has limits, above all with CRI-O
-(see [`deploy/README.md`](deploy/README.md)).
+which can also [`fetch()`](examples/README.md#fetch) from other servers over HTTP and HTTPS.
+Workers can return text and [binary HTTP bodies](examples/README.md#http-bodies). They can read
+Pod volume files through [bindings](examples/README.md#bindings), with limits set in
+`/etc/runv8/config.json`. Kubernetes places, restarts and exposes (Service) these Pods like any
+other, and `kubectl` shows their logs and events. runv8 is installed on a single node, for the
+containerd that k3s brings or for CRI-O
+(under k3s or another Kubernetes distribution). What `kubectl top` shows of these Pods has limits,
+above all with CRI-O (see [`deploy/README.md`](deploy/README.md)).
 
 A Manager coordinates tasks and runs, inside its own process, each sandbox's TaskService
 (the container task API) and its Front; Hosts run the tasks' isolates. While a Host runs a Pod's
@@ -121,9 +123,12 @@ A Pod with `runtimeClassName: runv8-dedicated` gets a Host of its own instead of
 of one. In both layouts the installer registers that RuntimeClass (handler `runv8-dedicated`)
 if `/usr/local/bin/k3s` is an executable file. No policy setting is needed.
 
-- The Host runs in the Pod's own cgroup, as a non-root user, with exactly the Pod's
-  `resources.limits` for CPU and memory and no swap. A Pod's memory limit also bounds the
-  tasks the Host takes: its heaps and the Host's own cost must fit in it.
+- The Host runs in the Pod's own cgroup, with exactly the Pod's `resources.limits` for CPU
+  and memory and no swap. A Pod's memory limit also bounds the tasks the Host takes: its
+  heaps and the Host's own cost must fit in it.
+- The Host runs as a non-root user of its own, confined: a system call filter, the node's
+  disks read-only and no new namespaces, among other things (see
+  [What confines a dedicated Host](SECURITY.md#what-confines-a-dedicated-host)).
 - Both limits are required. A Pod without a CPU limit or without a memory limit is
   refused, and so is one whose memory limit is below 192 MiB (the Host's own cost plus one
   task's heap). The Host has 5 seconds to start within these limits, so with a very small
@@ -131,8 +136,8 @@ if `/usr/local/bin/k3s` is an executable file. No policy setting is needed.
 - A refused Pod stays in `ContainerCreating`. `kubectl describe pod` shows a
   `FailedCreatePodSandBox` event whose message carries the reason: `pod_limits_required`
   for the limits above. `handler_not_served` means the Manager that took the Pod does not
-  serve dedicated Pods: either it cannot start dedicated Hosts (it needs its journal, the
-  dedicated Host user and the systemd cgroup driver; the installer's Manager has all
+  serve dedicated Pods: either it cannot start dedicated Hosts (it needs its journal,
+  `--dedicated-host-user` and the systemd cgroup driver; the installer's Manager has all
   three), or the runtime's service (k3s; with `--cri-o`, `crio`) still runs without the
   drop-in the Gateway layout installs, so the Pod went to the placement Manager. Restart it
   after installing or switching layouts.
@@ -270,12 +275,16 @@ make
 The build produces `runv8-manager`, `containerd-shim-runv8-v2`, `runv8-image`
 (built with `-trimpath`) and `runv8-host` (a release build) in `bin/`.
 Deployment requires systemd 254 or later (checked with 255, 257 and 262), cgroup v2 with
-`cgroup.kill` (Linux 5.14 or later), runtime directories and a policy file. A Host needs to be allowed
+`cgroup.kill` (Linux 5.14 or later), runtime directories and a policy file. The confinement of
+dedicated Hosts has been checked only with systemd 255 and 257. A Host needs to be allowed
 524288 open files and does not start with less. The units that run shared Hosts set this
 (`LimitNOFILE=` in `runv8-gw@.service`, and in `runv8-manager.service` of the single-Manager layout),
 and a dedicated Host is given it with its own unit. The Managers and the
-Gateways run as root on the node itself, not in a container; dedicated Hosts, and the Hosts of a
-Gateway, run as UID/GID 61001. In the single-Manager layout a shared Host runs as root too. A service
+Gateways run as root on the node itself, not in a container; the Hosts of a Gateway run as UID/GID
+61001, and each dedicated Host as a dynamic user of its own. In the single-Manager layout a shared
+Host runs as root too. A dedicated Host also needs a systemd and kernel that can apply its system
+call filter, and a UID and GID in systemd's default range of dynamic users (see
+[deploy/README.md](deploy/README.md#a-host-of-the-pods-own-runtimeclass-runv8-dedicated)). A service
 that starts Hosts needs the memory controller for its cgroup, and first tries what else it needs there:
 to make and remove cgroups below its own, and to open one again by its file handle
 (`open_by_handle_at`), which root may not do where `CAP_DAC_READ_SEARCH` has been taken away. If you add

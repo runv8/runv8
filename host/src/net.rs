@@ -1,5 +1,5 @@
-//! The Host's network: the requests it accepts itself (`net/front.rs`) and the outbound `fetch()`
-//! of Workers modules.
+//! The Host's network: the requests it accepts itself (`net/front.rs`) and, of Workers modules,
+//! the outbound `fetch()` and the `get()` of a binding, which asks the Manager for a file.
 //!
 //! One thread per Host does all of it, so that neither it nor a worker ever waits for a peer.
 //! Workers give it commands; it gives each worker the results in an inbox of its own. It talks to
@@ -20,6 +20,8 @@ use ::tokio::sync::mpsc;
 use crate::TaskKey;
 use crate::host_runtime::front::FrontHost;
 use crate::host_runtime::room::{Hold, Room, Seats};
+use crate::times;
+use crate::wire::MAX_IDENTIFIER_BYTES;
 
 mod front;
 mod gohttp;
@@ -43,15 +45,13 @@ const TLS_UNSENT: usize = 64 << 10;
 /// 8 of them for reads), what hyper reserves for its reads 32 and, with TLS, a frame's buffer 16.
 const CONNECTION_BYTES: usize = (18 + 32) << 10;
 const CONNECTION_TLS_BYTES: usize = 16 << 10;
-/// How long a connection waits for a next request, as long as in workerd. It holds room and a
-/// descriptor meanwhile, and the longer it waits the likelier its peer has closed it. How many may
-/// wait has no limit of its own: a Worker's are closed, the oldest first, as it needs their room,
-/// and closing one that the next request could have had uses up a port of the Pod for a while.
-const IDLE_LIMIT: Duration = Duration::from_secs(5);
-/// A request's deadline as the Manager is told it: a call's whole time.
-const REQUEST_TIMEOUT_MS: u32 = 30_000;
 
 const ROAD_CONNECT: u8 = b'C';
+/// The Host asks for a file of a binding: the binding's name, the key and the task. The Manager
+/// answers every one once, with `O` and the file or `N`.
+const ROAD_FILE: u8 = b'F';
+/// The argument of the `N` that answers an F for a file that is not there.
+const NO_SUCH_FILE: u8 = 5;
 const ROAD_CANCEL: u8 = b'X';
 const ROAD_OPENED: u8 = b'O';
 const ROAD_REFUSED: u8 = b'N';
@@ -81,6 +81,9 @@ const MAX_ROOTS: usize = 1 << 20;
 /// The header of a road message: kind, argument, two zero bytes, the length of what follows and
 /// the request's number, little endian.
 const ROAD_HEADER: usize = 16;
+/// The F header, deadline, create sequence and five short-string length fields.
+const FILE_REQUEST_FIXED_BYTES: usize = ROAD_HEADER + 2 * size_of::<u64>() + 5 * size_of::<u16>();
+const FILE_REQUEST_OVERHEAD: usize = FILE_REQUEST_FIXED_BYTES + 3 * MAX_IDENTIFIER_BYTES;
 
 /// The sizes of the Host's four rooms, in bytes, as the Manager gives them.
 #[derive(Clone, Copy)]
@@ -134,22 +137,35 @@ pub(crate) struct Outbound {
     pub(crate) body: Option<Vec<u8>>,
 }
 
-/// What the config file says of `fetch()`, as the Manager gives it:
-/// `response_body,requests_per_call`.
+/// The fetch and timer limits the Manager passes to each Host.
 #[derive(Clone, Copy)]
 pub(crate) struct FetchLimits {
     /// The most bytes a response's body may have.
     pub(crate) response_body: usize,
     /// The most requests a call may make.
     pub(crate) requests_per_call: u32,
+    /// The most requests that may await headers or a file together.
+    pub(crate) concurrent_requests_per_call: u32,
+    /// The most timers a call may have at once.
+    pub(crate) max_timers: u32,
 }
 
 impl FetchLimits {
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        let (response_body, requests_per_call) = value.split_once(',')?;
+        if !value.bytes().all(|byte| byte.is_ascii_digit() || byte == b',') {
+            return None;
+        }
+        let (response_body, rest) = value.split_once(',')?;
+        let (requests_per_call, rest) = rest.split_once(',')?;
+        let (concurrent_requests_per_call, max_timers) = rest.split_once(',')?;
         Some(Self {
             response_body: response_body.parse().ok().filter(|&bytes| bytes > 0)?,
             requests_per_call: requests_per_call.parse().ok().filter(|&count| count > 0)?,
+            concurrent_requests_per_call: concurrent_requests_per_call
+                .parse()
+                .ok()
+                .filter(|&count| count > 0)?,
+            max_timers: max_timers.parse().ok().filter(|&count| count > 0)?,
         })
     }
 }
@@ -163,6 +179,74 @@ pub(crate) fn set_fetch_limits(limits: FetchLimits) {
 
 pub(crate) fn fetch_limits() -> FetchLimits {
     *FETCH_LIMITS.get().expect("set before the workers start")
+}
+
+/// Limits for the binding reads of one Host, as agreed with the Manager.
+#[derive(Clone, Copy)]
+pub(crate) struct BindingLimits {
+    file_bytes: usize,
+    pub(crate) name_bytes: usize,
+    pub(crate) key_bytes: u32,
+    concurrent_reads: usize,
+    read_overhead: usize,
+    road_request_bytes: usize,
+}
+
+impl BindingLimits {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        if !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b',')
+        {
+            return None;
+        }
+        let (file_bytes, rest) = value.split_once(',')?;
+        let (name_bytes, rest) = rest.split_once(',')?;
+        let (key_bytes, rest) = rest.split_once(',')?;
+        let (concurrent_reads, rest) = rest.split_once(',')?;
+        let (read_overhead, road_request_bytes) = rest.split_once(',')?;
+        let limits = Self {
+            file_bytes: file_bytes.parse().ok()?,
+            name_bytes: name_bytes.parse().ok()?,
+            key_bytes: key_bytes.parse().ok()?,
+            concurrent_reads: usize::try_from(concurrent_reads.parse::<u32>().ok()?).ok()?,
+            read_overhead: read_overhead.parse().ok()?,
+            road_request_bytes: usize::try_from(road_request_bytes.parse::<u32>().ok()?).ok()?,
+        };
+        let key_bytes = usize::try_from(limits.key_bytes).ok()?;
+        // The key becomes a NUL-terminated path for Linux openat2. The road encodes
+        // the byte lengths of both the name and key as u16.
+        let max_name = (libc::NAME_MAX as usize).min(usize::from(u16::MAX));
+        let max_key = (libc::PATH_MAX as usize - 1).min(usize::from(u16::MAX));
+        if !(1..=v8::String::MAX_LENGTH.min(v8::ArrayBuffer::MAX_BYTE_LENGTH))
+            .contains(&limits.file_bytes)
+            || !(1..=max_name).contains(&limits.name_bytes)
+            || !(1..=max_key).contains(&key_bytes)
+            || !(1..=::tokio::sync::Semaphore::MAX_PERMITS).contains(&limits.concurrent_reads)
+            || limits.read_overhead < FILE_REQUEST_OVERHEAD
+            || limits.road_request_bytes < FILE_REQUEST_OVERHEAD + limits.name_bytes + key_bytes
+        {
+            return None;
+        }
+        isize::try_from(
+            limits
+                .read_overhead
+                .checked_add(limits.name_bytes + key_bytes + limits.file_bytes)?,
+        )
+        .ok()?;
+        Some(limits)
+    }
+}
+
+static BINDING_LIMITS: OnceLock<BindingLimits> = OnceLock::new();
+
+/// Once, before a worker starts.
+pub(crate) fn set_binding_limits(limits: BindingLimits) {
+    let _ = BINDING_LIMITS.set(limits);
+}
+
+pub(crate) fn binding_limits() -> BindingLimits {
+    *BINDING_LIMITS.get().expect("set before the workers start")
 }
 
 /// What a head takes: its bytes as they are sent, twice, and for each line a row of a map, which
@@ -200,8 +284,17 @@ pub(crate) struct Event {
     pub(crate) id: u64,
     pub(crate) at: Instant,
     pub(crate) kind: EventKind,
-    /// What its `fetch()` holds of the room, held while this is.
+    /// The original call may end while its result is still in the worker's inbox.
+    ended: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    /// What its request holds of the room, held while this is.
     _room: Arc<Hold>,
+}
+
+impl Event {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.ended.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) enum EventKind {
@@ -211,6 +304,8 @@ pub(crate) enum EventKind {
         headers: Vec<(String, Vec<u8>)>,
     },
     Body(Vec<u8>),
+    /// What a `get()` read: None when there is no such file.
+    File(Option<Vec<u8>>),
     Failed(&'static str),
 }
 
@@ -224,20 +319,52 @@ const FAILED_MANAGER: &str = "fetch failed: the Manager is not reachable";
 const FAILED_NO_ROOM: &str = "fetch failed: the Host has no room for it";
 const FAILED_DESCRIPTOR: &str = "fetch failed: the Host could not receive the connection";
 
+const READ_MANAGER: &str = "get failed: the Manager is not reachable";
+const READ_NO_ROOM: &str = "get failed: the Host has no room for it";
+const READ_DESCRIPTOR: &str = "get failed: the Host could not receive the file";
+const READ_FAILED: &str = "get failed: the file could not be read";
+
+/// Why a `get()` past its time failed, with that time: in seconds where it is whole ones.
+fn read_timed_out() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let time = times::get().fetch_get_time;
+        let (count, unit) = if time.subsec_millis() == 0 {
+            (u128::from(time.as_secs()), "second")
+        } else {
+            (time.as_millis(), "millisecond")
+        };
+        let plural = if count == 1 { "" } else { "s" };
+        format!("get failed: no answer within {count} {unit}{plural}")
+    })
+}
+
 /// Why a response's body past its limit failed.
 fn failed_too_large() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
     TEXT.get_or_init(|| {
-        let bytes = fetch_limits().response_body;
-        let (count, unit) = if bytes.is_multiple_of(1 << 20) {
-            (bytes >> 20, "MiB")
-        } else if bytes.is_multiple_of(1 << 10) {
-            (bytes >> 10, "KiB")
-        } else {
-            (bytes, "bytes")
-        };
+        let (count, unit) = byte_amount(fetch_limits().response_body);
         format!("fetch failed: the response body is larger than {count} {unit}")
     })
+}
+
+/// Why a received binding file past its size limit failed.
+fn read_too_large() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let (count, unit) = byte_amount(binding_limits().file_bytes);
+        format!("get failed: the file is larger than {count} {unit}")
+    })
+}
+
+fn byte_amount(bytes: usize) -> (usize, &'static str) {
+    if bytes.is_multiple_of(1 << 20) {
+        (bytes >> 20, "MiB")
+    } else if bytes.is_multiple_of(1 << 10) {
+        (bytes >> 10, "KiB")
+    } else {
+        (bytes, "bytes")
+    }
 }
 
 /// Why the Manager made no connection, by the number it says.
@@ -250,10 +377,26 @@ fn failure(kind: u8) -> &'static str {
     }
 }
 
+/// The file a `get()` asks for. `workers.js` has checked the key.
+pub(crate) struct FileRead {
+    /// The binding's name.
+    pub(crate) binding: String,
+    pub(crate) key: String,
+}
+
 enum Command {
     Start {
         owner: Owner,
         request: Box<Outbound>,
+    },
+    Read {
+        owner: Owner,
+        file: FileRead,
+    },
+    Cancel {
+        serial: u64,
+        call: u64,
+        id: u64,
     },
     EndCall {
         serial: u64,
@@ -294,11 +437,28 @@ struct Owner {
     /// connection and its retries with it, is stopped when the net thread takes the end of the
     /// call or of the task.
     ended: Arc<AtomicBool>,
+    /// Set by the worker when this request is cancelled, before telling the net thread.
+    cancelled: Arc<AtomicBool>,
     /// What the task holds of the room.
     held: Arc<AtomicUsize>,
     /// What this request holds of it: given back once neither this, its body nor a result of it
     /// is left.
     room: Arc<Hold>,
+    /// What it fails with when the road is lost.
+    unreachable: &'static str,
+}
+
+impl Owner {
+    fn stopped(&self) -> bool {
+        self.ended.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn check_fetch(&self) -> Result<(), &'static str> {
+        if self.stopped() {
+            return Err(FAILED_REQUEST);
+        }
+        Ok(())
+    }
 }
 
 struct Net {
@@ -404,50 +564,71 @@ fn raise_descriptor_limit() -> io::Result<()> {
     Ok(())
 }
 
-/// When the oldest result in a worker's inbox came.
-pub(crate) fn oldest(worker: u16) -> Option<Instant> {
-    let net = NET.get()?;
-    lock(net.inboxes.get(usize::from(worker))?)
-        .front()
-        .map(|event| event.at)
+pub(crate) struct Arrival {
+    pub(crate) key: TaskKey,
+    serial: u64,
+    pub(crate) call: u64,
+    pub(crate) at: Instant,
 }
 
-/// Takes, from a worker's inbox, the oldest result and every other one of the same call.
-pub(crate) fn take_call(worker: u16) -> Vec<Event> {
+/// The oldest live result and the time at which the worker looked for it.
+/// Producers timestamp results under the same lock, so the worker can compare this view
+/// of the inbox with the timers that were due at that instant.
+pub(crate) fn oldest(worker: u16) -> (Instant, Option<Arrival>) {
+    let Some(inbox) = NET
+        .get()
+        .and_then(|net| net.inboxes.get(usize::from(worker)))
+    else {
+        return (Instant::now(), None);
+    };
+    let mut discarded = Vec::new();
+    let snapshot = {
+        let mut inbox = lock(inbox);
+        while inbox.front().is_some_and(Event::cancelled) {
+            discarded.extend(inbox.pop_front());
+        }
+        let arrival = inbox.front().map(|event| Arrival {
+            key: event.key.clone(),
+            serial: event.serial,
+            call: event.call,
+            at: event.at,
+        });
+        (Instant::now(), arrival)
+    };
+    drop(discarded);
+    snapshot
+}
+
+/// Takes the selected call's results before its isolate's next abort timeout, in inbox order.
+/// Results appended since selection are subject to the same cutoff.
+pub(crate) fn take_call(worker: u16, arrival: &Arrival, before: Option<Instant>) -> Vec<Event> {
     let Some(inbox) = NET
         .get()
         .and_then(|net| net.inboxes.get(usize::from(worker)))
     else {
         return Vec::new();
     };
-    let mut inbox = lock(inbox);
-    let Some((serial, call)) = inbox.front().map(|event| (event.serial, event.call)) else {
-        return Vec::new();
-    };
     let mut taken = Vec::new();
-    let mut kept = VecDeque::with_capacity(inbox.len());
-    for event in inbox.drain(..) {
-        if event.serial == serial && event.call == call {
-            taken.push(event);
-        } else {
-            kept.push_back(event);
-        }
-    }
-    *inbox = kept;
-    taken
-}
-
-/// Puts back what `take_call` gave, for a turn that was not entered.
-pub(crate) fn put_back(worker: u16, events: Vec<Event>) {
-    if let Some(inbox) = NET
-        .get()
-        .and_then(|net| net.inboxes.get(usize::from(worker)))
+    let mut discarded = Vec::new();
     {
         let mut inbox = lock(inbox);
-        for event in events.into_iter().rev() {
-            inbox.push_front(event);
+        let mut kept = VecDeque::with_capacity(inbox.len());
+        for event in inbox.drain(..) {
+            if event.cancelled() {
+                discarded.push(event);
+            } else if event.serial == arrival.serial
+                && event.call == arrival.call
+                && before.is_none_or(|cutoff| event.at < cutoff)
+            {
+                taken.push(event);
+            } else {
+                kept.push_back(event);
+            }
         }
+        *inbox = kept;
     }
+    drop(discarded);
+    taken
 }
 
 /// Drops what waits for a worker that has no waiting call.
@@ -456,7 +637,8 @@ pub(crate) fn discard(worker: u16) {
         .get()
         .and_then(|net| net.inboxes.get(usize::from(worker)))
     {
-        *lock(inbox) = VecDeque::new();
+        let discarded = std::mem::take(&mut *lock(inbox));
+        drop(discarded);
     }
 }
 
@@ -474,7 +656,14 @@ pub(crate) struct TaskFetches {
 struct TaskState {
     last_id: u64,
     /// The calls that made a request and have not ended.
-    calls: HashMap<u64, Arc<AtomicBool>>,
+    calls: HashMap<u64, CallRequests>,
+}
+
+#[derive(Default)]
+struct CallRequests {
+    ended: Arc<AtomicBool>,
+    /// Includes requests whose last result has yet to be applied by the worker.
+    marks: HashMap<u64, Arc<AtomicBool>>,
 }
 
 impl TaskFetches {
@@ -490,53 +679,120 @@ impl TaskFetches {
     }
 
     /// Gives a request to the net thread; the number its results carry. `in_time` is asked once
-    /// there is room for it, which may take a wait: what it refuses is not sent.
+    /// there is room for it. If it refuses, this returns `Ok(None)` and sends nothing.
     pub(crate) fn start(
         &self,
         call: u64,
         request: Outbound,
-        in_time: impl FnOnce() -> Result<(), &'static str>,
-    ) -> Result<u64, &'static str> {
-        let net = NET.get().ok_or(FAILED_MANAGER)?;
-        let room = net
-            .room
-            .hold(&self.held, request.bytes())
-            .ok_or(FAILED_NO_ROOM)?;
-        in_time()?;
+        in_time: impl FnOnce() -> bool,
+    ) -> Result<Option<u64>, &'static str> {
+        let bytes = request.bytes();
+        let errors = (FAILED_MANAGER, FAILED_NO_ROOM);
+        self.give(call, bytes, errors, in_time, |owner| Command::Start {
+            owner,
+            request: Box::new(request),
+        })
+    }
+
+    /// `start` for a `get()`, whose result carries a number of the same sequence.
+    pub(crate) fn read(
+        &self,
+        call: u64,
+        file: FileRead,
+        in_time: impl FnOnce() -> bool,
+    ) -> Result<Option<u64>, &'static str> {
+        let bytes = binding_limits()
+            .read_overhead
+            .checked_add(file.binding.len() + file.key.len())
+            .ok_or(READ_NO_ROOM)?;
+        let errors = (READ_MANAGER, READ_NO_ROOM);
+        self.give(call, bytes, errors, in_time, |owner| Command::Read {
+            owner,
+            file,
+        })
+    }
+
+    /// Takes `bytes` of the room for a request of the call and gives it to the net thread.
+    /// `unreachable` and `no_room` are what it fails with for want of the road or of room.
+    fn give(
+        &self,
+        call: u64,
+        bytes: usize,
+        (unreachable, no_room): (&'static str, &'static str),
+        in_time: impl FnOnce() -> bool,
+        command: impl FnOnce(Owner) -> Command,
+    ) -> Result<Option<u64>, &'static str> {
+        let net = NET.get().ok_or(unreachable)?;
+        let room = net.room.hold(&self.held, bytes).ok_or(no_room)?;
+        if !in_time() {
+            return Ok(None);
+        }
         let mut state = self.state.borrow_mut();
         state.last_id += 1;
         let id = state.last_id;
-        let ended = Arc::clone(state.calls.entry(call).or_default());
-        net.send(Command::Start {
-            owner: Owner {
-                key: self.key.clone(),
+        let requests = state.calls.entry(call).or_default();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        requests.marks.insert(id, Arc::clone(&cancelled));
+        net.send(command(Owner {
+            key: self.key.clone(),
+            serial: self.serial,
+            call,
+            id,
+            worker: self.worker,
+            ended: Arc::clone(&requests.ended),
+            cancelled,
+            held: Arc::clone(&self.held),
+            room: Arc::new(room),
+            unreachable,
+        }));
+        Ok(Some(id))
+    }
+
+    /// Stops this request and suppresses its results, even if the net thread already sent them.
+    pub(crate) fn cancel(&self, call: u64, id: u64) {
+        let Some(cancelled) = self.remove_request(call, id) else {
+            return;
+        };
+        cancelled.store(true, Ordering::Release);
+        if let Some(net) = NET.get() {
+            net.send(Command::Cancel {
                 serial: self.serial,
                 call,
                 id,
-                worker: self.worker,
-                ended,
-                held: Arc::clone(&self.held),
-                room: Arc::new(room),
-            },
-            request: Box::new(request),
-        });
-        Ok(id)
+            });
+        }
+    }
+
+    /// No later result needs this mark once the worker has applied the request's last one.
+    pub(crate) fn received(&self, event: &Event) {
+        if event.serial == self.serial && !matches!(event.kind, EventKind::Head { .. }) {
+            let _ = self.remove_request(event.call, event.id);
+        }
+    }
+
+    fn remove_request(&self, call: u64, id: u64) -> Option<Arc<AtomicBool>> {
+        self.state
+            .borrow_mut()
+            .calls
+            .get_mut(&call)?
+            .marks
+            .remove(&id)
     }
 
     /// Marks every call of the task ended, for a task whose calls are answered before its
     /// isolate goes. The net thread is told as the isolate goes.
     pub(crate) fn end_all(&self) {
-        for ended in self.state.borrow().calls.values() {
-            ended.store(true, Ordering::Release);
+        for call in self.state.borrow().calls.values() {
+            call.ended.store(true, Ordering::Release);
         }
     }
 
     /// The call is over: what is left of its requests is dropped.
     pub(crate) fn end_call(&self, call: u64) {
-        let Some(ended) = self.state.borrow_mut().calls.remove(&call) else {
+        let Some(requests) = self.state.borrow_mut().calls.remove(&call) else {
             return;
         };
-        ended.store(true, Ordering::Release);
+        requests.ended.store(true, Ordering::Release);
         if let Some(net) = NET.get() {
             net.send(Command::EndCall {
                 serial: self.serial,
@@ -663,6 +919,49 @@ fn put_key(out: &mut Vec<u8>, key: &TaskKey) {
     put_short(out, key.generation.owner_session.as_bytes());
 }
 
+fn road_packet(kind: u8, argument: u8, number: u64, body_bytes: usize) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(ROAD_HEADER + body_bytes);
+    packet.extend([kind, argument, 0, 0]);
+    packet.extend((body_bytes as u32).to_le_bytes());
+    packet.extend(number.to_le_bytes());
+    packet
+}
+
+/// An F packet, numbered when queued: the deadline, binding, key, and the task as in C.
+fn file_ask(
+    key: &TaskKey,
+    file: &FileRead,
+    deadline_ns: u64,
+    packet_max: usize,
+) -> Option<Vec<u8>> {
+    let limits = binding_limits();
+    if !(1..=limits.name_bytes).contains(&file.binding.len())
+        || !(1..=limits.key_bytes).contains(&u32::try_from(file.key.len()).ok()?)
+    {
+        return None;
+    }
+    let fields = [
+        &file.binding,
+        &file.key,
+        &key.task_id,
+        &key.generation.boot_id,
+        &key.generation.owner_session,
+    ];
+    let mut bytes = FILE_REQUEST_FIXED_BYTES;
+    for field in fields {
+        bytes += usize::from(u16::try_from(field.len()).ok()?);
+    }
+    if bytes > packet_max {
+        return None;
+    }
+    let mut packet = road_packet(ROAD_FILE, 0, 0, bytes - ROAD_HEADER);
+    packet.extend(deadline_ns.to_le_bytes());
+    put_short(&mut packet, file.binding.as_bytes());
+    put_short(&mut packet, file.key.as_bytes());
+    put_key(&mut packet, key);
+    Some(packet)
+}
+
 /// What an L message says of a socket besides its number.
 struct Listen {
     /// The word that names the task.
@@ -711,6 +1010,9 @@ pub(crate) fn is_token(byte: u8) -> bool {
 pub(crate) const MAX_REQUEST_HEAD: usize = 144 << 10;
 pub(crate) const HEAD_TOO_LARGE: &str =
     "fetch() got a URL and headers that are larger than 144 KiB, or more than 1,024 header lines";
+/// The most bytes the name of a request's header may have: what `http::HeaderName` takes.
+const MAX_HEADER_NAME: usize = u16::MAX as usize;
+const HEADER_NAME_TOO_LONG: &str = "fetch() got a header name longer than 65,535 bytes";
 /// The most bytes the path and query of a request, as they are sent, may have: what `http::Uri`
 /// takes.
 const MAX_TARGET: usize = u16::MAX as usize - 1;
@@ -796,6 +1098,31 @@ pub(crate) fn outbound(
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
 ) -> Result<Outbound, &'static str> {
+    let (tls, authority, path) = checked_outbound(&method, url, &headers)?;
+    Ok(Outbound {
+        method,
+        tls,
+        authority,
+        path,
+        headers,
+        body,
+    })
+}
+
+/// Checks a request before it may have a place in the worker's queue.
+pub(crate) fn validate_outbound(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<(), &'static str> {
+    checked_outbound(method, url, headers).map(|_| ())
+}
+
+fn checked_outbound(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<(bool, String, String), &'static str> {
     let (lines, size) = headers
         .iter()
         .filter(|(name, _)| name != ADDED_HEADER)
@@ -812,13 +1139,9 @@ pub(crate) fn outbound(
     }) {
         return Err("fetch() got an invalid header value");
     }
-    let (tls, authority, path) = parse_url(url)?;
-    Ok(Outbound {
-        method,
-        tls,
-        authority,
-        path,
-        headers,
-        body,
-    })
+    let target = parse_url(url)?;
+    if headers.iter().any(|(name, _)| name.len() > MAX_HEADER_NAME) {
+        return Err(HEADER_NAME_TOO_LONG);
+    }
+    Ok(target)
 }

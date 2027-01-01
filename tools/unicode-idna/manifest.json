@@ -1,0 +1,36 @@
+{
+  "format_version": 1,
+  "unicode_version": "18.0.0",
+  "uts46_revision": 36,
+  "inputs": {
+    "IdnaMappingTable.txt": {
+      "url": "https://www.unicode.org/Public/18.0.0/idna/IdnaMappingTable.txt",
+      "sha256": "a03b1eb38032268c696406a83f0972d6a815acd2c8d4151d42ec0fda70ffced1"
+    },
+    "UnicodeData.txt": {
+      "url": "https://www.unicode.org/Public/18.0.0/ucd/UnicodeData.txt",
+      "sha256": "0736451de439ae7baf1425136617da495e09ee5afbe6e394374db7009ea08950"
+    },
+    "DerivedNormalizationProps.txt": {
+      "url": "https://www.unicode.org/Public/18.0.0/ucd/DerivedNormalizationProps.txt",
+      "sha256": "98ac7f67d985fe781e317f6182e885e94cabb0c314769e6dd73e48b226931ccd"
+    },
+    "DerivedBidiClass.txt": {
+      "url": "https://www.unicode.org/Public/18.0.0/ucd/extracted/DerivedBidiClass.txt",
+      "sha256": "d9e23222522551348ea1ccfbb4f62efbf98982afb95840f8959c08ed992c5607"
+    },
+    "DerivedJoiningType.txt": {
+      "url": "https://www.unicode.org/Public/18.0.0/ucd/extracted/DerivedJoiningType.txt",
+      "sha256": "e2408ff2c92b175b0f7bf62c989bbb54c7b077528fe31f8d69b96fa09e7d61ed"
+    }
+  },
+  "license": {
+    "path": "tools/unicode-idna/LICENSE.txt",
+    "url": "https://www.unicode.org/license.txt",
+    "sha256": "03a3b92269da0ea598414e4bd3a1684731ab824ee00c25069f1229c8df07210d"
+  },
+  "output": {
+    "path": "host/src/workers/web_api/url_idna_data.js",
+    "sha256": "cf1ad551353da8ead287505a0b732083e13efca036c8e1059f7ff447902531e6"
+  }
+}

@@ -2,7 +2,6 @@ package manager
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/runv8/runv8/internal/rolerun"
@@ -17,6 +16,7 @@ import (
 	"github.com/runv8/runv8/internal/bundle"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/hostpool"
+	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/launchsvc"
 	"github.com/runv8/runv8/internal/podcgroup"
 )
@@ -60,10 +60,14 @@ type IPCServer struct {
 	hostEventLifetime *hostpool.EventPumps
 }
 
-// IPCServerOptions selects the external socket owner lifecycle as a paired mode.
+// IPCServerOptions configures launcher admission and socket ownership.
 type IPCServerOptions struct {
+	// An external SocketOwner and DeferSocketCleanup must be set together.
 	SocketOwner        launchsvc.SocketOwner
 	DeferSocketCleanup bool
+	// MaxLaunchConnections sets each launch listener's two independent limits.
+	// Zero selects the default.
+	MaxLaunchConnections int
 }
 
 type taskServiceBootstrapState struct {
@@ -144,6 +148,10 @@ func NewIPCServer(manager *Manager) (*IPCServer, error) {
 	if manager == nil {
 		return nil, ErrInvalidConfig
 	}
+	return newIPCServer(manager, launchsvc.DefaultMaxLaunchConnections)
+}
+
+func newIPCServer(manager *Manager, maxLaunchConnections int) (*IPCServer, error) {
 	runtimeDir := manager.cfg.RuntimeDir
 	if runtimeDir == "" {
 		runtimeDir = "/run/runv8"
@@ -152,13 +160,7 @@ func NewIPCServer(manager *Manager) (*IPCServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	server := &IPCServer{
-		manager:    manager,
-		ownerConns: make(map[string]ownerEndpoint), activeConns: make(map[ipcEndpoint]struct{}), bootstrap: make(map[string]*taskServiceBootstrapState),
-		ctx: ctx, cancel: cancel,
-	}
-	server.launch = launchsvc.NewServer(server, &server.stopMu, server.stoppedLocked, listener, info)
+	server := newIPCServerTransport(manager, listener, info, maxLaunchConnections)
 	if err := manager.attachRetirementIPC(server); err != nil {
 		_ = server.Close()
 		return nil, err
@@ -168,17 +170,21 @@ func NewIPCServer(manager *Manager) (*IPCServer, error) {
 }
 
 // NewIPCServerWithOptions creates a server using the exact supplied startup context
-// when an external socket owner is configured. The legacy empty-options path
-// retains NewIPCServer's existing bind and cleanup behavior.
+// when an external socket owner is configured. Without an owner it uses
+// NewIPCServer's bind and cleanup behavior.
 func NewIPCServerWithOptions(ctx context.Context, manager *Manager, options IPCServerOptions) (*IPCServer, error) {
 	if ctx == nil || manager == nil {
 		return nil, ErrInvalidConfig
 	}
-	if (options.SocketOwner != nil) != options.DeferSocketCleanup {
+	if (options.SocketOwner != nil) != options.DeferSocketCleanup || options.MaxLaunchConnections < 0 {
 		return nil, ErrInvalidConfig
 	}
+	limit := options.MaxLaunchConnections
+	if limit == 0 {
+		limit = launchsvc.DefaultMaxLaunchConnections
+	}
 	if options.SocketOwner == nil {
-		return NewIPCServer(manager)
+		return newIPCServer(manager, limit)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -198,7 +204,7 @@ func NewIPCServerWithOptions(ctx context.Context, manager *Manager, options IPCS
 		return nil, ErrInvalidConfig
 	}
 	listener, identity, listenErr := options.SocketOwner.Listen(ctx, socketPath)
-	server := newIPCServerTransport(manager, listener)
+	server := newIPCServerTransport(manager, listener, nil, limit)
 	server.launch.AdoptSocketOwner(options.SocketOwner, identity)
 	if listener != nil {
 		listener.SetUnlinkOnClose(false)
@@ -228,14 +234,14 @@ func NewIPCServerWithOptions(ctx context.Context, manager *Manager, options IPCS
 	return server, nil
 }
 
-func newIPCServerTransport(manager *Manager, listener *net.UnixListener) *IPCServer {
+func newIPCServerTransport(manager *Manager, listener *net.UnixListener, info os.FileInfo, maxLaunchConnections int) *IPCServer {
 	ctx, cancel := context.WithCancel(context.Background())
 	server := &IPCServer{
 		manager:    manager,
 		ownerConns: make(map[string]ownerEndpoint), activeConns: make(map[ipcEndpoint]struct{}), bootstrap: make(map[string]*taskServiceBootstrapState),
 		ctx: ctx, cancel: cancel,
 	}
-	server.launch = launchsvc.NewServer(server, &server.stopMu, server.stoppedLocked, listener, nil)
+	server.launch = launchsvc.NewServer(server, &server.stopMu, server.stoppedLocked, listener, info, maxLaunchConnections)
 	return server
 }
 
@@ -529,25 +535,19 @@ func (c *rpcConn) dispatch(message JSONMessage) (any, error) {
 	}
 }
 
-// frontInvokeTimeout bounds one Front request: frontEntryBudget for the call to
-// enter its Host, the 30 s the Host lets it wait for its answer, and a margin.
-const frontInvokeTimeout = 40 * time.Second
-
-// frontEntryBudget is the wire deadline of a Front's Invoke: the Host refuses
-// to enter a call after it.
-const frontEntryBudget = 5 * time.Second
-
 // DirectFrontInvoke runs one request of a Front inside this process. The
-// error is returned as an RPC code and message.
-func (m *Manager) DirectFrontInvoke(ctx context.Context, sandboxID, requestID, inputJSON string) (json.RawMessage, string, string) {
-	ctx, cancel := context.WithTimeout(ctx, frontInvokeTimeout)
+// error is returned as an RPC code and message. The request is bounded by the
+// time an HTTP answer is waited for (timing.Times.HTTPAnswerTime).
+// On success the Front takes ownership of the response's reservation.
+func (m *Manager) DirectFrontInvoke(ctx context.Context, sandboxID, requestID, inputJSON string) (hostproto.InvokeResult, func(), string, string) {
+	ctx, cancel := context.WithTimeout(ctx, m.cfg.Times.HTTPAnswerTime())
 	defer cancel()
-	output, err := m.FrontInvoke(ctx, sandboxID, requestID, inputJSON)
+	output, release, err := m.FrontInvoke(ctx, sandboxID, requestID, inputJSON)
 	if err != nil {
 		code, message := launchsvc.ErrorCodeAndMessage(err)
-		return nil, code, message
+		return hostproto.InvokeResult{}, nil, code, message
 	}
-	return output, "", ""
+	return output, release, "", ""
 }
 
 // registerOwnerConn indexes a registered endpoint of sandbox under its owner

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -45,6 +46,37 @@ func openSystemBus(ctx context.Context) (*systembus.Conn, error) {
 		case <-time.After(wait):
 		}
 	}
+}
+
+// VerifyManagerDelegation checks what PID 1 knows about this process's unit
+// against its actual parent cgroup and subgroup.
+func VerifyManagerDelegation(ctx context.Context, member, subgroup string) error {
+	bus, err := openSystemBus(ctx)
+	if err != nil {
+		return err
+	}
+	defer bus.Close()
+	// GetUnitByPID takes a uint32 PID and returns the unit object path.
+	body, err := bus.Call(systemdManagerPath, "org.freedesktop.systemd1.Manager.GetUnitByPID", uint32(os.Getpid()))
+	if err != nil {
+		return err
+	}
+	var unit dbus.ObjectPath
+	if err := dbus.Store(body, &unit); err != nil {
+		return err
+	}
+	body, err = bus.Call(unit, "org.freedesktop.DBus.Properties.GetAll", "org.freedesktop.systemd1.Service")
+	if err != nil {
+		return err
+	}
+	var props map[string]dbus.Variant
+	if err := dbus.Store(body, &props); err != nil {
+		return err
+	}
+	if props["ControlGroup"].Value() != member || props["Delegate"].Value() != true || props["DelegateSubgroup"].Value() != subgroup {
+		return fmt.Errorf("unit must report ControlGroup=%s, Delegate=yes and DelegateSubgroup=%s", member, subgroup)
+	}
+	return nil
 }
 
 // SystemdUnitProbe is the dedicated journal's UnitProbe over PID 1's private

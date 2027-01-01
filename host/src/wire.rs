@@ -14,6 +14,7 @@ pub const MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
 pub const MAX_CODE_BYTES: usize = 1 << 20;
 pub const MAX_JSON_BYTES: usize = 1 << 20;
 pub const MAX_LOG_MESSAGE_BYTES: usize = 16 << 10;
+pub(crate) const MAX_IDENTIFIER_BYTES: usize = 128;
 /// The requests the Manager keeps pending on a connection at most (`MaxPendingRequests`).
 const MAX_PENDING_REQUESTS: usize = 4096;
 /// The requests of a connection that may be unanswered at once: those, and the Manager's Check,
@@ -155,6 +156,9 @@ pub struct PreparePayload {
     pub heap_bytes: u64,
     #[serde(default, deserialize_with = "deserialize_environment")]
     pub env: Option<HashMap<String, String>>,
+    /// The names under which `env` has a binding object, in byte order.
+    #[serde(default)]
+    pub bindings: Vec<String>,
 }
 
 fn deserialize_environment<'de, D>(
@@ -303,7 +307,7 @@ pub struct StatsResult {
 struct EmptyPayload {}
 
 impl Request {
-    fn decode(body: &[u8]) -> Result<Self, WireError> {
+    fn decode(body: &[u8], binding_name_bytes: usize) -> Result<Self, WireError> {
         if std::str::from_utf8(body).is_err() {
             return Err(WireError::InvalidUtf8);
         }
@@ -335,6 +339,7 @@ impl Request {
                             name.is_empty() || name.contains(['=', '\0']) || value.contains('\0')
                         })
                     })
+                    || !valid_bindings(&payload.bindings, payload.env.as_ref(), binding_name_bytes)
                 {
                     return Err(WireError::InvalidPayload);
                 }
@@ -440,10 +445,27 @@ fn decode_payload<T: DeserializeOwned>(raw: &RawValue) -> Result<T, WireError> {
 
 fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 128
+        && value.len() <= MAX_IDENTIFIER_BYTES
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Names of bindings, each after the one before it and none also an environment variable's.
+fn valid_bindings(
+    names: &[String],
+    env: Option<&HashMap<String, String>>,
+    name_bytes: usize,
+) -> bool {
+    names.windows(2).all(|pair| pair[0] < pair[1])
+        && names.iter().all(|name| {
+            (1..=name_bytes).contains(&name.len())
+                && !name.starts_with(|first: char| first.is_ascii_digit())
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && !env.is_some_and(|env| env.contains_key(name))
+        })
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -471,6 +493,7 @@ fn validate_key(key: &TaskKey) -> Result<(), WireError> {
 
 pub(crate) fn read_connection_frame<R: Read>(
     reader: &mut R,
+    binding_name_bytes: usize,
 ) -> Result<Option<(ControlRequest, usize)>, WireError> {
     let Some(body) = read_frame_body(reader)? else {
         return Ok(None);
@@ -478,7 +501,7 @@ pub(crate) fn read_connection_frame<R: Read>(
     let request = if body == ROAD_CHANNEL_FRAME {
         ControlRequest::RoadChannel
     } else {
-        ControlRequest::Task(Request::decode(&body)?)
+        ControlRequest::Task(Request::decode(&body, binding_name_bytes)?)
     };
     Ok(Some((request, 4 + body.len())))
 }
@@ -589,6 +612,105 @@ impl Response {
 pub fn write_response<W: Write>(writer: &mut W, response: &Response) -> Result<(), WireError> {
     let body = serde_json::to_vec(response).map_err(|_| WireError::InvalidResponse)?;
     write_json_frame(writer, &body)
+}
+
+/// The raw pieces of a byte response, validated before the writer queues it.
+pub(crate) struct InvokeBytes {
+    metadata: String,
+    body: Vec<u8>,
+    length: u32,
+}
+
+impl InvokeBytes {
+    pub(crate) fn new(
+        request_id: &str,
+        metadata: String,
+        body: Vec<u8>,
+    ) -> Result<Self, WireError> {
+        if !valid_identifier(request_id) {
+            return Err(WireError::InvalidResponse);
+        }
+        if metadata
+            .len()
+            .checked_add(body.len())
+            .is_none_or(|length| length > MAX_JSON_BYTES)
+        {
+            return Err(WireError::FrameTooLarge);
+        }
+        // Standard Base64 (RFC 4648) pads the last group to four digits.
+        let encoded_length = body
+            .len()
+            .div_ceil(3)
+            .checked_mul(4)
+            .ok_or(WireError::FrameTooLarge)?;
+        let mut length = FrameLength(Some(encoded_length));
+        write_invoke_bytes_json(&mut length, request_id, &metadata, |_| Ok(()))?;
+        let length = length
+            .0
+            .filter(|length| *length <= MAX_FRAME_SIZE)
+            .and_then(|length| u32::try_from(length).ok())
+            .ok_or(WireError::FrameTooLarge)?;
+        Ok(Self {
+            metadata,
+            body,
+            length,
+        })
+    }
+
+    /// Encodes directly into the sending frame. `request_id` is the same ID used to size it.
+    pub(crate) fn encode(&self, request_id: &str) -> Result<Vec<u8>, WireError> {
+        let prefix = self.length.to_be_bytes();
+        let length = prefix
+            .len()
+            .checked_add(self.length as usize)
+            .ok_or(WireError::FrameTooLarge)?;
+        let mut frame = Vec::new();
+        frame
+            .try_reserve_exact(length)
+            .map_err(|_| WireError::AllocationFailed)?;
+        frame.extend_from_slice(&prefix);
+        write_invoke_bytes_json(&mut frame, request_id, &self.metadata, |frame| {
+            for group in crate::body::base64_groups(&self.body) {
+                frame.extend_from_slice(&group);
+            }
+            Ok(())
+        })?;
+        debug_assert_eq!(length, frame.len());
+        Ok(frame)
+    }
+}
+
+// Count the same JSON quoting and envelope that will be written at send time.
+struct FrameLength(Option<usize>);
+
+impl Write for FrameLength {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.and_then(|length| length.checked_add(buf.len()));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_invoke_bytes_json<W: Write>(
+    writer: &mut W,
+    request_id: &str,
+    metadata: &str,
+    write_body: impl FnOnce(&mut W) -> io::Result<()>,
+) -> Result<(), WireError> {
+    // The validated ID needs no quoting beyond the string delimiters. The body goes
+    // first so the Manager recognizes the response in its general decoder.
+    write!(
+        writer,
+        "{{\"version\":{PROTOCOL_VERSION},\"request_id\":\"{request_id}\",\"result\":{{\"body_base64\":\""
+    )?;
+    write_body(writer)?;
+    writer.write_all(b"\",\"output_json\":")?;
+    serde_json::to_writer(&mut *writer, metadata).map_err(|_| WireError::InvalidResponse)?;
+    writer.write_all(b"}}")?;
+    Ok(())
 }
 
 fn write_json_frame<W: Write>(writer: &mut W, body: &[u8]) -> Result<(), WireError> {

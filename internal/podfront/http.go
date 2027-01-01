@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -26,12 +27,7 @@ import (
 // HTTPPort is where a Front listens inside its Pod's network namespace.
 const HTTPPort = 8080
 
-const (
-	maxHTTPBodyBytes = 512 << 10
-	// frontInvokeBudget is how long a request waits for its answer: a call may
-	// take 5 s to enter its Host and 30 s more to answer.
-	frontInvokeBudget = 40 * time.Second
-)
+const maxHTTPBodyBytes = 512 << 10
 
 // NetNSIdentity is the device and inode a Pod's network namespace file must
 // have; the zero value asks for no check (a shared Pod, named by its path).
@@ -303,7 +299,43 @@ type httpOutput struct {
 type httpFront struct {
 	sandboxID string
 	direct    DirectInvoke
-	requests  atomic.Uint64
+	// answerTime is how long a request waits for its answer
+	// (timing.Times.HTTPAnswerTime).
+	answerTime time.Duration
+	requests   atomic.Uint64
+
+	responseMu sync.Mutex
+	responses  map[net.Conn]func()
+}
+
+type responseConnKey struct{}
+
+// holdResponse gives the reservation to the HTTP/1 connection, which has one
+// active request at a time. Only connections with a reservation are recorded.
+func (f *httpFront) holdResponse(ctx context.Context, release func()) bool {
+	conn, ok := ctx.Value(responseConnKey{}).(net.Conn)
+	if !ok {
+		return false
+	}
+	f.responseMu.Lock()
+	f.responses[conn] = release
+	f.responseMu.Unlock()
+	return true
+}
+
+func (f *httpFront) responseConnState(conn net.Conn, state http.ConnState) {
+	if state != http.StateIdle && state != http.StateClosed {
+		return
+	}
+	// net/http has finished or abandoned the final write. The next request
+	// on this connection, if any, is handled only after StateIdle returns.
+	f.responseMu.Lock()
+	release := f.responses[conn]
+	delete(f.responses, conn)
+	f.responseMu.Unlock()
+	if release != nil {
+		release()
+	}
 }
 
 func validHeaderName(name string) bool {
@@ -360,7 +392,7 @@ func (f *httpFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "runv8: encode request failed", http.StatusInternalServerError)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), frontInvokeBudget)
+	ctx, cancel := context.WithTimeout(r.Context(), f.answerTime)
 	defer cancel()
 	id := fmt.Sprintf("front-%.12s-%d", f.sandboxID, f.requests.Add(1))
 	// net/http recovers a panic of its handler and goes on serving. The request
@@ -369,21 +401,26 @@ func (f *httpFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// ends with the panic's message, its stack and exit status 2. The handler
 	// waits for it here.
 	var (
-		result  json.RawMessage
+		result  hostproto.InvokeResult
+		release func()
 		code    string
 		invoked = make(chan struct{})
 	)
 	go func() {
-		result, code, _ = f.direct(ctx, f.sandboxID, id, string(encoded))
+		result, release, code, _ = f.direct(ctx, f.sandboxID, id, string(encoded))
 		close(invoked)
 	}()
 	<-invoked
+	if release != nil && !f.holdResponse(r.Context(), release) {
+		// When called outside this HTTP server, the handler owns the output.
+		defer release()
+	}
 	if code != "" {
 		writeInvokeError(w, code)
 		return
 	}
 	var output httpOutput
-	if err := json.Unmarshal(result, &output); err != nil {
+	if err := json.Unmarshal([]byte(result.OutputJSON), &output); err != nil {
 		http.Error(w, "runv8: handle must return {status, headers, body}", http.StatusBadGateway)
 		return
 	}
@@ -443,6 +480,8 @@ func (f *httpFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var payload []byte
 	var text string
 	switch {
+	case result.Body != nil:
+		payload = result.Body
 	case len(output.Body) == 0 || string(output.Body) == "null":
 	case json.Unmarshal(output.Body, &text) == nil:
 		payload = []byte(text)
@@ -478,10 +517,15 @@ func writeInvokeError(w http.ResponseWriter, code string) {
 // serveHTTPWith serves front on listener. The returned channel receives the
 // error that ends the accepting, once, and is then closed: the Front's run
 // reads it, since a Front that does not accept any more serves nothing.
-func serveHTTPWith(listener net.Listener, front *httpFront) (*http.Server, <-chan error) {
+func serveHTTPWith(listener net.Listener, front *httpFront, readHeaderTimeout time.Duration) (*http.Server, <-chan error) {
+	front.responses = make(map[net.Conn]func())
 	server := &http.Server{
 		Handler:           front,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, responseConnKey{}, conn)
+		},
+		ConnState: front.responseConnState,
 		// The size of the headers is the bound, as it was before net/http
 		// began to refuse more than 500 values: no more than this fit in it.
 		MaxHeaderValueCount: http.DefaultMaxHeaderBytes,

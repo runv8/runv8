@@ -22,18 +22,17 @@ use ::tokio::time::sleep_until;
 use runv8_host::TaskKey;
 
 use super::{
-    CallerWake, Host, InvokeAdmissionError, InvokeTicket, Registry, WorkerReply,
+    CallerWake, Host, InvokeAdmissionError, InvokeOutput, InvokeTicket, Registry, WorkerReply,
     worker_unavailable,
 };
 use crate::deadline::ExecutionStartGate;
 use crate::diag_log::{Emitter, HostCounters};
 use crate::host_runtime::room::Seats;
+use crate::times;
 
 /// Set on the sequence of a call the Host admitted for a connection of its own, so that the
 /// Manager, which keeps no record of it, can take the receipt that names it.
 const HOST_SEQUENCE: u64 = 1 << 63;
-/// How long a call may wait to enter.
-const ENTRY_BUDGET: Duration = Duration::from_secs(5);
 
 /// The words the Manager writes for this Host and this Host only reads, mapped to read. Word 0
 /// is the ban; each further one names the task that takes a Pod's requests, by its
@@ -167,7 +166,7 @@ impl FrontWake {
 
 /// The answer of a call: the output, or the Host's error code.
 pub(crate) struct Answered {
-    pub(crate) result: Result<String, &'static str>,
+    pub(crate) result: Result<InvokeOutput, &'static str>,
     /// The room the output takes until it is written.
     pub(crate) held: Option<Box<dyn Any + Send>>,
 }
@@ -204,6 +203,9 @@ impl Host {
                 .cloned()
         };
         let key = find(&registry).ok_or("unknown_task")?;
+        if registry.apply_prepare_result(&key) {
+            return Err("unknown_task");
+        }
         let code = match self.admit_invoke(
             &mut registry,
             key,
@@ -227,8 +229,8 @@ impl Host {
                 &key,
                 sequence & !HOST_SEQUENCE,
                 Some(code),
-                // Since the call began, `ENTRY_BUDGET` before its deadline.
-                (deadline - ENTRY_BUDGET).elapsed(),
+                // Since the call began, its entry time before its deadline.
+                (deadline - times::get().entry_deadline).elapsed(),
             );
         }
         Err(code)
@@ -292,7 +294,7 @@ impl FrontHost {
         static SEQUENCE: AtomicU64 = AtomicU64::new(1);
         let host = self.0.upgrade().ok_or("worker_unavailable")?;
         let sequence = HOST_SEQUENCE | SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let deadline = Instant::now() + ENTRY_BUDGET;
+        let deadline = Instant::now() + times::get().entry_deadline;
         let wake = Arc::new(FrontWake::default());
         let (ticket, seat) = host.admit_front_invoke(
             grant,
@@ -411,7 +413,7 @@ impl Open {
         let Some(host) = self.host.upgrade() else {
             return;
         };
-        self.record(&host, &reply, entry_deadline - ENTRY_BUDGET);
+        self.record(&host, &reply, entry_deadline - times::get().entry_deadline);
         let held = reply.held.take();
         let ended_task = reply.receipt.is_some();
         let result = host

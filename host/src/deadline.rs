@@ -128,14 +128,6 @@ impl ExecutionStartGate {
         }
     }
 
-    /// Reports what stops a later turn of this gate's call under the call's name. After
-    /// that turn's own entry: the call was reported entered once.
-    pub(crate) fn observe(&self, token: &DeadlineToken) {
-        if let Some(diagnostic) = &self.diagnostic {
-            let _ = token.0.diagnostic.set(diagnostic.clone());
-        }
-    }
-
     /// Counts this gate's call as completed, where it is answered.
     pub(crate) fn record_completed(
         &self,
@@ -204,6 +196,35 @@ impl ExecutionStartGate {
         }
         state.entered = true;
         true
+    }
+
+    /// Enters a later turn while this gate is still private to the worker's lifecycle hold.
+    /// `caller_is_waiting` reads only the answer deadline and the caller's departure flag.
+    pub(crate) fn enter_turn(
+        &self,
+        key: TaskKey,
+        handle: v8::IsolateHandle,
+        left: Duration,
+        owner: &Self,
+        caller_is_waiting: impl FnOnce(Instant) -> bool,
+    ) -> Option<(DeadlineToken, Instant)> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.kill_pending || state.cancelled || state.token.is_some() {
+            return None;
+        }
+        let (token, now) = DeadlineRegistry::global().enter_turn(
+            key,
+            handle,
+            left,
+            owner.diagnostic.as_ref(),
+            caller_is_waiting,
+        )?;
+        state.token = Some(token.clone());
+        state.entered = true;
+        Some((token, now))
     }
 
     pub(crate) fn try_lock_for_control(&self) -> Result<ExecutionStartGateOwnerGuard<'_>, ()> {
@@ -415,20 +436,46 @@ impl DeadlineRegistry {
         handle: v8::IsolateHandle,
         deadline: Instant,
     ) -> DeadlineToken {
-        self.arm_inner(key, handle, deadline, true)
-    }
-
-    fn arm_inner(
-        &self,
-        key: TaskKey,
-        handle: v8::IsolateHandle,
-        deadline: Instant,
-        entry_required: bool,
-    ) -> DeadlineToken {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::register(&mut state, key, handle, deadline, false)
+    }
+
+    fn enter_turn(
+        &self,
+        key: TaskKey,
+        handle: v8::IsolateHandle,
+        left: Duration,
+        diagnostic: Option<&Invocation>,
+        caller_is_waiting: impl FnOnce(Instant) -> bool,
+    ) -> Option<(DeadlineToken, Instant)> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if !caller_is_waiting(now) {
+            return None;
+        }
+        let deadline = now + left;
+        let token = Self::register(&mut state, key, handle, deadline, true);
+        // The call was already reported entered. Report how the later turn stops under its name.
+        if let Some(diagnostic) = diagnostic {
+            let _ = token.0.diagnostic.set(diagnostic.clone());
+        }
+        self.wake_for_entry(&state, deadline);
+        Some((token, now))
+    }
+
+    fn register(
+        state: &mut RegistryState,
+        key: TaskKey,
+        handle: v8::IsolateHandle,
+        deadline: Instant,
+        entered: bool,
+    ) -> DeadlineToken {
         assert!(
             !state.active.contains_key(&key),
             "a task may have only one unfinished execution token"
@@ -445,8 +492,8 @@ impl DeadlineRegistry {
             deadline,
             handle,
             outcome: AtomicU8::new(ACTIVE),
-            entry_required: AtomicBool::new(entry_required),
-            entered: AtomicBool::new(false),
+            entry_required: AtomicBool::new(true),
+            entered: AtomicBool::new(entered),
             cancelled_before_entry: AtomicBool::new(false),
         });
         state.active.insert(key, Arc::clone(&execution));
@@ -485,16 +532,16 @@ impl DeadlineRegistry {
         if let Some(diagnostic) = token.0.diagnostic.get() {
             diagnostic.emit(&token.0.key, InvokeEvent::Entered);
         }
-        // The one change that gives the watchdog an execution to watch. Every
-        // other one takes an execution away or leaves it unwatched, and the
-        // watchdog finds that out when it wakes.
-        if state
-            .watchdog_until
-            .is_none_or(|until| token.0.deadline < until)
-        {
+        self.wake_for_entry(&state, token.0.deadline);
+        true
+    }
+
+    fn wake_for_entry(&self, state: &RegistryState, deadline: Instant) {
+        // Only entry can give the watchdog an earlier deadline. It finds out when an
+        // execution has gone away on waking.
+        if state.watchdog_until.is_none_or(|until| deadline < until) {
             self.wake.notify_one();
         }
-        true
     }
 
     fn cancel_before_entry(&self, token: &DeadlineToken) -> bool {

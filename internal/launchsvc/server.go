@@ -21,10 +21,9 @@ import (
 )
 
 const (
-	// rpcMaxConnections is the size of each of a server's two caps: connections
-	// whose request is not read yet, and starts being answered. Other requests
-	// take no seat once read.
-	rpcMaxConnections = 256
+	// DefaultMaxLaunchConnections is the default capacity of each of a
+	// launch listener's two independent limits, for unread requests and for starts.
+	DefaultMaxLaunchConnections = 256
 	// rpcRequestReadTimeout bounds the read of a connection's one request
 	// frame, so that a peer that sends nothing, or stops part way, gives its
 	// connection slot back. The launcher writes the whole request at once,
@@ -229,8 +228,19 @@ type Server struct {
 
 // NewServer serves listener for handler. gate is the handler's lock and
 // stopped reports, with gate held, whether the handler has stopped.
-func NewServer(handler Handler, gate sync.Locker, stopped func() bool, listener *net.UnixListener, info os.FileInfo) *Server {
-	return &Server{handler: handler, gate: gate, stopped: stopped, Listener: listener, socketInfo: info, connections: make(chan struct{}, rpcMaxConnections), starts: make(chan struct{}, rpcMaxConnections), closing: make(chan struct{}), requestReadTimeout: rpcRequestReadTimeout}
+// maxLaunchConnections is the positive capacity of each of the two limits.
+func NewServer(handler Handler, gate sync.Locker, stopped func() bool, listener *net.UnixListener, info os.FileInfo, maxLaunchConnections int) *Server {
+	return &Server{
+		handler:            handler,
+		gate:               gate,
+		stopped:            stopped,
+		Listener:           listener,
+		socketInfo:         info,
+		connections:        make(chan struct{}, maxLaunchConnections),
+		starts:             make(chan struct{}, maxLaunchConnections),
+		closing:            make(chan struct{}),
+		requestReadTimeout: rpcRequestReadTimeout,
+	}
 }
 
 // Listen creates the private runtime and socket directories and

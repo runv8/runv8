@@ -141,6 +141,9 @@ type taskRecord struct {
 	backend hostpool.Backend
 	// fetches: the Host said the module may use fetch().
 	fetches bool
+	// bindings are the volumes the module reads through env, nil when it has
+	// none; never changed once recorded.
+	bindings *bundle.Bindings
 	// frontGranted: a Pod's word has named the task (front_publish.go); in
 	// memory only.
 	frontGranted bool
@@ -289,6 +292,7 @@ type Manager struct {
 	socketFiles            fsguard.Operations
 	mu                     managerMutex
 	front                  frontPublication
+	frontResponses         frontResponseBudget
 	rssMu                  sync.Mutex
 	rssClosing             bool
 	rssWG                  sync.WaitGroup
@@ -429,6 +433,15 @@ func NewManagerWithStartupContext(parent context.Context, config Config, depende
 	if err := CheckHostMemory(config.HostMemoryMaxBytes, config.Limits); err != nil {
 		return nil, err
 	}
+	if err := config.Times.Check(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if config.ManagerResponseBytes == 0 {
+		config.ManagerResponseBytes = DefaultManagerResponseBytes
+	}
+	if config.ManagerResponseBytes < MinManagerResponseBytes {
+		return nil, fmt.Errorf("%w: http.manager_response_bytes must be at least %d", ErrInvalidConfig, MinManagerResponseBytes)
+	}
 	if config.DeadDeleteTimeout == 0 {
 		config.DeadDeleteTimeout = maxDeadDeleteTimeout
 	}
@@ -491,6 +504,10 @@ func NewManagerWithStartupContext(parent context.Context, config Config, depende
 		rssObservers:           make(map[string]supervisor.ProcessIdentity),
 		taskServices:           make(map[string]rolerun.Identity),
 		sandboxTransitions:     make(map[string]*sandboxTransition),
+		frontResponses: frontResponseBudget{
+			limit:     config.ManagerResponseBytes,
+			bySandbox: make(map[string]int64),
+		},
 	}
 	if m.exits == nil {
 		m.exits = criruntime.NoExitNotices{}
@@ -507,7 +524,7 @@ func NewManagerWithStartupContext(parent context.Context, config Config, depende
 	if err := checkStartup("before sandbox observation"); err != nil {
 		return nil, err
 	}
-	if err := dependencies.Supervisor.RejectUnknownPopulated(); err != nil {
+	if err := dependencies.Supervisor.RejectUnknownPopulated(startupCtx); err != nil {
 		return nil, fmt.Errorf("check supervisor cgroups: %w", err)
 	}
 	if err := checkStartup("after supervisor check"); err != nil {
@@ -776,9 +793,10 @@ func (m *Manager) Start(ctx context.Context, key hostproto.TaskKey) error {
 // FrontInvoke runs one call of handle for a Pod's Front (the caller is the
 // sandbox's committed Front, inside this process). The call goes
 // to the sandbox's one running app task, with the task's next invoke sequence.
-func (m *Manager) FrontInvoke(ctx context.Context, sandboxID, requestID, inputJSON string) (json.RawMessage, error) {
+// The caller owns the returned reservation on success.
+func (m *Manager) FrontInvoke(ctx context.Context, sandboxID, requestID, inputJSON string) (hostproto.InvokeResult, func(), error) {
 	// The answer may come long after the call has to have entered.
-	entry := min(time.Now().Add(frontEntryBudget).UnixMilli(), deadlineUnixMS(ctx))
+	entry := min(time.Now().Add(m.cfg.Times.EntryDeadline()).UnixMilli(), m.deadlineUnixMS(ctx))
 	request := InvokeRequest{RequestID: requestID, InputJSON: inputJSON, DeadlineUnixMS: entry}
 	return m.invoke(ctx, request, func() (*taskRecord, error) {
 		return m.frontTaskLocked(sandboxID)
@@ -813,31 +831,31 @@ func (m *Manager) frontTaskLocked(sandboxID string) (*taskRecord, error) {
 // once to choose the task its request is built for, and again in the hold
 // that writes it, which writes only if resolve still returns the same task.
 // A zero InvokeSequence takes the task's next sequence in that hold.
-func (m *Manager) invoke(ctx context.Context, request InvokeRequest, resolve func() (*taskRecord, error)) (_ json.RawMessage, resultErr error) {
+func (m *Manager) invoke(ctx context.Context, request InvokeRequest, resolve func() (*taskRecord, error)) (_ hostproto.InvokeResult, _ func(), resultErr error) {
 	if ctx == nil || request.RequestID == "" || len(request.RequestID) > 128 {
-		return nil, ErrFailedPrecondition
+		return hostproto.InvokeResult{}, nil, ErrFailedPrecondition
 	}
 	input, valid := hostproto.CheckInvokeInput(request.InputJSON)
 	if !valid {
-		return nil, ErrFailedPrecondition
+		return hostproto.InvokeResult{}, nil, ErrFailedPrecondition
 	}
 	stage := "validate"
 	if m.cfg.Diag != nil {
 		defer func() { m.logOperationDeadline(ctx, api.MethodInvoke, stage, resultErr) }()
 	}
-	if limit := time.Now().Add(maxWireDeadline).UnixMilli(); request.DeadlineUnixMS <= 0 {
-		request.DeadlineUnixMS = deadlineUnixMS(ctx)
+	if limit := time.Now().Add(m.cfg.Times.MaxWireDeadline).UnixMilli(); request.DeadlineUnixMS <= 0 {
+		request.DeadlineUnixMS = m.deadlineUnixMS(ctx)
 	} else if request.DeadlineUnixMS > limit {
 		request.DeadlineUnixMS = limit
 	}
 	if time.Now().UnixMilli() >= request.DeadlineUnixMS {
-		return nil, context.DeadlineExceeded
+		return hostproto.InvokeResult{}, nil, context.DeadlineExceeded
 	}
 	m.lockRPC(ctx)
 	task, err := resolve()
 	if err != nil {
 		m.unlockRPC()
-		return nil, err
+		return hostproto.InvokeResult{}, nil, err
 	}
 	key := task.Key
 	m.unlockRPC()
@@ -846,7 +864,7 @@ func (m *Manager) invoke(ctx context.Context, request InvokeRequest, resolve fun
 	// sequence and builds nothing.
 	built, err := hostproto.BuildInvoke(key, input, request.DeadlineUnixMS)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrFailedPrecondition, err)
+		return hostproto.InvokeResult{}, nil, fmt.Errorf("%w: %v", ErrFailedPrecondition, err)
 	}
 	m.lockRPC(ctx)
 	// The task chosen before the build must still be the one resolve
@@ -855,13 +873,13 @@ func (m *Manager) invoke(ctx context.Context, request InvokeRequest, resolve fun
 	if err == nil && again != task {
 		err = fmt.Errorf("%w: the Pod's running app container changed", ErrFailedPrecondition)
 	}
-	var outcome <-chan invokeOutcome
+	var outcome chan invokeOutcome
 	if err == nil {
 		outcome, err = m.writeTaskInvokeLocked(ctx, task, request, built)
 	}
 	m.unlockRPC()
 	if err != nil {
-		return nil, err
+		return hostproto.InvokeResult{}, nil, err
 	}
 	stage = "dispatched"
 	// The caller waits for the outcome or leaves; the applier writes the
@@ -869,13 +887,16 @@ func (m *Manager) invoke(ctx context.Context, request InvokeRequest, resolve fun
 	// caller leaves is its answer.
 	select {
 	case result := <-outcome:
-		return result.output, result.err
+		return result.output, result.release, result.err
 	case <-ctx.Done():
+		// If the answer was already published, the slot is full and only
+		// the receive can proceed. Otherwise leave a marker so a later
+		// callback returns its own reservation.
 		select {
 		case result := <-outcome:
-			return result.output, result.err
-		default:
-			return nil, fmt.Errorf("%w: %v", ErrResultUnknown, ctx.Err())
+			return result.output, result.release, result.err
+		case outcome <- invokeOutcome{}:
+			return hostproto.InvokeResult{}, nil, fmt.Errorf("%w: %v", ErrResultUnknown, ctx.Err())
 		}
 	}
 }
@@ -2691,6 +2712,7 @@ func requestFingerprint(request CreateRequest) (string, string) {
 		Digest           string              `json:"digest"`
 		CodeHash         string              `json:"code_hash"`
 		Env              map[string]string   `json:"env,omitempty"`
+		Bindings         *bundle.Bindings    `json:"bindings,omitempty"`
 		Heap             uint64              `json:"heap"`
 		Group            string              `json:"group"`
 		Stdout           string              `json:"stdout"`
@@ -2701,7 +2723,7 @@ func requestFingerprint(request CreateRequest) (string, string) {
 	}{
 		Owner: request.OwnerSession, Sequence: request.CreateSequence, Task: request.TaskID, Sandbox: request.SandboxID,
 		BundleDir: request.BundleDir, Kind: request.TaskKind, Digest: request.BundleDigest, CodeHash: codeHash,
-		Env:  request.Env,
+		Env: request.Env, Bindings: request.Bindings,
 		Heap: request.HeapBytes, Group: request.SharingGroup, Stdout: request.Stdout, Stderr: request.Stderr, Terminal: request.Terminal,
 		BundleIdentity: request.BundleIdentity, AnnotationFamily: request.AnnotationFamily,
 	}
@@ -2757,19 +2779,18 @@ func stopContextError(ctx context.Context) error {
 	return nil
 }
 
-func deadlineUnixMS(ctx context.Context) int64 {
-	limit := time.Now().Add(maxWireDeadline)
+// deadlineUnixMS is the wire deadline of an Initialize or an Invoke asked with
+// ctx: that of ctx, and at most manager.max_wire_deadline ahead, so its answer
+// is due within a bounded time of its write (the Host client fails a
+// connection whose request is still unanswered its time past the deadline, or
+// past the end of the write if that came later).
+func (m *Manager) deadlineUnixMS(ctx context.Context) int64 {
+	limit := time.Now().Add(m.cfg.Times.MaxWireDeadline)
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(limit) {
 		return deadline.UnixMilli()
 	}
 	return limit.UnixMilli()
 }
-
-// maxWireDeadline caps how far ahead an Initialize's or Invoke's wire
-// deadline lies, so its answer is due within a bounded time of its write (the
-// client fails a connection whose request is still unanswered AnswerGrace past
-// the deadline, or past the end of the write if that came later).
-const maxWireDeadline = 30 * time.Second
 
 // errMaxTasksPerHost, errRSSAdmissionThreshold and errMemoryBudget are the
 // typed refusals of a genuine capacity limit: each keeps the generic

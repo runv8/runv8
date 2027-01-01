@@ -135,10 +135,6 @@ const (
 )
 
 const (
-	// taskEndBound is how long a task may stay ending or ended before the
-	// list acts (row 6): a term is raised to a kill once, then the Host is
-	// in doubt.
-	taskEndBound = 60 * time.Second
 	// The backoff of a control call asked again.
 	taskRetryFirst = 10 * time.Millisecond
 	taskRetryMax   = time.Second
@@ -329,7 +325,7 @@ func (m *Manager) wantTaskEndLocked(task *taskRecord, cause string, want taskEnd
 	// A delete launcher's Delete does not wait for a term under way: it asks
 	// row 6's kill early. The deadline is the one that row 6 would set.
 	if cause == endCauseDeleted && end.want == endTerm && task.settle == settleEnding && end.receipt == nil {
-		end.endBy = end.endBy.Add(taskEndBound)
+		end.endBy = end.endBy.Add(m.cfg.Times.ContainerEndTimeout)
 	}
 	raiseTaskEnd(end, want)
 	m.logTaskEnd(task, "asked", cause)
@@ -544,7 +540,7 @@ func (m *Manager) taskListRowLocked(task *taskRecord, now time.Time) bool {
 	case endingOrEnded && !end.endBy.IsZero() && !now.Before(end.endBy) && !doubted:
 		if end.receipt == nil && end.want == endTerm {
 			raiseTaskEnd(end, endKill)
-			end.endBy = end.endBy.Add(taskEndBound)
+			end.endBy = end.endBy.Add(m.cfg.Times.ContainerEndTimeout)
 			m.logTaskEnd(task, "asked", "end_overdue")
 			return true
 		}
@@ -564,9 +560,19 @@ func (m *Manager) taskListRowLocked(task *taskRecord, now time.Time) bool {
 	return false
 }
 
+// enterTaskEndingLocked makes task ending and sets endBy, how long it may stay
+// ending or ended before the list acts (row 6): a term is raised to a kill
+// once, then the Host is in doubt. That is manager.container_end_timeout, and
+// longer for a term, without a receipt, of a task whose requests can wait: its
+// calls under way have their time to be answered
+// (timing.Times.WaitingTermDeadline).
 func (m *Manager) enterTaskEndingLocked(task *taskRecord, now time.Time) {
 	task.settle = settleEnding
-	task.end.endBy = now.Add(taskEndBound)
+	bound := m.cfg.Times.ContainerEndTimeout
+	if task.fetches && task.end.want == endTerm && task.end.receipt == nil {
+		bound = m.cfg.Times.WaitingTermDeadline()
+	}
+	task.end.endBy = now.Add(bound)
 	task.end.retryAt, task.end.retryDelay = time.Time{}, 0
 	m.signalTaskLocked(task)
 }

@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use crate::deadline::DeadlineToken;
+use crate::diag_log::Emitter;
 use crate::{EngineError, workers};
 
 thread_local! {
@@ -26,7 +27,7 @@ pub(crate) fn reject_dynamic_import<'s, 'i>(
     // goes there, so that it fails no other call. Code outside every call marks the run.
     let carried = scope.get_continuation_preserved_embedder_data();
     match v8::Local::<v8::Object>::try_from(carried) {
-        Ok(record) => workers::set_imported(scope, record, true),
+        Ok(record) => workers::set_imported(scope, record),
         Err(_) => DYNAMIC_IMPORT_REJECTED.with(|marker| marker.set(true)),
     }
     let resolver = v8::PromiseResolver::new(scope)?;
@@ -47,7 +48,7 @@ const STATIC_IMPORT: &str = "import is not supported";
 pub(crate) enum LoadFailure<'s> {
     /// Compiling, linking or evaluating it threw: the caller's `TryCatch` holds what.
     Thrown,
-    /// Its evaluation threw this, which V8 keeps in the module.
+    /// Its evaluation threw this, which V8 keeps in the module or its evaluation Promise.
     Rejected(v8::Local<'s, v8::Value>),
     /// The Host does not run such a module.
     Unsupported(&'static str),
@@ -65,11 +66,17 @@ type Loaded<'s> = (v8::Local<'s, v8::Module>, Entry<'s>);
 
 const NO_ENTRY: &str =
     "the module exports neither a function named handle nor a default object with a fetch method";
+const HANDLE_WITH_BINDINGS: &str = "the container mounts volumes at /bindings, which only a module \
+     with export default { fetch } can read; this module exports handle";
 
+/// Loads the module. `binds`: the container has bindings, which a module with `handle` cannot
+/// read.
 pub(crate) fn compile<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: &[u8],
     run: &DeadlineToken,
+    binds: bool,
+    diagnostics: Option<&Emitter>,
 ) -> Result<Loaded<'s>, (EngineError, LoadFailure<'s>)> {
     let internal = || (EngineError::InvalidModule, LoadFailure::Internal);
     let thrown = |error| {
@@ -99,12 +106,6 @@ pub(crate) fn compile<'s>(
     let module = v8::script_compiler::compile_module(scope, &mut compiler_source)
         .ok_or((EngineError::InvalidModule, LoadFailure::Thrown))?;
 
-    if module.has_top_level_await() {
-        return Err((
-            EngineError::UnsupportedAsync,
-            LoadFailure::Unsupported("top-level await is not supported"),
-        ));
-    }
     let static_import = || {
         (
             EngineError::UnsupportedImport,
@@ -125,28 +126,72 @@ pub(crate) fn compile<'s>(
     let namespace = module.get_module_namespace();
     let namespace = namespace.to_object(scope).ok_or_else(internal)?;
     let export_name = v8::String::new(scope, "handle").ok_or_else(internal)?;
+    let has_await = module.has_top_level_await();
     // A module without `handle` may use the Workers globals at its top level, so they are
-    // defined before it is evaluated. The export is only asked after, not read: it may not be
-    // initialized yet.
+    // defined before evaluation. Check for the export by name because its value may be
+    // uninitialized.
     let adapter = if namespace.has(scope, export_name.into()) == Some(true) {
+        if has_await {
+            return Err((
+                EngineError::UnsupportedAsync,
+                LoadFailure::Unsupported("top-level await is not supported"),
+            ));
+        }
+        if binds {
+            return Err((
+                EngineError::InvalidModule,
+                LoadFailure::Unsupported(HANDLE_WITH_BINDINGS),
+            ));
+        }
         None
     } else {
-        Some(workers::install(scope).ok_or_else(internal)?)
+        Some(workers::install(scope, diagnostics).ok_or_else(internal)?)
     };
 
-    module
-        .evaluate(scope)
-        .ok_or_else(|| thrown(EngineError::JsException))?;
+    let evaluation = module.evaluate(scope);
+    if has_await && run.is_stopped() {
+        return Err((EngineError::DeadlineExceeded, LoadFailure::Internal));
+    }
+    let evaluation = evaluation.ok_or_else(|| thrown(EngineError::JsException))?;
     if dynamic_import_was_rejected() {
         return Err(dynamic_import());
     }
-    if module.get_status() != v8::ModuleStatus::Evaluated {
-        let failure = if module.get_status() == v8::ModuleStatus::Errored {
-            LoadFailure::Rejected(module.get_exception())
-        } else {
-            LoadFailure::Internal
-        };
-        return Err((EngineError::JsException, failure));
+    if has_await {
+        let promise = v8::Local::<v8::Promise>::try_from(evaluation)
+            .map_err(|_| (EngineError::JsException, LoadFailure::Internal))?;
+        // The Host reports a failure of evaluation through the load diagnostic.
+        promise.mark_as_handled();
+        workers::run_microtasks(scope, run).map_err(|error| (error, LoadFailure::Internal))?;
+        if dynamic_import_was_rejected() {
+            return Err(dynamic_import());
+        }
+        match promise.state() {
+            v8::PromiseState::Fulfilled => {}
+            v8::PromiseState::Rejected => {
+                return Err((
+                    EngineError::JsException,
+                    LoadFailure::Rejected(promise.result(scope)),
+                ));
+            }
+            v8::PromiseState::Pending => {
+                return Err((
+                    EngineError::UnsupportedAsync,
+                    LoadFailure::Unsupported(
+                        "top-level await is still pending after running microtasks",
+                    ),
+                ));
+            }
+        }
+    }
+    match module.get_status() {
+        v8::ModuleStatus::Evaluated => {}
+        v8::ModuleStatus::Errored => {
+            return Err((
+                EngineError::JsException,
+                LoadFailure::Rejected(module.get_exception()),
+            ));
+        }
+        _ => return Err((EngineError::JsException, LoadFailure::Internal)),
     }
 
     if let Some(adapter) = adapter {
@@ -157,7 +202,7 @@ pub(crate) fn compile<'s>(
                 EngineError::InvalidModule,
                 LoadFailure::Unsupported(NO_ENTRY),
             ))?;
-        // What the module queued while it loaded runs now, as it does for Workers.
+        // The module or its fetch getter may have queued more work.
         workers::run_microtasks(scope, run).map_err(|error| (error, LoadFailure::Internal))?;
         if dynamic_import_was_rejected() {
             return Err(dynamic_import());

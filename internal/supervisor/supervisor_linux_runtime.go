@@ -103,25 +103,44 @@ type pollDescriptor struct {
 	Revents int16
 }
 
-// cgroupBase is the directory a record's relative cgroup path is below: the
-// Supervisor's own subtree for a private process cgroup, the cgroup mount for a
-// dedicated Host's leaf (which lies below its Pod's cgroup).
-func (s *Supervisor) cgroupBase(relative string) (base *os.File, absolute string, ok bool) {
+// cgroupBase supplies the pinned directory from which to open a recorded leaf
+// and its relative path from the verified cgroup hierarchy root.
+func (s *Supervisor) cgroupBase(relative string) (base *os.File, hierarchyRelative string) {
 	switch {
 	case !validRelativeCgroupPath(relative):
-		return nil, "", false
+		return nil, ""
 	case dedicatedLeafPath(relative):
-		return s.state.mount, filepath.Join(s.state.mount.Name(), relative), true
+		return s.state.mount, relative
 	case strings.Contains(relative, string(filepath.Separator)):
-		return nil, "", false
+		return nil, ""
 	}
-	return s.state.root, filepath.Join(s.state.cfg.CgroupSubtree, relative), true
+	// verifyStartupCgroupPath confirmed this canonical subtree under the mount.
+	subtree := strings.TrimPrefix(s.state.cfg.CgroupSubtree, CgroupMountPath+"/")
+	return s.state.root, filepath.Join(subtree, relative)
+}
+
+// expectedCgroupPath is called with the verified recorded leaf still open.
+// A renamed base can leave that leaf accessible by FD under an obsolete path.
+func (s *Supervisor) expectedCgroupPath(process ProcessRecord) (string, error) {
+	_, relative := s.cgroupBase(process.CgroupPath)
+	fd, err := OpenCgroupAt(int(s.state.mount.Fd()), relative, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve cgroup path from hierarchy root: %w", ErrLivenessUnknown, err)
+	}
+	id, err := CgroupDirectoryID(fd)
+	if err := errors.Join(err, unix.Close(fd)); err != nil {
+		return "", fmt.Errorf("%w: identify cgroup path from hierarchy root: %w", ErrLivenessUnknown, err)
+	}
+	if id.Device != process.CgroupDevice || id.Inode != process.CgroupInode {
+		return "", fmt.Errorf("%w: hierarchy path no longer names the recorded cgroup", ErrLivenessUnknown)
+	}
+	return "/" + relative, nil
 }
 
 func (s *Supervisor) openCgroup(relative string) (*os.File, syscall.Stat_t, error) {
 	var st syscall.Stat_t
-	base, _, ok := s.cgroupBase(relative)
-	if !ok {
+	base, _ := s.cgroupBase(relative)
+	if base == nil {
 		return nil, st, ErrIdentityMismatch
 	}
 	fd, err := syscall.Openat(int(base.Fd()), relative,
@@ -194,71 +213,6 @@ func activeIncarnation(active map[string]*managedProcess, identity ProcessIdenti
 	return nil
 }
 
-// readySeen reports whether the entry found for the identity is still its
-// active entry and this Supervisor received its READY byte. The caller holds
-// s.state.mu.
-func readySeen(active map[string]*managedProcess, managed *managedProcess, identity ProcessIdentity) bool {
-	return managed != nil && active[identity.SpawnID] == managed && managed.ready
-}
-
-func (s *Supervisor) pidfdFor(identity ProcessIdentity, managed *managedProcess) (int, bool, error) {
-	if managed != nil {
-		s.state.mu.Lock()
-		current := s.state.active[identity.SpawnID]
-		if current == managed && managed.pidfd >= 0 {
-			fd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(managed.pidfd), uintptr(1030), 0) // F_DUPFD_CLOEXEC
-			s.state.mu.Unlock()
-			if errno != 0 {
-				return -1, false, errno
-			}
-			return int(fd), true, nil
-		}
-		s.state.mu.Unlock()
-	}
-	fd, err := openIncarnationPidfd(identity.PID, identity.StartTimeTicks)
-	if err != nil {
-		return -1, false, err
-	}
-	process, recordErr := s.loadRecord(identity)
-	if recordErr != nil {
-		syscall.Close(fd)
-		return -1, false, recordErr
-	}
-	if err := s.verifyProcessMembership(process); err != nil {
-		_ = syscall.Close(fd)
-		return -1, false, err
-	}
-	return fd, true, nil
-}
-
-// openIncarnationPidfd opens a pidfd for pid and keeps it only when the process
-// it names has the start time startTicks: a pidfd opened for a reused PID is
-// closed and refused (ErrIdentityMismatch). A process that is gone is
-// ErrNotLive; a check that could not tell is ErrLivenessUnknown.
-func openIncarnationPidfd(pid int, startTicks uint64) (int, error) {
-	fd, err := openPidfd(pid)
-	if err != nil {
-		if errors.Is(err, syscall.ESRCH) {
-			return -1, ErrNotLive
-		}
-		if errors.Is(err, ErrIdentityMismatch) {
-			return -1, err
-		}
-		return -1, fmt.Errorf("%w: open pidfd: %v", ErrLivenessUnknown, err)
-	}
-	start, err := processStartTime(pid)
-	if err != nil {
-		err = startTimeUnread(fd, err)
-		_ = syscall.Close(fd)
-		return -1, err
-	}
-	if start != startTicks {
-		_ = syscall.Close(fd)
-		return -1, ErrIdentityMismatch
-	}
-	return fd, nil
-}
-
 // incarnationLive checks that the process of a pidfd bound to the incarnation
 // has not exited and that pid still has the incarnation's start time. It
 // gives one of three answers besides nil: proven not live (ErrNotLive: the
@@ -323,50 +277,51 @@ func processStartTime(pid int) (uint64, error) {
 	return value, nil
 }
 
-func (s *Supervisor) verifyCgroupMembership(pid int, relative string) error {
-	if pid <= 0 || !validRelativeCgroupPath(relative) {
+func (s *Supervisor) verifyCgroupMembership(ctx context.Context, pid int, process ProcessRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pid <= 0 {
 		return ErrIdentityMismatch
 	}
-	_, full, ok := s.cgroupBase(relative)
-	if !ok {
-		return ErrIdentityMismatch
-	}
-	expected, err := cgroupProcPath(full)
-	if err != nil {
-		return ErrIdentityMismatch
-	}
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cgroup"))
+	data, err := readKernelControlAt(unix.AT_FDCWD, filepath.Join("/proc", strconv.Itoa(pid), "cgroup"), unix.PROC_SUPER_MAGIC)
 	if err != nil {
 		// No pidfd confirms an absence here: the checks that hold one
 		// (incarnationLive) prove an exit.
 		return fmt.Errorf("%w: read cgroup membership: %v", ErrLivenessUnknown, err)
 	}
-	matched := false
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.SplitN(line, ":", 3)
-		if len(fields) == 3 && fields[0] == "0" && filepath.Clean(fields[2]) == expected {
-			matched = true
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if !matched {
-		return ErrIdentityMismatch
-	}
-	cgroupFD, _, err := s.openCgroup(relative)
+	cgroupFD, err := s.verifyCgroupIdentity(process)
 	if err != nil {
-		return ErrIdentityMismatch
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if removedCgroup(err) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) || errors.Is(err, ErrIdentityMismatch) {
+			return ErrIdentityMismatch
+		}
+		return fmt.Errorf("%w: open cgroup leaf: %w", ErrLivenessUnknown, err)
 	}
 	defer cgroupFD.Close()
-	data, err = readAtFile(int(cgroupFD.Fd()), "cgroup.procs", 1<<20)
+	expected, err := s.expectedCgroupPath(process)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err != nil {
 		return err
 	}
-	wanted := strconv.Itoa(pid)
-	for _, value := range strings.Fields(string(data)) {
-		if value == wanted {
-			return nil
-		}
+	if err := checkCgroupPath(data, expected); err != nil {
+		return err
 	}
-	return ErrIdentityMismatch
+	found, err := cgroupHasPID(ctx, int(cgroupFD.Fd()), pid)
+	if err != nil {
+		return fmt.Errorf("%w: read cgroup.procs: %w", ErrLivenessUnknown, err)
+	}
+	if !found {
+		return ErrIdentityMismatch
+	}
+	return nil
 }
 
 // pollPidfd says whether the process of a pidfd has exited, waiting up to
@@ -443,22 +398,33 @@ func (s *Supervisor) verifyCgroupIdentity(process ProcessRecord) (*os.File, erro
 // CgroupPopulation reads whether the cgroup open as cgroupFD holds a process.
 // Anything but a line "populated 0" or "populated 1" is an error.
 func CgroupPopulation(cgroupFD int) (bool, error) {
-	data, err := readAtFile(cgroupFD, "cgroup.events", 4096)
+	return cgroupPopulation(readCgroupControlAt(cgroupFD, "cgroup.events"))
+}
+
+// StartupCgroupPopulation reads cgroup.events without crossing a mount.
+func StartupCgroupPopulation(cgroupFD int) (bool, error) {
+	return cgroupPopulation(readStartupCgroupControl(cgroupFD, "cgroup.events"))
+}
+
+func cgroupPopulation(data []byte, err error) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	var found, populated bool
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[0] == "populated" {
-			if fields[1] == "0" {
-				return false, nil
-			}
-			if fields[1] == "1" {
-				return true, nil
-			}
+		if len(fields) == 0 || fields[0] != "populated" {
+			continue
 		}
+		if found || len(fields) != 2 || (fields[1] != "0" && fields[1] != "1") {
+			return false, ErrExitUnproven
+		}
+		found, populated = true, fields[1] == "1"
 	}
-	return false, ErrExitUnproven
+	if !found {
+		return false, ErrExitUnproven
+	}
+	return populated, nil
 }
 
 func writePipeAll(file *os.File, data []byte) error {
@@ -544,46 +510,15 @@ func proofMatches(proof ProcessExitProof, identity ProcessIdentity) bool {
 }
 
 func (s *Supervisor) CheckLive(ctx context.Context, identity ProcessIdentity) error {
-	return s.checkLiveIdentity(ctx, identity)
-}
-
-func (s *Supervisor) checkLiveIdentity(ctx context.Context, identity ProcessIdentity) error {
 	if s == nil || s.state == nil || identity.Validate() != nil {
 		return ErrIdentityMismatch
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	unlock := s.state.locks.Lock(identity.SpawnID)
-	defer unlock()
-	process, err := s.loadRecord(identity)
-	if err != nil {
-		return err
-	}
-	if err := recordStateLiveness(process.State); err != nil {
-		return err
-	}
-	managed := s.managedFor(identity)
-	if managed == nil {
-		return ErrNotLive
-	}
-	s.state.mu.Lock()
-	ready := readySeen(s.state.active, managed, identity)
-	s.state.mu.Unlock()
-	if !ready {
-		return ErrNotLive
-	}
-	pidfd, owned, err := s.pidfdFor(identity, managed)
-	if err != nil {
-		return err
-	}
-	if owned {
-		defer syscall.Close(pidfd)
-	}
-	if err := incarnationLive(pidfd, identity.PID, identity.StartTimeTicks); err != nil {
-		return err
-	}
-	return s.verifyProcessMembership(process)
+	return s.checkProcessObservation(ctx, identity, func(process ProcessRecord) error {
+		return s.verifyCgroupMembership(ctx, process.PID, process)
+	})
 }
 
 // recordStateLiveness is the record part of CheckLive: only a committed record
@@ -745,12 +680,43 @@ func (s *Supervisor) closeActive(spawnID string) {
 // still populated, other than the ones named in Config.EmptyingCgroups. The
 // Manager calls it once at start, before it admits work; the list is given up
 // after it.
-func (s *Supervisor) RejectUnknownPopulated() error {
+func (s *Supervisor) RejectUnknownPopulated(ctx context.Context) error {
 	if s == nil || s.state == nil {
 		return ErrInvalidConfig
 	}
 	defer func() { s.state.cfg.EmptyingCgroups = nil }()
-	return s.rejectUnknownPopulated()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.verifyRoot(); err != nil {
+		return err
+	}
+	cfg := s.state.cfg
+	if err := verifyStartupCgroupPath(cfg, s.state.mount, CgroupID{Device: s.state.rootDev, Inode: s.state.rootIno}); err != nil {
+		return err
+	}
+	if err := RejectNestedCgroupMounts(cfg.CgroupSubtree, cfg.ConfiguredCgroupPath, cfg.DelegatingUnitCgroup); err != nil {
+		return err
+	}
+	root := int(s.state.root.Fd())
+	if cfg.RequireEmptySubtree {
+		populated, err := StartupCgroupPopulation(root)
+		if err != nil {
+			return err
+		}
+		if populated {
+			return errors.New("configured subtree is populated")
+		}
+	} else {
+		procs, err := readStartupCgroupControl(root, "cgroup.procs")
+		if err != nil {
+			return err
+		}
+		if len(procs) != 0 {
+			return errors.New("the configured subtree root holds processes")
+		}
+	}
+	return s.rejectPopulatedChildren(ctx, root)
 }
 
 // Validate checks the record's shape, including schema and the private cgroup.
@@ -803,23 +769,14 @@ func validProcessCgroup(process ProcessRecord) bool {
 	return dedicatedLeafPath(process.CgroupPath) && path.Base(process.CgroupPath) == "runv8-app-"+process.SpawnID+".service"
 }
 
-func (s *Supervisor) rejectUnknownPopulated() error {
-	if err := s.verifyRoot(); err != nil {
-		return err
-	}
-	return s.rejectPopulatedChildren()
-}
-
 // removedCgroup reports whether err is what opening or reading a cgroup that has
 // been removed answers: ENOENT for its names, ENODEV for a file opened before.
 func removedCgroup(err error) bool {
 	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENODEV)
 }
 
-// rejectPopulatedChildren is the scan of rejectUnknownPopulated below the
-// verified subtree root.
-func (s *Supervisor) rejectPopulatedChildren() error {
-	fd, err := syscall.Openat(int(s.state.root.Fd()), ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+func (s *Supervisor) rejectPopulatedChildren(ctx context.Context, root int) error {
+	fd, err := OpenCgroupAt(root, ".", unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return err
 	}
@@ -836,26 +793,34 @@ func (s *Supervisor) rejectPopulatedChildren() error {
 		if !entry.IsDir() {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.state.cfg.RequireNoCgroupChildren {
+			return errors.New("existing child cgroup requires the delegation wrapper or --supervisor-cgroup-fd")
+		}
 		populated := false
-		group, st, err := s.openCgroup(entry.Name())
+		group, err := OpenCgroupAt(root, entry.Name(), unix.O_RDONLY|unix.O_DIRECTORY)
 		if err == nil {
 			// One still being emptied is not read. One made under its name since
 			// it was listed is another directory, and is read.
-			if emptying, ok := s.state.cfg.EmptyingCgroups[entry.Name()]; !ok || emptying != (CgroupID{Device: uint64(st.Dev), Inode: st.Ino}) {
-				populated, err = CgroupPopulation(int(group.Fd()))
+			var id CgroupID
+			id, err = CgroupDirectoryID(group)
+			if err == nil && s.state.cfg.EmptyingCgroups[entry.Name()] != id {
+				populated, err = StartupCgroupPopulation(group)
 			}
-			_ = group.Close()
+			_ = unix.Close(group)
 		}
 		if removedCgroup(err) {
 			// Listed, then removed: a cgroup with a process cannot be. Only a
 			// name that is gone shows it: one that still opens, or that cannot
 			// be opened for another reason, cannot be told empty.
-			again, _, openErr := s.openCgroup(entry.Name())
+			again, openErr := OpenCgroupAt(root, entry.Name(), unix.O_RDONLY|unix.O_DIRECTORY)
 			if errors.Is(openErr, syscall.ENOENT) {
 				continue
 			}
 			if openErr == nil {
-				_ = again.Close()
+				_ = unix.Close(again)
 			}
 			return fmt.Errorf("check cgroup %s: %v (opened again: %v)", entry.Name(), err, openErr)
 		}
@@ -866,5 +831,5 @@ func (s *Supervisor) rejectPopulatedChildren() error {
 			return fmt.Errorf("unknown populated cgroup remains under configured subtree")
 		}
 	}
-	return nil
+	return ctx.Err()
 }

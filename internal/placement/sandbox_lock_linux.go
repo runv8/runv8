@@ -105,10 +105,10 @@ func takeSandboxLock(ctx context.Context, dir int, name string, f *os.File) erro
 }
 
 // AcquireSandboxLock opens, creating it if absent, and exclusively locks the
-// named sandbox lock under path, which must be within the private root. It is
-// the only place that creates the sandbox's lock file: a new assignment calls
-// it. The caller owns the returned FD and releases its reference by closing it;
-// it must never explicitly unlock it. A caller that gives the lock up while the
+// named sandbox lock under path, which must be within the private root. A new
+// assignment calls it. The caller owns the returned FD and releases its
+// reference by closing it; it must never explicitly unlock it.
+// A caller that gives the lock up while the
 // sandbox has no assignment calls ReleaseUnassignedSandboxLock first. ctx's
 // time is looked at before each open that can make the file, the first and every
 // later one.
@@ -232,24 +232,36 @@ func sandboxLockDir(path, root, id string) (int, string, error) {
 }
 
 func checkSandboxLock(dir int, name string, fd int) error {
-	var st, named unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	st, err := sandboxLockStat(fd)
+	if err != nil {
 		return err
-	}
-	if st.Nlink == 0 {
-		return fmt.Errorf("sandbox lock removed: %w", unix.ESTALE)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 {
-		return fmt.Errorf("invalid sandbox lock: %w", unix.EPERM)
 	}
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return err
 	}
+	return checkRecordName(dir, name, st)
+}
+
+func sandboxLockStat(fd int) (st unix.Stat_t, err error) {
+	if err := unix.Fstat(fd, &st); err != nil {
+		return st, err
+	}
+	if st.Nlink == 0 {
+		return st, fmt.Errorf("sandbox lock removed: %w", unix.ESTALE)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 {
+		return st, fmt.Errorf("invalid sandbox lock: %w", unix.EPERM)
+	}
+	return st, nil
+}
+
+func checkRecordName(dir int, name string, st unix.Stat_t) error {
+	var named unix.Stat_t
 	if err := unix.Fstatat(dir, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return err
 	}
 	if st.Dev != named.Dev || st.Ino != named.Ino || named.Mode != st.Mode || named.Uid != st.Uid || named.Nlink != 1 {
-		return fmt.Errorf("sandbox lock name changed: %w", unix.ESTALE)
+		return fmt.Errorf("record name changed: %w", unix.ESTALE)
 	}
 	return nil
 }

@@ -26,6 +26,16 @@ const (
 	spawnIDLength     = 32 // 128-bit random value encoded as lowercase hex
 )
 
+// The UIDs and GIDs systemd hands to units with DynamicUser=, its default
+// range: each is taken back when its unit ends.
+const (
+	DynamicIDMin = 61184
+	DynamicIDMax = 65519
+)
+
+// IsDynamicID reports whether id is one systemd hands to dynamic users.
+func IsDynamicID(id int) bool { return id >= DynamicIDMin && id <= DynamicIDMax }
+
 var (
 	ErrInvalidConfig    = errors.New("invalid supervisor configuration")
 	ErrInvalidProcess   = errors.New("invalid process configuration")
@@ -92,6 +102,13 @@ type Config struct {
 	WorkingDirectoryRoots map[Role][]string `json:"-"`
 	HostMemoryMaxBytes    uint64            `json:"host_memory_max_bytes"`
 	CleanupTimeout        time.Duration     `json:"cleanup_timeout"`
+	// ConfiguredCgroupPath is the name supplied to the Manager. CgroupSubtree
+	// is its canonical hierarchy path. Startup verifies both still name the
+	// pinned cgroup before using it.
+	ConfiguredCgroupPath    string `json:"-"`
+	DelegatingUnitCgroup    string `json:"-"`
+	RequireEmptySubtree     bool   `json:"-"`
+	RequireNoCgroupChildren bool   `json:"-"`
 	// EmptyingCgroups holds, by name, cgroups directly below CgroupSubtree that
 	// an earlier run left and that the Manager is still emptying.
 	// RejectUnknownPopulated, which drops the list, does not count one while its name is still the
@@ -123,8 +140,16 @@ type ProcessConfig struct {
 	WorkingDir     string        `json:"working_dir"`
 	StartupTimeout time.Duration `json:"startup_timeout"`
 	// HostIdentity enables managed listeners and a non-root Host when set.
+	// It is Spawn's alone.
 	HostIdentity *HostIdentity `json:"-"`
+	// DedicatedSockets is where SpawnDedicated binds the Host's listeners. It
+	// is SpawnDedicated's alone, whose Host runs as a user systemd chooses.
+	DedicatedSockets HostSockets `json:"-"`
 }
+
+// HostSockets are the paths of a Host's two listening sockets, both in one
+// existing private directory.
+type HostSockets struct{ Control, Invoke string }
 
 // DedicatedPod is what the start of a dedicated Host needs of the Pod it runs
 // in: the sandbox and the app task it serves, the Pod's cgroup and network

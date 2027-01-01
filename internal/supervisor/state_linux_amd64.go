@@ -22,6 +22,9 @@ type supervisorState struct {
 	cleanupTimeout time.Duration
 	// locks orders the lifecycle calls of one spawn, by spawn ID.
 	locks keylock.Set
+	// observations serializes liveness checks for a spawn. Lifecycle calls
+	// never take this lock, so a census cannot delay their work.
+	observations keylock.Set
 
 	mu     sync.Mutex
 	closed bool

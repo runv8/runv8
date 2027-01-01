@@ -19,6 +19,7 @@ import (
 	"github.com/runv8/runv8/internal/grant"
 	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/logbuf"
+	"github.com/runv8/runv8/internal/timing"
 )
 
 // MaxPendingRequests is how many seats each stream has, the control stream
@@ -67,17 +68,6 @@ const MaxUnappliedOutputBytes = 224 << 20
 // the calls in flight.
 const recentRequestIDs = 512
 
-// AnswerGrace is how long a written request may stay unanswered before the
-// connection fails: a control call's from when its write completed, an
-// Initialize's or Invoke's from its wire deadline, or from when its write
-// completed if that is later. The last checkTime of it is counted in periods
-// that the stream's reader is there for, and more of them follow while bytes
-// still wait to be read, for as many again at most (answerReader). An Invoke may
-// be answered 30 s after it entered, which its wire deadline bounds. A Check
-// alone has its own time (checkTime); it carries AnswerGrace to the Host, for
-// the calls the Host accepted itself past their entry deadline.
-const AnswerGrace = 40 * time.Second
-
 var (
 	ErrConnectionClosed   = errors.New("host client is closed")
 	ErrConnectionLost     = errors.New("host connection lost")
@@ -91,10 +81,10 @@ var (
 	// nothing of it.
 	ErrNotSent = errors.New("host request was not sent")
 	// ErrCallOverdue marks a connection failed because a request written on
-	// it was not answered within AnswerGrace (a Check: within checkTime), as
-	// answerReader counts it, or because a Check was answered that a call the
-	// Host accepted itself is overdue. It comes wrapped with
-	// ErrConnectionLost.
+	// it was not answered within its time (answerWithin; a Check: within the
+	// check interval), as answerReader counts it, or because a Check was
+	// answered that a call the Host accepted itself is overdue. It comes
+	// wrapped with ErrConnectionLost.
 	ErrCallOverdue = errors.New("host request was not answered in time")
 	// ErrDeadlineBeforeWrite marks an Initialize never written because its
 	// wire deadline came first, while it waited for a seat or for the
@@ -187,8 +177,11 @@ type queuedApply struct {
 
 type Client struct {
 	hostCalls HostCallLog
-	control   *stream
-	invoke    *stream
+	// times are those in force, of which the client reads the ones of the watch
+	// on its Host; never changed after newClient.
+	times   timing.Times
+	control *stream
+	invoke  *stream
 
 	mu                sync.Mutex
 	pending           map[string]*Call
@@ -322,9 +315,9 @@ type Call struct {
 	// set under Client.mu; zero for a call that took none.
 	outputSize int
 	// due is when the judgement of the written request's answer may begin
-	// (answerReader), checkTime before its grace ends, on the monotonic clock,
-	// set under Client.mu once the write completed; zero before. dueIndex is
-	// then the call's place in its stream's written.
+	// (answerReader), one check interval before its time to be answered ends,
+	// on the monotonic clock, set under Client.mu once the write completed;
+	// zero before. dueIndex is then the call's place in its stream's written.
 	due      time.Time
 	dueIndex int
 	apply    Applier
@@ -400,6 +393,7 @@ type writeRequest struct {
 }
 
 // DialWithLog connects to a Host's control and invoke sockets and logs its calls with hostCalls.
+// times are those in force, which have passed their Check.
 // maxTasks is the most tasks the Host holds; the client holds twice as many
 // of the Host's DestroyAck events for its consumer. The Host keeps one
 // receipt per task and sends each receipt's event once, so the events of the
@@ -408,7 +402,7 @@ type writeRequest struct {
 // event still waits here: the second maxTasks is room for those. More than
 // that means the consumer stopped taking events or the Host sends events it
 // should not, and the client fails the stream (ErrEventBackpressure).
-func DialWithLog(ctx context.Context, controlPath, invokePath string, hostCalls HostCallLog, maxTasks int) (*Client, error) {
+func DialWithLog(ctx context.Context, controlPath, invokePath string, hostCalls HostCallLog, maxTasks int, times timing.Times) (*Client, error) {
 	if ctx == nil {
 		return nil, errors.New("dial context is nil")
 	}
@@ -428,7 +422,7 @@ func DialWithLog(ctx context.Context, controlPath, invokePath string, hostCalls 
 		_ = controlConn.Close()
 		return nil, fmt.Errorf("dial invoke socket: %w", err)
 	}
-	client, err := newClient(controlConn, invokeConn, 2*maxTasks)
+	client, err := newClient(controlConn, invokeConn, 2*maxTasks, times)
 	if client != nil {
 		client.hostCalls = hostCalls
 	}
@@ -441,12 +435,13 @@ func DialWithLog(ctx context.Context, controlPath, invokePath string, hostCalls 
 }
 
 // newClient starts a client on two connected streams.
-func newClient(controlConn, invokeConn net.Conn, eventCapacity int) (*Client, error) {
+func newClient(controlConn, invokeConn net.Conn, eventCapacity int, times timing.Times) (*Client, error) {
 	session := make([]byte, 8)
 	if _, err := rand.Read(session); err != nil {
 		return nil, fmt.Errorf("create request id session: %w", err)
 	}
 	client := &Client{
+		times:            times,
 		pending:          make(map[string]*Call),
 		activeCallerIDs:  make(map[string]string),
 		recentCallerIDs:  make(map[string]struct{}),
@@ -727,10 +722,14 @@ func (s *stream) holdOutputLocked(call *Call, size int) bool {
 func (c *Client) releaseOutput(call *Call) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s := call.stream
+	call.stream.releaseOutputLocked(call)
+}
+
+func (s *stream) releaseOutputLocked(call *Call) {
 	s.outputBytes -= call.outputSize
 	held := s.taskInvokes[call.taskKey]
 	held.outputBytes -= call.outputSize
+	call.outputSize = 0
 	s.keepInvokesLocked(call.taskKey, held)
 }
 
@@ -1125,9 +1124,24 @@ func (c *Client) deliverResponse(s *stream, response hostproto.Response, invoked
 	if call.method == hostproto.MethodInvoke && response.Error == nil {
 		// Result is bytes of the frame: nothing queued keeps it.
 		response.Result = nil
-		if !s.holdOutputLocked(call, len(answered.(hostproto.InvokeResult).OutputJSON)) {
+		encoded, hasBody := answered.(hostproto.EncodedInvokeResult)
+		var size int
+		if hasBody {
+			size = encoded.OutputSize()
+		} else {
+			size = len(answered.(hostproto.InvokeResult).OutputJSON)
+		}
+		if !s.holdOutputLocked(call, size) {
 			answered = nil
 			response.Error = &hostproto.RemoteError{Code: "too_large", Message: "no room for the output among the answers not yet applied"}
+		} else if hasBody {
+			result, err := encoded.DecodeBody()
+			if err != nil {
+				s.releaseOutputLocked(call)
+				c.mu.Unlock()
+				return fmt.Errorf("%w: invalid %s result: %v", ErrProtocolViolation, call.method, err)
+			}
+			answered = result
 		}
 	}
 	c.resolveLocked(call, Result{Outcome: Answered, Response: response, Decoded: answered})
@@ -1206,7 +1220,7 @@ func (c *Client) writeTaken(s *stream, job writeRequest) bool {
 		frame, err = hostproto.Frame(job.body)
 	}
 	if err == nil {
-		err = writeWhole(s.conn, frame, nil)
+		err = writeWhole(s.conn, frame, nil, c.times.CheckInterval)
 		_ = s.conn.SetWriteDeadline(time.Time{})
 	}
 	if err != nil {
@@ -1224,13 +1238,13 @@ func (c *Client) writeTaken(s *stream, job writeRequest) bool {
 		if !call.wireDeadline.IsZero() {
 			left = max(call.wireDeadline.Sub(written), 0)
 		}
-		// The grace short of its last checkTime, which answerReader counts in
-		// periods; a Check's grace is that checkTime alone.
-		grace := AnswerGrace - checkTime
-		if call.method == hostproto.MethodCheck {
-			grace = 0
+		// Its time short of the last check interval, which answerReader counts in
+		// periods; a Check's time is that interval alone.
+		var clocked time.Duration
+		if call.method != hostproto.MethodCheck {
+			clocked = c.answerWithin(call.method) - c.times.CheckInterval
 		}
-		call.due = written.Add(left).Add(grace)
+		call.due = written.Add(left).Add(clocked)
 		heap.Push(&s.written, call)
 		c.armClockLocked(s)
 	}
@@ -1239,6 +1253,24 @@ func (c *Client) writeTaken(s *stream, job writeRequest) bool {
 
 	c.hostCalls.written(job.ctx, call.method, call.taskKey, call.wireRequestID)
 	return true
+}
+
+// answerWithin is how long a written request, a Check apart, may stay
+// unanswered before the connection fails: a control call's from when its write
+// completed, an Initialize's or Invoke's from its wire deadline, or from when
+// its write completed if that is later. An Invoke can wait after it entered,
+// which its wire deadline bounds, and has the time of a request that can wait
+// (timing.Times.AnswerGrace); every other request has that of a command
+// (ControlAnswerTimeout). The last check interval of it is counted in periods
+// that the stream's reader is there for, and more of them follow while bytes
+// still wait to be read, for as many again at most (answerReader). A Check
+// alone has its own time, the check interval; it carries AnswerGrace to the
+// Host, for the calls the Host accepted itself past their entry deadline.
+func (c *Client) answerWithin(method hostproto.Method) time.Duration {
+	if method == hostproto.MethodInvoke {
+		return c.times.AnswerGrace()
+	}
+	return c.times.ControlAnswerTimeout
 }
 
 // failStream ends the stream once, with cause, closes a road still queued on

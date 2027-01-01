@@ -74,22 +74,20 @@ func probeOwnCgroupHandles(mount *os.File, kernel cgroupHandleKernel) error {
 	return probeCgroupHandles(group, mount, kernel)
 }
 
+func unifiedCgroupPath(membership []byte) (string, error) {
+	path, err := procCgroupPath(membership)
+	if err != nil || filepath.Clean(path) != path {
+		return "", ErrIdentityMismatch
+	}
+	return path, nil
+}
+
 // The kernel's current membership selects only the empty startup probe's
 // parent. It is not a recorded process path or recovery signal authority.
 func openProcessCgroupAt(mount *os.File, membership []byte) (*os.File, error) {
-	path := ""
-	for _, line := range strings.Split(string(membership), "\n") {
-		if !strings.HasPrefix(line, "0::") {
-			continue
-		}
-		candidate := strings.TrimPrefix(line, "0::")
-		if path != "" || !filepath.IsAbs(candidate) || filepath.Clean(candidate) != candidate || strings.IndexByte(candidate, 0) >= 0 {
-			return nil, ErrIdentityMismatch
-		}
-		path = candidate
-	}
-	if path == "" {
-		return nil, ErrIdentityMismatch
+	path, err := unifiedCgroupPath(membership)
+	if err != nil {
+		return nil, err
 	}
 	fd, err := unix.FcntlInt(mount.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {

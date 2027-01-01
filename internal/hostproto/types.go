@@ -82,8 +82,11 @@ func (k TaskKey) Validate() error {
 	return k.Generation.Validate()
 }
 
+// MaxIdentifierBytes is the wire limit of a request ID or TaskKey identifier.
+const MaxIdentifierBytes = 128
+
 func validIdentifier(value string) bool {
-	if len(value) < 1 || len(value) > 128 {
+	if len(value) < 1 || len(value) > MaxIdentifierBytes {
 		return false
 	}
 	for i := 0; i < len(value); i++ {
@@ -130,6 +133,9 @@ type PreparePayload struct {
 	ModuleDigest string            `json:"module_digest"`
 	HeapBytes    uint64            `json:"heap_bytes"`
 	Env          map[string]string `json:"env,omitempty"`
+	// Bindings are the names alone of the module's bindings, sorted: what each
+	// is stays with the Manager, which reads it when the Host asks.
+	Bindings []string `json:"bindings,omitempty"`
 }
 
 type InitializePayload struct {
@@ -189,10 +195,6 @@ type InitializeResult struct {
 	// needs the road to the Manager.
 	Fetch    bool   `json:"fetch,omitempty"`
 	WorkerID uint16 `json:"worker_id"`
-}
-
-type InvokeResult struct {
-	OutputJSON string `json:"output_json"`
 }
 
 type DestroyCause string
@@ -563,10 +565,44 @@ func DecodePreparePayload(raw json.RawMessage) (PreparePayload, error) {
 	if err != nil {
 		return PreparePayload{}, err
 	}
-	if len(payload.CodeUTF8) > MaxCodeBytes || !utf8.ValidString(payload.CodeUTF8) || payload.HeapBytes == 0 || !validSHA256(payload.ModuleDigest) || !ValidEnvironment(payload.Env) {
+	if len(payload.CodeUTF8) > MaxCodeBytes || !utf8.ValidString(payload.CodeUTF8) || payload.HeapBytes == 0 || !validSHA256(payload.ModuleDigest) || !ValidEnvironment(payload.Env) ||
+		!validBindingNames(payload.Bindings, payload.Env) {
 		return PreparePayload{}, fmt.Errorf("%w: invalid Prepare payload", ErrInvalidPayload)
 	}
 	return payload, nil
+}
+
+// ValidBindingName checks the syntax of a binding name. The Manager and Host
+// apply the configured maximum length when creating or preparing a task.
+func ValidBindingName(name string) bool {
+	if name == "" || name[0] >= '0' && name[0] <= '9' {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// validBindingNames checks the bindings of a Prepare: left out when there is
+// none, otherwise valid names in ascending order, none twice and none also an
+// environment variable's: env has one property for each.
+func validBindingNames(names []string, env map[string]string) bool {
+	if names != nil && len(names) == 0 {
+		return false
+	}
+	for i, name := range names {
+		if !ValidBindingName(name) || i > 0 && name <= names[i-1] {
+			return false
+		}
+		if _, also := env[name]; also {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidEnvironment checks names and values without including them in errors.
@@ -606,11 +642,7 @@ func DecodeResult(method Method, raw json.RawMessage) (any, error) {
 	case MethodInitialize:
 		return decodePayload[InitializeResult](raw, "worker_id")
 	case MethodInvoke:
-		result, err := decodePayload[InvokeResult](raw, "output_json")
-		if err == nil && (len(result.OutputJSON) > MaxJSONBytes || !utf8.ValidString(result.OutputJSON) || !json.Valid([]byte(result.OutputJSON))) {
-			err = fmt.Errorf("%w: invalid output_json", ErrInvalidResult)
-		}
-		return result, err
+		return decodeInvokeResult(raw)
 	case MethodEnd:
 		result, err := decodePayload[EndResult](raw, "state")
 		if err != nil {

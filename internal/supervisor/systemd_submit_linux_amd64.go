@@ -11,7 +11,6 @@ import (
 	"os"
 	"path"
 	"runtime"
-	"strconv"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -38,10 +37,9 @@ type dedicatedStart struct {
 	Observer dedicatedjournal.Observer
 	Killer   dedicatedjournal.Killer
 	// Record is what Reserve takes: Sandbox, Task, SpawnID, Unit, Pod and Config.
-	Record   dedicatedjournal.Record
-	UID, GID uint32
-	Mount    *os.File // the cgroup2 mount the Pod's path is below
-	NetNS    *os.File // the pinned network namespace Config names
+	Record dedicatedjournal.Record
+	Mount  *os.File // the cgroup2 mount the Pod's path is below
+	NetNS  *os.File // the pinned network namespace Config names
 	// Ready is the writer end of the READY pipe, consumed whatever happens: the
 	// gate gets its own copy with the COMMIT.
 	Ready *os.File
@@ -180,6 +178,14 @@ func (a *dedicatedAttempt) run(ctx context.Context, bus *systembus.Conn, exe str
 	}
 	hello, spec, gate, err := placeDedicatedGate(ctx, a.channel, in.Mount, in.NetNS, in.Record.Pod, a.spec)
 	if err != nil {
+		// A gate that the unit's user cannot execute sends no Hello: the channel
+		// ends or the start's time does. Only then, and where the permission bits
+		// keep that user from this binary, does the failure name it. That is an
+		// inference: it has no errno, as none was received.
+		silent := spec.pid == 0 && (errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded))
+		if silent && !othersMayExecute(exe) {
+			err = errors.Join(err, &dedicatedAccessError{stage: "exec", resource: "gate_executable"})
+		}
 		return nil, err
 	}
 	defer func() {
@@ -339,10 +345,11 @@ func dedicatedStartSpec(ctx context.Context, in dedicatedStart) (string, dedicat
 	var noSpec dedicatedGateSpec
 	var noGate gateConfig
 	c := in.Record.Config
-	if !hasDeadline(ctx) || in.Journal == nil || in.Mount == nil || in.NetNS == nil || in.Ready == nil || in.UID == 0 || in.GID == 0 {
+	if !hasDeadline(ctx) || in.Journal == nil || in.Mount == nil || in.NetNS == nil || in.Ready == nil {
 		return "", noSpec, noGate, ErrInvalidConfig
 	}
-	spec := dedicatedGateSpec{unit: in.Record.Unit, uid: in.UID, gid: in.GID, cpuQuota: c.CPUQuota, cpuPeriod: c.CPUPeriod, memory: c.MemoryBytes}
+	spec := dedicatedGateSpec{unit: in.Record.Unit, cpuQuota: c.CPUQuota, cpuPeriod: c.CPUPeriod, memory: c.MemoryBytes}
+	// No HostIdentity: the gate is already the unit's dynamic user, confined.
 	gate := gateConfig{Executable: c.Executable, Args: c.Args, Env: c.Env, WorkingDir: c.WorkingDir}
 	// The quota is given to systemd per second: it must convert exactly.
 	if !validDedicatedGateSpec(spec, in.Record.Pod) || !validGateConfig(gate) || !validLaunchSize(gate) || c.SwapBytes != 0 ||
@@ -367,8 +374,13 @@ func dedicatedStartSpec(ctx context.Context, in dedicatedStart) (string, dedicat
 }
 
 // dedicatedUnitProperties is the transient unit of one gate: everything the
-// placement check later reads back, a bounded start, and a collect mode that
-// removes a failed unit by itself so no stop authority is needed to clean up.
+// placement check later reads back, the confinement of the Host, a bounded
+// start, and a collect mode that removes a failed unit by itself so no stop
+// authority is needed to clean up.
+//
+// The gate, and the Host it becomes, run as a dynamic user with the node's
+// disks read-only, and find none of the node's content of /home, /root, /run,
+// /var, /tmp and /dev/shm but their own two executables (dedicatedConfinement).
 //
 // The gate's end of the private channel is the unit's standard input and the
 // duplicate of the generation's lock its standard error; PID 1 keeps both for as
@@ -398,8 +410,6 @@ func dedicatedUnitProperties(exe string, record dedicatedjournal.Record, spec de
 		{"Slice", v(record.Pod.Slice)},
 		{"ExecStart", v([]unitCommand{{exe, []string{exe}, false}})},
 		{"Environment", v([]string{gateEnvironment + "=2"})},
-		{"User", v(strconv.FormatUint(uint64(spec.uid), 10))},
-		{"Group", v(strconv.FormatUint(uint64(spec.gid), 10))},
 		{"NoNewPrivileges", v(true)},
 		{"CapabilityBoundingSet", v(uint64(0))},
 		{"AmbientCapabilities", v(uint64(0))},
@@ -411,5 +421,5 @@ func dedicatedUnitProperties(exe string, record dedicatedjournal.Record, spec de
 		{"LimitNOFILE", v(uint64(hostDescriptors))},
 		{"LimitNOFILESoft", v(uint64(hostDescriptors))},
 	}
-	return properties, nil
+	return append(properties, dedicatedConfinement(exe, record.Config.Executable)...), nil
 }

@@ -113,7 +113,7 @@ func (m *Manager) admitStartLocked(ctx context.Context, task *taskRecord) (bool,
 		end.want != endNone || task.Finalized:
 		return false, ErrFailedPrecondition
 	}
-	deadline := deadlineUnixMS(ctx)
+	deadline := m.deadlineUnixMS(ctx)
 	life, err := m.admitHostWriteLocked(ctx, task, hostproto.MethodInitialize, deadline, "start_failed")
 	if err != nil {
 		return false, err

@@ -20,6 +20,9 @@ import (
 	"github.com/runv8/runv8/internal/supervisor"
 )
 
+// MaxUnappliedOutputBytes is the Host client's budget for unapplied Invoke output.
+const MaxUnappliedOutputBytes = hostclient.MaxUnappliedOutputBytes
+
 // Pool is the Host pool. Its lock contract with its user: the
 // pool's mu and socketPinMu are taken after any lock of the caller's (the
 // Manager calls pool methods holding the Host-exit slot or its own mutex).
@@ -91,15 +94,16 @@ type Processes interface {
 // timeout and worker count select the bounds of five seconds and two
 // workers respectively.
 func NewHostPool(config HostPoolConfig, processes Processes) (*Pool, error) {
-	for _, configured := range []**HostUser{&config.HostUser, &config.DedicatedHostUser} {
-		if *configured == nil {
-			continue
-		}
-		user := **configured
-		if user.UID <= 0 || user.GID <= 0 || uint64(user.UID) >= 1<<32-1 || uint64(user.GID) >= 1<<32-1 {
+	if config.HostUser != nil {
+		user := *config.HostUser
+		if user.UID <= 0 || user.GID <= 0 || uint64(user.UID) >= 1<<32-1 || uint64(user.GID) >= 1<<32-1 ||
+			supervisor.IsDynamicID(user.UID) || supervisor.IsDynamicID(user.GID) {
 			return nil, api.ErrInvalidConfig
 		}
-		*configured = &user
+		config.HostUser = &user
+	}
+	if config.DedicatedHostUser != DedicatedUnused && config.DedicatedHostUser != DedicatedDynamic {
+		return nil, api.ErrInvalidConfig
 	}
 	if processes == nil || config.ManagerBootID == "" || !fsguard.ValidID(config.ManagerBootID) {
 		return nil, api.ErrInvalidConfig
@@ -129,7 +133,7 @@ func NewHostPool(config HostPoolConfig, processes Processes) (*Pool, error) {
 	if config.WorkerCount == 0 {
 		config.WorkerCount = 2
 	}
-	if config.WorkerCount > MaxHostWorkers || config.MaxTasksPerHost == 0 {
+	if config.WorkerCount > MaxHostWorkers || config.MaxTasksPerHost == 0 || config.Times.Check() != nil {
 		return nil, api.ErrInvalidConfig
 	}
 	for _, value := range config.HostArgs {
@@ -154,7 +158,7 @@ func NewHostPool(config HostPoolConfig, processes Processes) (*Pool, error) {
 }
 
 func reservedHostArgument(value string) bool {
-	for _, name := range []string{"--control-socket", "--invoke-socket", "--managed-ready-fd", "--managed-listeners", "--worker-count", "--room-bytes", "--fetch-limits", "--log-level"} {
+	for _, name := range []string{"--control-socket", "--invoke-socket", "--invoke-response-bytes", "--managed-ready-fd", "--managed-listeners", "--worker-count", "--room-bytes", "--fetch-limits", "--binding-limits", "--times", "--log-level"} {
 		if value == name || strings.HasPrefix(value, name+"=") {
 			return true
 		}
@@ -168,25 +172,36 @@ type GroupHost struct {
 	// its Host runs one worker; a shared Host runs the configured count.
 	SingleSandbox bool
 	// Pod, when set, makes the Host a dedicated one: a transient unit in the
-	// Pod's own cgroup with the Pod's limits and network namespace, run as the
-	// dedicated Host user (DedicatedHostUser), with one worker. Without that user
-	// the start refuses with ErrInvalidConfig: a dedicated Host never runs as
-	// root.
+	// Pod's own cgroup with the Pod's limits and network namespace, run as a
+	// dynamic user, with one worker. Where DedicatedHostUser is DedicatedUnused
+	// the start refuses with ErrInvalidConfig.
 	Pod *supervisor.DedicatedPod
 	// RoomBytes is the sizes of the Host's four rooms, which every Host is
 	// started with: the input of the calls, the answers, the connections that
 	// wait and fetch().
 	RoomBytes [4]uint64
-	// Fetch is what every Host is started with of fetch().
+	// Fetch holds the fetch and timer limits passed to every Host.
 	Fetch FetchLimits
+	// Bindings holds the binding read limits passed to every Host.
+	Bindings BindingLimits
 }
 
-// FetchLimits is what the config file says of fetch().
+// BindingLimits holds the Manager's effective limits for the Host's reads.
+type BindingLimits struct {
+	FileBytes, ReadOverhead                                uint64
+	NameBytes, KeyBytes, ConcurrentReads, RoadRequestBytes uint32
+}
+
+// FetchLimits holds the fetch and timer limits of a Workers call.
 type FetchLimits struct {
 	// ResponseBodyBytes is the most a response's body may have.
 	ResponseBodyBytes uint64
 	// RequestsPerCall is the most requests a call may make.
 	RequestsPerCall uint32
+	// ConcurrentRequestsPerCall limits how many requests can await headers or a file.
+	ConcurrentRequestsPerCall uint32
+	// MaxTimers is the most timers a call may have at once.
+	MaxTimers uint32
 }
 
 // workers is the Host's worker count: one for a Host that serves one sandbox
@@ -207,7 +222,7 @@ func (h GroupHost) workers(configured uint16) uint16 {
 // supervisor.ErrUncertainSpawn): the Manager ends it by its SpawnID, and the
 // Pod stays closed to a new start until that generation is gone.
 func (p *Pool) ReadyForGroup(ctx context.Context, sharingGroup string, host GroupHost) (supervisor.ProcessIdentity, Backend, error) {
-	if p == nil || ctx == nil || !fsguard.ValidID(sharingGroup) || host.Pod != nil && p.config.DedicatedHostUser == nil {
+	if p == nil || ctx == nil || !fsguard.ValidID(sharingGroup) || host.Pod != nil && p.config.DedicatedHostUser != DedicatedDynamic {
 		return supervisor.ProcessIdentity{}, nil, api.ErrInvalidConfig
 	}
 	if err := ctx.Err(); err != nil {
@@ -260,13 +275,18 @@ func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartu
 	controlPath := filepath.Join(hostDir, "control.sock")
 	invokePath := filepath.Join(hostDir, "invoke.sock")
 	args := append([]string(nil), p.config.HostArgs...)
+	bindings := host.Bindings
 	args = append(args,
 		"--control-socket", controlPath,
 		"--invoke-socket", invokePath,
+		"--invoke-response-bytes",
 		"--managed-ready-fd=3",
 		"--worker-count", strconv.Itoa(int(startup.workers)),
 		"--room-bytes", fmt.Sprintf("%d,%d,%d,%d", rooms[0], rooms[1], rooms[2], rooms[3]),
-		"--fetch-limits", fmt.Sprintf("%d,%d", host.Fetch.ResponseBodyBytes, host.Fetch.RequestsPerCall),
+		"--fetch-limits", fmt.Sprintf("%d,%d,%d,%d", host.Fetch.ResponseBodyBytes, host.Fetch.RequestsPerCall, host.Fetch.ConcurrentRequestsPerCall, host.Fetch.MaxTimers),
+		"--binding-limits", fmt.Sprintf("%d,%d,%d,%d,%d,%d",
+			bindings.FileBytes, bindings.NameBytes, bindings.KeyBytes, bindings.ConcurrentReads, bindings.ReadOverhead, bindings.RoadRequestBytes),
+		"--times", p.config.Times.HostArgument(),
 	)
 	if p.config.Diag.Debug() {
 		args = append(args, "--log-level", "debug")
@@ -277,11 +297,10 @@ func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartu
 		Env: append([]string(nil), p.config.HostEnv...), WorkingDir: p.config.WorkingDirectory,
 		StartupTimeout: p.config.StartupTimeout,
 	}
-	user := p.config.HostUser
+	// A dedicated Host takes no HostIdentity: systemd gives its unit the user.
 	if dedicated != nil {
-		user = p.config.DedicatedHostUser
-	}
-	if user != nil {
+		process.DedicatedSockets = supervisor.HostSockets{Control: controlPath, Invoke: invokePath}
+	} else if user := p.config.HostUser; user != nil {
 		process.HostIdentity = &supervisor.HostIdentity{UID: user.UID, GID: user.GID, ControlSocket: controlPath, InvokeSocket: invokePath}
 	}
 	var identity supervisor.ProcessIdentity
@@ -340,7 +359,7 @@ func (p *Pool) startGroup(ctx context.Context, group string, startup *hostStartu
 	}
 	hostCalls := hostclient.HostCallLog{Writer: p.config.Diag, HostPID: identity.PID, HostStart: identity.StartTimeTicks,
 		Correlate: p.config.Correlate}
-	client, dialErr := hostclient.DialWithLog(startupCtx, controlPath, invokePath, hostCalls, int(p.config.MaxTasksPerHost))
+	client, dialErr := hostclient.DialWithLog(startupCtx, controlPath, invokePath, hostCalls, int(p.config.MaxTasksPerHost), p.config.Times)
 	if dialErr != nil {
 		p.finishGroup(group, startup, identity, nil, fmt.Errorf("connect READY host sockets: %w", dialErr), true)
 		return

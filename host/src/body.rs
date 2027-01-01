@@ -5,19 +5,26 @@
 
 /// Appends `bytes` in standard Base64 with padding, as Go writes a `[]byte`.
 pub(crate) fn put_base64(out: &mut String, bytes: &[u8]) {
+    for group in base64_groups(bytes) {
+        out.extend(group.map(char::from));
+    }
+}
+
+pub(crate) fn base64_groups(bytes: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
+    // RFC 4648: encode up to three octets into four padded digits.
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for chunk in bytes.chunks(3) {
+    bytes.chunks(3).map(|chunk| {
         let mut group = [0; 4];
         group[1..=chunk.len()].copy_from_slice(chunk);
         let bits = u32::from_be_bytes(group);
-        for at in 0..4 {
-            out.push(if at <= chunk.len() {
-                char::from(DIGITS[(bits >> (18 - 6 * at)) as usize & 63])
+        std::array::from_fn(|at| {
+            if at <= chunk.len() {
+                DIGITS[(bits >> (18 - 6 * at)) as usize & 63]
             } else {
-                '='
-            });
-        }
-    }
+                b'='
+            }
+        })
+    })
 }
 
 /// The bytes of what `put_base64`, or Go, wrote.
