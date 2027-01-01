@@ -1,6 +1,7 @@
 extern crate self as runv8_host;
 
 mod body;
+mod console;
 pub(crate) mod deadline;
 pub mod diag_exit;
 mod diag_log;
@@ -10,6 +11,7 @@ mod log_queue;
 mod module;
 mod net;
 mod reason;
+mod times;
 mod types;
 pub mod wire;
 pub(crate) mod worker;

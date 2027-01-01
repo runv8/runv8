@@ -51,15 +51,18 @@ refuse() {
 }
 
 usage() {
-	echo "usage: install.sh [--gateway | --single-manager] [--cri-o]" >&2
+	echo "usage: install.sh [--gateway | --single-manager] [--cri-o] [--cgroup-cleanup-attempts=N] [--cgroup-retry-interval=DURATION]" >&2
 	exit 2
 }
 mode= runtime=containerd
+cgroup_cleanup_attempts=100 cgroup_retry_interval=100ms
 for arg; do
 	case "$arg" in
 	--gateway) [ -z "$mode" ] || usage; mode=gateway ;;
 	--single-manager) [ -z "$mode" ] || usage; mode=single ;;
 	--cri-o) [ "$runtime" = containerd ] || usage; runtime=cri-o ;;
+	--cgroup-cleanup-attempts=*) cgroup_cleanup_attempts=${arg#*=} ;;
+	--cgroup-retry-interval=*) cgroup_retry_interval=${arg#*=} ;;
 	'') [ "$#" = 1 ] || usage ;;
 	*) usage ;;
 	esac
@@ -446,17 +449,16 @@ else
 	may_come="$may_come $K3S"
 fi
 
-# look <unit>: sets active, pid, run (of which start it is) and cgroup to what systemd says of the unit now.
+# look <unit>: sets active, pid and run (of which start it is) to what systemd says of the unit now.
 # One that systemd does not know is inactive.
 look() {
-	shown=$(systemctl show "$1" -p ActiveState -p MainPID -p InvocationID -p ControlGroup) || refuse "systemd did not show $1"
-	active= pid= run= cgroup=
+	shown=$(systemctl show "$1" -p ActiveState -p MainPID -p InvocationID) || refuse "systemd did not show $1"
+	active= pid= run=
 	while IFS='=' read -r name value; do
 		case "$name" in
 		ActiveState) active=$value ;;
 		MainPID) pid=$value ;;
 		InvocationID) run=$value ;;
-		ControlGroup) cgroup=$value ;;
 		esac
 	done <<EOF
 $shown
@@ -512,7 +514,10 @@ for b in runv8-manager runv8-host containerd-shim-runv8-v2 runv8-image; do
 	toolchain=rust-toolchain.toml # what the Host is built with
 	[ "$b" = runv8-host ] && ! gone rust-toolchain.toml -L || toolchain=
 	[ -f "bin/$b" ] || refuse "bin/$b is missing; run make first"
-	newer=$(find -H cmd internal host go.mod go.sum Makefile $changelog $toolchain -type f \( -name '*.go' -o -name '*.rs' -o -name '*.js' -o -name 'go.mod' -o -name 'go.sum' -o -name 'Cargo.toml' -o -name 'Cargo.lock' -o -name Makefile -o -name CHANGELOG.md -o -name rust-toolchain.toml \) -not -path '*/target/*' -newer "bin/$b" -print -quit) ||
+	newer=$(find -H cmd internal host go.mod go.sum Makefile $changelog $toolchain -type f \( \
+		-name '*.go' -o -name '*.rs' -o -name '*.js' -o \( -path 'host/*' \( -name '*.c' -o -name '*.h' \) \) -o \
+		-name 'go.mod' -o -name 'go.sum' -o -name 'Cargo.toml' -o -name 'Cargo.lock' -o -name Makefile -o \
+		-name CHANGELOG.md -o -name rust-toolchain.toml \) -not -path '*/target/*' -newer "bin/$b" -print -quit) ||
 		refuse "the sources could not be read, so whether bin/$b is up to date is not known"
 	[ -z "$newer" ] || refuse "bin/$b is older than $newer; run make first"
 done
@@ -567,9 +572,9 @@ fi
 [ "$asked" = "$policy" ] || { as_made "$asked" && mv -nT "$asked" "$policy" && gone "$asked" && made=; } ||
 	refuse "$policy could not be put there, or has come meanwhile"
 
-# The account the Hosts of dedicated Pods run as: a systemd unit that runs as a user needs the user to
-# exist. Its uid and gid are the ones of --dedicated-host-user (deploy/runv8-dedicated.service and
-# deploy/single/runv8-manager.service). The name and the uid must lead to one entry, or neither be taken.
+# The account of UID and GID 61001, which the Hosts of the Gateways run as (--host-user of
+# deploy/runv8-gw@.service); it keeps the numbers from being given to anything else. Dedicated Hosts run
+# as dynamic users and need no account. The name and the uid must lead to one entry, or neither be taken.
 # A user that has the name and both numbers is kept, whatever its group is called: what the group's name or
 # number belongs to stops the install only when the user is still to be created. The group is created only
 # when both are free.
@@ -734,39 +739,20 @@ can_change
 systemctl daemon-reload
 runtime_dropins
 
-is_stopped() {
-	look "$1"
-	has_stopped
-}
-# own_cgroup <unit>: refuses a cgroup that look has set and that is not the unit's own.
-own_cgroup() { case "$cgroup" in '' | */"$1") ;; *) refuse "$1 is not in a cgroup of its own ($cgroup)" ;; esac; }
-# stop_unit <unit>: stops it and ends what is left in its cgroup. A Host that a single Manager of 0.1.0
-# left there keeps systemd 258 and later from starting the unit again. systemd names no cgroup of a unit
-# that has stopped: a Host of a dedicated Pod had one in its Pod's, every other unit in system.slice.
-stop_unit() {
-	look "$1"
-	own_cgroup "$1"
-	left=$cgroup
-	case "$1:$left" in
-	runv8-app-*:) has_stopped || refuse "systemd does not say in which cgroup $1 runs" ;;
-	esac
-	said=$(systemctl stop "$1" 2>&1) || :
-	is_stopped "$1" || refuse "$1 did not stop${said:+ ($said)}"
-	# A cgroup that systemd names now is looked at as well, and waited for if it named none before the stop.
-	own_cgroup "$1"
-	[ "${left:-$cgroup}" = "${cgroup:-$left}" ] || refuse "$1 was in the cgroup $left and is now in $cgroup"
-	left=${left:-$cgroup}
-	case "$1:$left" in
-	runv8-app-*:) return 0 ;;
-	*:) left=/system.slice/$1 ;;
-	esac
-	tries=0 said=
-	while ! gone "$CGROUPS$left"; do
-		[ "$tries" -lt 100 ] || refuse "what $1 left in $CGROUPS$left does not end${said:+ ($said)}"
-		[ "$tries" = 0 ] || sleep 0.1
-		tries=$((tries + 1))
-		error=$({ echo 1 >"$CGROUPS$left/cgroup.kill" && find "$CGROUPS$left" -depth -type d -exec rmdir {} +; } 2>&1) || :
-		said=${error:-$said}
+# Use the Manager shipped with this installer, including when upgrading a
+# release that leaves a Host behind after systemctl stop.
+install_stop() {
+	install_stop_mode=$1
+	shift
+	while :; do
+		bin/runv8-manager "--install-stop=$install_stop_mode" "$cgroup_cleanup_attempts" "$cgroup_retry_interval" "$@" && return 0
+		install_stop_status=$?
+		# Go can handle SIGTERM during startup before the stop helper
+		# restores SIG_IGN. Linux shells report SIGTERM as 128 + 15.
+		case "$install_stop_mode:$install_stop_status" in
+		stop:143) ;;
+		*) return "$install_stop_status" ;;
+		esac
 	done
 }
 # list_others: sets listed to every loaded Gateway and Host of a dedicated Pod, by the names runv8 gives them
@@ -788,10 +774,12 @@ stop_all() {
 	for unit in runv8-manager.service runv8-dedicated.service; do
 		look "$unit"
 		case "$active" in active | activating | reloading) stopped="$stopped $unit" ;; esac
-		stop_unit "$unit"
+		install_stop stop "$unit" || refuse "could not stop and clean up $unit"
 	done
 	list_others
-	for unit in $listed; do stop_unit "$unit"; done
+	for unit in $listed; do
+		install_stop stop "$unit" || refuse "could not stop and clean up $unit"
+	done
 }
 
 # what_is_there: which file or directory is at each place that has to outlast the services: a line with the
@@ -832,6 +820,8 @@ list_others
 runtime_unchanged
 check_copies
 before=$(what_is_there) || refuse "not every file could be looked at"
+install_stop prepare runv8-manager.service runv8-dedicated.service $listed ||
+	refuse "the services of runv8 could not be prepared for stopping"
 trap '' HUP INT TERM PIPE
 stop_all
 stop_all

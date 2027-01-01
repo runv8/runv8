@@ -164,12 +164,12 @@ func RemoveSandboxAssignment(path, root string, lockFD int, want SandboxAssignme
 		return fmt.Errorf("sandbox assignment changed: %w", unix.ESTALE)
 	}
 	name := want.SandboxID + ".assignment"
-	var named unix.Stat_t
-	if err := unix.Fstatat(dir, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	return unlinkSandboxAssignment(dir, name, st)
+}
+
+func unlinkSandboxAssignment(dir int, name string, st unix.Stat_t) error {
+	if err := checkRecordName(dir, name, st); err != nil {
 		return err
-	}
-	if st.Dev != named.Dev || st.Ino != named.Ino || st.Mode != named.Mode || st.Uid != named.Uid || named.Nlink != 1 {
-		return fmt.Errorf("sandbox assignment name changed: %w", unix.ESTALE)
 	}
 	if err := unix.Unlinkat(dir, name, 0); err != nil {
 		return err
@@ -188,50 +188,59 @@ func loadSandboxAssignment(dir int, sandboxID string, stat *unix.Stat_t, heldFil
 		return r, err
 	}
 	f := os.NewFile(uintptr(fd), "assignment")
-	defer func() {
-		if f != nil {
-			f.Close()
-		}
-	}()
+	r, st, err := readSandboxAssignment(f, sandboxID)
+	if err != nil || heldFile == nil {
+		f.Close()
+	} else {
+		*heldFile = f
+	}
+	if err == nil && stat != nil {
+		*stat = st
+	}
+	return r, err
+}
+
+func readSandboxAssignment(f *os.File, sandboxID string) (SandboxAssignment, unix.Stat_t, error) {
+	var r SandboxAssignment
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return r, err
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		return r, st, err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&07777 != 0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Size <= 0 || st.Size > 4096 {
-		return r, fmt.Errorf("invalid assignment file: %w", unix.EPERM)
+		return r, st, fmt.Errorf("invalid assignment file: %w", unix.EPERM)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 4097))
+	data, err := io.ReadAll(io.NewSectionReader(f, 0, 4097))
 	if err != nil {
-		return r, err
+		return r, st, err
 	}
 	if len(data) > 4096 {
-		return r, unix.EFBIG
+		return r, st, unix.EFBIG
 	}
 	if !utf8.Valid(data) {
-		return r, fmt.Errorf("invalid assignment UTF-8")
+		return r, st, fmt.Errorf("invalid assignment UTF-8")
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
-		return r, fmt.Errorf("invalid assignment object")
+		return r, st, fmt.Errorf("invalid assignment object")
 	}
 	seen := make(map[string]bool)
 	for dec.More() {
 		tok, err = dec.Token()
 		if err != nil {
-			return r, err
+			return r, st, err
 		}
 		key, ok := tok.(string)
 		if !ok || seen[key] {
-			return r, fmt.Errorf("duplicate or invalid assignment field")
+			return r, st, fmt.Errorf("duplicate or invalid assignment field")
 		}
 		seen[key] = true
 		var value json.RawMessage
 		if err = dec.Decode(&value); err != nil {
-			return r, err
+			return r, st, err
 		}
 		if bytes.Equal(value, []byte("null")) {
-			return r, fmt.Errorf("null assignment field")
+			return r, st, fmt.Errorf("null assignment field")
 		}
 		switch key {
 		case "sandbox_id":
@@ -247,36 +256,29 @@ func loadSandboxAssignment(dir int, sandboxID string, stat *unix.Stat_t, heldFil
 		case "socket_ino":
 			err = json.Unmarshal(value, &r.SocketIno)
 		default:
-			return r, fmt.Errorf("unknown assignment field %q", key)
+			return r, st, fmt.Errorf("unknown assignment field %q", key)
 		}
 		if err != nil {
-			return r, err
+			return r, st, err
 		}
 	}
 	if _, err = dec.Token(); err != nil {
-		return r, err
+		return r, st, err
 	}
 	if len(seen) != 6 {
-		return r, fmt.Errorf("missing assignment field")
+		return r, st, fmt.Errorf("missing assignment field")
 	}
 	if _, err = dec.Token(); err != io.EOF {
-		return r, fmt.Errorf("trailing assignment data")
+		return r, st, fmt.Errorf("trailing assignment data")
 	}
 	if err = r.validate(sandboxID); err != nil {
-		return r, err
+		return r, st, err
 	}
 	// Store always writes this canonical form. Comparing it also rejects JSON
 	// strings normalized by the decoder, including unpaired surrogates.
 	canonical, err := json.Marshal(r)
 	if err != nil || !bytes.Equal(data, canonical) {
-		return r, fmt.Errorf("invalid assignment encoding")
+		return r, st, fmt.Errorf("invalid assignment encoding")
 	}
-	if stat != nil {
-		*stat = st
-	}
-	if heldFile != nil {
-		*heldFile = f
-		f = nil
-	}
-	return r, nil
+	return r, st, nil
 }

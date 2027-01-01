@@ -642,15 +642,18 @@ dependencies = [
 
 [[package]]
 name = "runv8-host"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
+ "cc",
  "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror",
  "tokio",
  "tokio-rustls",

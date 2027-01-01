@@ -1,17 +1,21 @@
 //! The net thread. The Manager connects a TCP socket in the Pod's network namespace and passes
-//! it, and `hyper` speaks HTTP/1.1 on it (`pool.rs`). The thread runs a `current_thread` runtime;
-//! each request is a task on it, aborted when its call ends.
+//! it, and `hyper` speaks HTTP/1.1 on it (`pool.rs`). For a `get()` it passes a memfd that
+//! holds the file. The thread runs a `current_thread` runtime; each request is a task on it,
+//! aborted when it is cancelled or its call ends. The wait for a file's answer is a second task,
+//! which nothing aborts (`ask_file`).
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::error::Error as _;
+use std::future::Future;
+use std::os::unix::fs::FileExt as _;
 use std::rc::Rc;
 
 use ::tokio::io::unix::AsyncFd;
-use ::tokio::sync::{Notify, mpsc, oneshot};
+use ::tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use ::tokio::task::coop::consume_budget;
 use ::tokio::task::{AbortHandle, LocalSet, spawn_local};
-use ::tokio::time::timeout;
+use ::tokio::time::{Instant as TimerInstant, timeout, timeout_at};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{self, HeaderName, HeaderValue};
@@ -26,8 +30,6 @@ use crate::host_runtime::room::Hold;
 
 /// A response's head may hold this much, as Workers take 128 KB of response headers.
 pub(super) const MAX_HEAD: usize = 128 << 10;
-/// A connection's and a request's time: a call's whole time.
-const DEADLINE: Duration = Duration::from_millis(REQUEST_TIMEOUT_MS as u64);
 /// What the kernel takes of a request beyond what it has sent. The rest waits in the process.
 const NOTSENT_LOWAT: libc::c_int = 16 << 10;
 
@@ -47,6 +49,9 @@ pub(super) fn start(
     waker: Waker,
     front: (FrontHost, usize),
 ) -> io::Result<std::sync::mpsc::Sender<()>> {
+    let file_request_bytes = binding_limits()
+        .road_request_bytes
+        .min(socket_packet_bytes(road.as_raw_fd())?);
     let runtime = ::tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -60,23 +65,68 @@ pub(super) fn start(
         .name("runv8-net".to_owned())
         .spawn(move || {
             if publication.recv().is_ok() {
-                let served = serve(net, waker, commands, asked, road, front);
+                let served = serve(net, waker, commands, asked, road, file_request_bytes, front);
                 LocalSet::new().block_on(&runtime, served);
             }
         })?;
     Ok(published)
 }
 
+fn socket_packet_bytes(fd: RawFd) -> io::Result<usize> {
+    let mut send_buffer: libc::c_int = 0;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: both outputs are writable for the lengths passed; the caller owns the socket.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw mut send_buffer).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Linux net/unix/af_unix.c uses unix_dgram_sendmsg for UNIX SOCK_SEQPACKET writes,
+    // and there rejects payloads longer than sk_sndbuf minus 32 bytes.
+    Ok(usize::try_from(send_buffer)
+        .unwrap_or_default()
+        .saturating_sub(32))
+}
+
 // ---- the road ----
 
-type Answer = Result<OwnedFd, &'static str>;
+type Answer = Result<OwnedFd, Unanswered>;
+
+/// Why an ask brought no descriptor.
+#[derive(Clone, Copy)]
+enum Unanswered {
+    /// The Manager said `N`, with this argument.
+    Refused(u8),
+    /// The kernel could not give this process the descriptor the Manager sent.
+    Lost,
+    /// The socket rejected the length of an F packet.
+    FilePacketTooLarge,
+    /// The road ended.
+    Road,
+}
+
+impl Unanswered {
+    /// What a `fetch()` that asked for a connection fails with.
+    fn of_connect(self) -> &'static str {
+        match self {
+            Self::Refused(kind) => failure(kind),
+            Self::Lost => FAILED_DESCRIPTOR,
+            Self::FilePacketTooLarge => FAILED_REQUEST,
+            Self::Road => FAILED_MANAGER,
+        }
+    }
+}
 
 /// A message of the road.
 fn message(kind: u8, argument: u8, number: u64, body: &[u8]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(ROAD_HEADER + body.len());
-    message.extend([kind, argument, 0, 0]);
-    message.extend((body.len() as u32).to_le_bytes());
-    message.extend(number.to_le_bytes());
+    let mut message = road_packet(kind, argument, number, body.len());
     message.extend_from_slice(body);
     message
 }
@@ -85,9 +135,11 @@ fn message(kind: u8, argument: u8, number: u64, body: &[u8]) -> Vec<u8> {
 ///
 /// A write has no time of its own: the writer waits as long as the Manager does not read, until
 /// the road ends. What can wait to be written is bounded by what is alive: the asks for a
-/// connection by the attempts, the cancels by the asks written and not answered, "ready" by
-/// one, and "listening" and "closed" by one of each for a socket passed.
+/// connection by the attempts, those for a file by the read permits, the cancels by the asks written
+/// and not answered, "ready" by one, and "listening" and "closed" by one of each for a socket
+/// passed.
 struct Road {
+    file_request_bytes: usize,
     /// Wakes the writer: there is something to write.
     queued: Notify,
     waiting: Mutex<Waiting>,
@@ -96,12 +148,12 @@ struct Road {
 struct Waiting {
     alive: bool,
     last: u64,
-    /// By the connection's number: where its answer goes.
+    /// By the number of an ask, for a connection or a file: where its answer goes.
     connects: HashMap<u64, oneshot::Sender<Answer>>,
     /// "ready", "listening", "closed" and the cancels, in the order said. They go ahead of the
     /// asks.
     said: VecDeque<Vec<u8>>,
-    /// The asks for a connection that the socket has not taken, by their number.
+    /// The asks that the socket has not taken, by their number.
     asks: BTreeMap<u64, Vec<u8>>,
 }
 
@@ -156,9 +208,23 @@ impl Road {
     /// Writes what goes out next, if anything does. What the socket does not take stays.
     fn write(&self, fd: RawFd) -> io::Result<()> {
         let mut waiting = lock(&self.waiting);
-        if let Some(next) = waiting.next() {
-            send_message(fd, next)?;
-            waiting.written();
+        let Some(next) = waiting.next() else {
+            return Ok(());
+        };
+        match send_message(fd, next) {
+            Ok(_) => waiting.written(),
+            Err(error) if next[0] == ROAD_FILE && error.raw_os_error() == Some(libc::EMSGSIZE) => {
+                // Only asks can contain F. Drop both entries before waking the reader.
+                let sender = waiting
+                    .asks
+                    .pop_first()
+                    .and_then(|(number, _)| waiting.connects.remove(&number));
+                drop(waiting);
+                if let Some(sender) = sender {
+                    let _ = sender.send(Err(Unanswered::FilePacketTooLarge));
+                }
+            }
+            Err(error) => return Err(error),
         }
         Ok(())
     }
@@ -167,39 +233,53 @@ impl Road {
         lock(&self.waiting).alive
     }
 
-    /// A TCP connection the Manager makes in the Pod's network namespace.
-    async fn connect(
-        &self,
-        key: &TaskKey,
-        host: &str,
-        port: u16,
-    ) -> Result<::tokio::net::TcpStream, &'static str> {
+    /// Queues an ask: its number and where its answer comes. None on a road that has ended.
+    fn ask(&self, mut packet: Vec<u8>) -> Option<(u64, oneshot::Receiver<Answer>)> {
         let (sender, receiver) = oneshot::channel();
-        let mut body = Vec::with_capacity(128);
-        body.extend(REQUEST_TIMEOUT_MS.to_le_bytes());
-        body.extend(port.to_le_bytes());
-        put_short(&mut body, host.as_bytes());
-        put_key(&mut body, key);
         let number = {
             let mut waiting = lock(&self.waiting);
+            // Looked at under the lock the sender goes in with: none is left once `lose` has run.
             if !waiting.alive {
-                return Err(FAILED_MANAGER);
+                return None;
             }
             waiting.last += 1;
             let number = waiting.last;
+            packet[ROAD_HEADER - size_of::<u64>()..ROAD_HEADER]
+                .copy_from_slice(&number.to_le_bytes());
             waiting.connects.insert(number, sender);
-            waiting
-                .asks
-                .insert(number, message(ROAD_CONNECT, 0, number, &body));
+            waiting.asks.insert(number, packet);
             number
         };
         self.queued.notify_one();
+        Some((number, receiver))
+    }
+
+    /// A TCP connection the Manager makes in the Pod's network namespace.
+    async fn connect(
+        &self,
+        owner: &Owner,
+        host: &str,
+        port: u16,
+    ) -> Result<::tokio::net::TcpStream, &'static str> {
+        let mut body = Vec::with_capacity(128);
+        let time = times::get().fetch_response_time;
+        // The Manager is told it in milliseconds, of the 32 bits `--times` gave it in.
+        let milliseconds = u32::try_from(time.as_millis()).unwrap_or(u32::MAX);
+        body.extend(milliseconds.to_le_bytes());
+        body.extend(port.to_le_bytes());
+        put_short(&mut body, host.as_bytes());
+        put_key(&mut body, &owner.key);
+        owner.check_fetch()?;
+        let (number, receiver) = self
+            .ask(message(ROAD_CONNECT, 0, 0, &body))
+            .ok_or(FAILED_MANAGER)?;
         let _asked = Asked { road: self, number };
-        let fd = match timeout(DEADLINE, receiver).await {
-            Ok(Ok(answer)) => answer?,
+        let fd = match timeout(time, receiver).await {
+            Ok(Ok(answer)) => answer.map_err(Unanswered::of_connect)?,
             // The Manager never answered.
             Ok(Err(_)) | Err(_) => return Err(FAILED_CONNECT),
         };
+        owner.check_fetch()?;
         let stream = std::net::TcpStream::from(fd);
         stream.set_nonblocking(true).map_err(|_| FAILED_REQUEST)?;
         limit_unsent(&stream).map_err(|_| FAILED_REQUEST)?;
@@ -220,9 +300,54 @@ impl Road {
         waiting.said.clear();
         waiting.asks.clear();
         for (_, sender) in waiting.connects.drain() {
-            let _ = sender.send(Err(FAILED_MANAGER));
+            let _ = sender.send(Err(Unanswered::Road));
         }
     }
+}
+
+/// Ordered so that abandonment closes the descriptor before giving back the room and permit.
+type FileAnswer = (Answer, Arc<Hold>, OwnedSemaphorePermit);
+
+/// Waits for the one answer to the ask for a file. It is a task of its own, which nothing
+/// aborts, so that the room and permit are held until the Manager has answered or the road has
+/// ended, even if the request stopped waiting.
+async fn ask_file(
+    receiver: oneshot::Receiver<Answer>,
+    room: Arc<Hold>,
+    permit: OwnedSemaphorePermit,
+    to: oneshot::Sender<FileAnswer>,
+) {
+    let answer = receiver.await.unwrap_or(Err(Unanswered::Road));
+    let _ = to.send((answer, room, permit));
+}
+
+/// The content of the memfd the Manager passed, its room taken first. It is memory, so neither
+/// call here waits for a disk.
+fn content_of(fd: OwnedFd, room: &Hold) -> Result<Vec<u8>, &'static str> {
+    let file = std::fs::File::from(fd);
+    // SAFETY: F_GET_SEALS only inspects the descriptor. The Manager seals its memfd before
+    // handing it over, so we only read immutable memory with a stable size.
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    let required = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
+    if seals < 0 || seals & required != required {
+        return Err(READ_FAILED);
+    }
+    let metadata = file.metadata().map_err(|_| READ_FAILED)?;
+    if !metadata.is_file() {
+        return Err(READ_FAILED);
+    }
+    let length = usize::try_from(metadata.len())
+        .ok()
+        .filter(|&length| length <= binding_limits().file_bytes)
+        .ok_or_else(read_too_large)?;
+    if !room.add(length) {
+        return Err(READ_NO_ROOM);
+    }
+    let mut content = vec![0; length];
+    // From the start, wherever the descriptor stands; fewer bytes than its size are an error.
+    file.read_exact_at(&mut content, 0)
+        .map_err(|_| READ_FAILED)?;
+    Ok(content)
 }
 
 fn limit_unsent(stream: &std::net::TcpStream) -> io::Result<()> {
@@ -319,9 +444,11 @@ async fn read_road(shared: Rc<Shared>, fd: Rc<AsyncFd<OwnedFd>>) {
         // road goes on. One the Manager did not send, or sent unasked, ends the road.
         match (kind, passed) {
             (ROAD_OPENED, Passed::Descriptor(socket)) => shared.road.answer(number, Ok(socket)),
-            (ROAD_OPENED, Passed::Lost) => shared.road.answer(number, Err(FAILED_DESCRIPTOR)),
+            (ROAD_OPENED, Passed::Lost) => shared.road.answer(number, Err(Unanswered::Lost)),
             (ROAD_REFUSED, Passed::Nothing) => {
-                shared.road.answer(number, Err(failure(argument)));
+                shared
+                    .road
+                    .answer(number, Err(Unanswered::Refused(argument)));
             }
             (ROAD_GRANTS, Passed::Descriptor(table)) => shared.front.grants(&table),
             // Without the words, each socket passed is refused.
@@ -364,6 +491,8 @@ struct Shared {
     road: Arc<Road>,
     state: RefCell<State>,
     front: Rc<Front>,
+    /// The permits of the files asked for, given out first come first served.
+    reads: Arc<Semaphore>,
     /// The tasks that write and read the road, while it lasts.
     halves: Cell<Option<[AbortHandle; 2]>>,
 }
@@ -372,8 +501,22 @@ struct Shared {
 struct State {
     last_request: u64,
     requests: HashMap<u64, (Rc<Owner>, AbortHandle)>,
-    /// The requests of each call of each isolate.
-    calls: HashMap<(u64, u64), Vec<u64>>,
+    /// The requests of each call of each isolate, from the worker's ID to the net thread's.
+    calls: HashMap<(u64, u64), HashMap<u64, u64>>,
+}
+
+impl State {
+    fn remove_request(&mut self, number: u64) -> Option<(Rc<Owner>, AbortHandle)> {
+        let (owner, task) = self.requests.remove(&number)?;
+        let key = (owner.serial, owner.call);
+        if let Some(requests) = self.calls.get_mut(&key) {
+            requests.remove(&owner.id);
+            if requests.is_empty() {
+                self.calls.remove(&key);
+            }
+        }
+        Some((owner, task))
+    }
 }
 
 async fn serve(
@@ -382,9 +525,11 @@ async fn serve(
     mut commands: mpsc::UnboundedReceiver<Command>,
     asked: AskReceiver,
     road: AsyncFd<OwnedFd>,
+    file_request_bytes: usize,
     (host, waiting_most): (FrontHost, usize),
 ) {
     let out = Arc::new(Road {
+        file_request_bytes,
         queued: Notify::new(),
         waiting: Mutex::new(Waiting {
             alive: true,
@@ -411,6 +556,7 @@ async fn serve(
                 road_of_front.say(kind, argument, number);
             }),
         ),
+        reads: Arc::new(Semaphore::new(binding_limits().concurrent_reads)),
         halves: Cell::new(None),
     });
     // The road is registered with the runtime and about to be read, and `NET` is published.
@@ -430,6 +576,8 @@ async fn serve(
     while let Some(command) = commands.recv().await {
         match command {
             Command::Start { owner, request } => Shared::start(&shared, owner, *request),
+            Command::Read { owner, file } => Shared::read(&shared, owner, file),
+            Command::Cancel { serial, call, id } => shared.cancel(serial, call, id),
             Command::EndCall { serial, call } => shared.end_call(serial, call),
         }
     }
@@ -446,7 +594,7 @@ async fn answer_asks(shared: Rc<Shared>, mut asked: AskReceiver) {
 
 impl Shared {
     fn emit(&self, owner: &Owner, kind: EventKind) {
-        if owner.ended.load(Ordering::Acquire) {
+        if owner.stopped() {
             return;
         }
         let Some(inbox) = self.net.inboxes.get(usize::from(owner.worker)) else {
@@ -459,6 +607,8 @@ impl Shared {
             id: owner.id,
             at: Instant::now(),
             kind,
+            ended: Arc::clone(&owner.ended),
+            cancelled: Arc::clone(&owner.cancelled),
             _room: Arc::clone(&owner.room),
         });
         (self.waker)(owner.worker);
@@ -466,6 +616,7 @@ impl Shared {
 
     /// Makes a connection for a request: the Manager connects it, and the handshakes follow.
     async fn dial(&self, owner: &Owner, to: &Destination) -> Result<Connection, &'static str> {
+        owner.check_fetch()?;
         // Before the Manager is asked: the room is the connection's from then on.
         let tls = if to.tls { CONNECTION_TLS_BYTES } else { 0 };
         let room = self
@@ -477,49 +628,132 @@ impl Shared {
             Some((host, port)) => (host, port.parse().map_err(|_| FAILED_REQUEST)?),
             None => (to.authority.as_str(), if to.tls { 443 } else { 80 }),
         };
-        let stream = self.road.connect(&owner.key, host, port).await?;
+        let stream = self.road.connect(owner, host, port).await?;
+        owner.check_fetch()?;
         Connection::new(stream, to.tls.then_some(host), room)
             .await
             .map_err(|error| refused(&error).unwrap_or(FAILED_CONNECT))
     }
 
-    fn start(shared: &Rc<Self>, owner: Owner, request: Outbound) {
-        if owner.ended.load(Ordering::Acquire) {
-            return;
+    /// Whether the request is still wanted. On a road that has ended it fails at once.
+    fn may_start(&self, owner: &Owner) -> bool {
+        if owner.stopped() {
+            return false;
         }
-        if !shared.road.alive() {
-            shared.emit(&owner, EventKind::Failed(FAILED_MANAGER));
+        if !self.road.alive() {
+            self.emit(owner, EventKind::Failed(owner.unreachable));
+            return false;
+        }
+        true
+    }
+
+    fn start(shared: &Rc<Self>, owner: Owner, request: Outbound) {
+        if !shared.may_start(&owner) {
             return;
         }
         let Ok((destination, request)) = http_request(request, &owner.room) else {
             shared.emit(&owner, EventKind::Failed(FAILED_REQUEST));
             return;
         };
+        Self::enter(shared, owner, |shared, number, owner| {
+            run(shared, number, owner, destination, request)
+        });
+    }
+
+    fn read(shared: &Rc<Self>, owner: Owner, file: FileRead) {
+        if !shared.may_start(&owner) {
+            return;
+        }
+        Self::enter(shared, owner, |shared, number, owner| {
+            read(shared, number, owner, file)
+        });
+    }
+
+    /// Spawns a request's task and enters it in the table, where its call's end finds it.
+    fn enter<F: Future<Output = ()> + 'static>(
+        shared: &Rc<Self>,
+        owner: Owner,
+        task: impl FnOnce(Rc<Self>, u64, Rc<Owner>) -> F,
+    ) {
         let owner = Rc::new(owner);
         let mut state = shared.state.borrow_mut();
         state.last_request += 1;
         let number = state.last_request;
         // The task first runs after this borrow has ended.
-        let task = spawn_local(run(
-            Rc::clone(shared),
-            number,
-            Rc::clone(&owner),
-            destination,
-            request,
-        ))
-        .abort_handle();
+        let task = spawn_local(task(Rc::clone(shared), number, Rc::clone(&owner))).abort_handle();
         state
             .calls
             .entry((owner.serial, owner.call))
             .or_default()
-            .push(number);
+            .insert(owner.id, number);
         state.requests.insert(number, (owner, task));
+    }
+
+    /// The file a `get()` asks for, or None when there is none. Waits for a permit, queues the
+    /// ask and then waits for the Manager's answer; `ask_file` holds the permit and room while
+    /// the answer is out. Nothing is asked for once `deadline_ns` has passed.
+    async fn file(
+        &self,
+        owner: &Owner,
+        file: FileRead,
+        deadline_ns: u64,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        // Never closed.
+        let permit = Arc::clone(&self.reads)
+            .acquire_owned()
+            .await
+            .map_err(|_| READ_MANAGER)?;
+        let packet = file_ask(&owner.key, &file, deadline_ns, self.road.file_request_bytes);
+        drop(file);
+        // `timeout_at` can poll this before it checks its timer. The worker also marks a
+        // call ended before its end is taken here. Recheck both before asking the Manager.
+        read_remaining(deadline_ns)?;
+        if owner.stopped() {
+            return Err(READ_FAILED);
+        }
+        let (_, answered) = self
+            .road
+            .ask(packet.ok_or(READ_FAILED)?)
+            .ok_or(READ_MANAGER)?;
+        let (sender, receiver) = oneshot::channel();
+        spawn_local(ask_file(answered, Arc::clone(&owner.room), permit, sender));
+        let answer = receiver.await;
+        read_remaining(deadline_ns)?;
+        let (answer, room, _permit) = answer.map_err(|_| READ_MANAGER)?;
+        let content = match answer {
+            // The descriptor is closed as this returns, before the permit goes back.
+            Ok(fd) => content_of(fd, &room).map(Some),
+            Err(Unanswered::Refused(NO_SUCH_FILE)) => Ok(None),
+            Err(Unanswered::Refused(_) | Unanswered::FilePacketTooLarge) => Err(READ_FAILED),
+            Err(Unanswered::Lost) => Err(READ_DESCRIPTOR),
+            Err(Unanswered::Road) => Err(READ_MANAGER),
+        };
+        read_remaining(deadline_ns)?;
+        content
+    }
+
+    /// Aborts just this request, if it still has a task. The worker already marked it.
+    fn cancel(&self, serial: u64, call: u64, id: u64) {
+        let mut state = self.state.borrow_mut();
+        let Some(&number) = state
+            .calls
+            .get(&(serial, call))
+            .and_then(|ids| ids.get(&id))
+        else {
+            return;
+        };
+        if let Some((_, task)) = state.remove_request(number) {
+            task.abort();
+        }
     }
 
     /// Dropping a request's task drops what it has of the connection, which closes it.
     fn end_call(&self, serial: u64, call: u64) {
         let mut state = self.state.borrow_mut();
-        for number in state.calls.remove(&(serial, call)).unwrap_or_default() {
+        let Some(requests) = state.calls.remove(&(serial, call)) else {
+            return;
+        };
+        for number in requests.into_values() {
             if let Some((_, task)) = state.requests.remove(&number) {
                 task.abort();
             }
@@ -528,32 +762,23 @@ impl Shared {
 
     /// Ends a request that is still in the table, with its last result.
     fn finish(&self, number: u64, last: EventKind) {
-        let owner = {
-            let mut state = self.state.borrow_mut();
-            let Some((owner, _)) = state.requests.remove(&number) else {
-                return;
-            };
-            let key = (owner.serial, owner.call);
-            if let Some(requests) = state.calls.get_mut(&key) {
-                requests.retain(|other| *other != number);
-                if requests.is_empty() {
-                    state.calls.remove(&key);
-                }
-            }
-            owner
-        };
-        self.emit(&owner, last);
+        let request = self.state.borrow_mut().remove_request(number);
+        if let Some((owner, _)) = request {
+            self.emit(&owner, last);
+        }
     }
 
-    /// Fails every `fetch()` there is; those made later fail as they start.
+    /// Fails every `fetch()` and `get()` there is; those made later fail as they start.
     fn fail_requests(&self) {
         self.road.lose();
-        let numbers: Vec<u64> = self.state.borrow().requests.keys().copied().collect();
-        for number in numbers {
-            if let Some((_, task)) = self.state.borrow().requests.get(&number) {
-                task.abort();
-            }
-            self.finish(number, EventKind::Failed(FAILED_MANAGER));
+        let requests = {
+            let mut state = self.state.borrow_mut();
+            state.calls.clear();
+            std::mem::take(&mut state.requests)
+        };
+        for (owner, task) in requests.into_values() {
+            task.abort();
+            self.emit(&owner, EventKind::Failed(owner.unreachable));
         }
         // No request is left to take them.
         self.net.idle.clear();
@@ -568,16 +793,14 @@ async fn run(
     destination: Destination,
     request: Request,
 ) {
-    // Other tasks run between two commands, so this one may first run after its call has ended
-    // and before that end is taken. It then sends nothing; `finish` tells nothing of an ended
-    // call.
-    if owner.ended.load(Ordering::Acquire) {
+    // This task may first run after the worker marks it stopped and before the command is taken.
+    if owner.stopped() {
         shared.finish(number, EventKind::Failed(FAILED_REQUEST));
         return;
     }
     let answered = Cell::new(false);
     let last = match timeout(
-        DEADLINE,
+        times::get().fetch_response_time,
         exchange(&shared, &owner, destination, request, &answered),
     )
     .await
@@ -593,6 +816,68 @@ async fn run(
     shared.finish(number, last);
 }
 
+/// The task of one `get()`.
+async fn read(shared: Rc<Shared>, number: u64, owner: Rc<Owner>, file: FileRead) {
+    // As in `run`: nothing is asked for a call that has ended.
+    if owner.stopped() {
+        shared.finish(number, EventKind::Failed(READ_FAILED));
+        return;
+    }
+    let last = match read_by(&shared, &owner, file).await {
+        Ok(content) => EventKind::File(content),
+        Err(why) => EventKind::Failed(why),
+    };
+    shared.finish(number, last);
+}
+
+async fn read_by(
+    shared: &Shared,
+    owner: &Owner,
+    file: FileRead,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    let now = monotonic_ns().ok_or(READ_FAILED)?;
+    let time = u64::try_from(times::get().fetch_get_time.as_nanos()).map_err(|_| READ_FAILED)?;
+    let deadline_ns = now.checked_add(time).ok_or(READ_FAILED)?;
+    let mut read = std::pin::pin!(shared.file(owner, file, deadline_ns));
+    loop {
+        // Sample Tokio's clock first so a pause between samples cannot extend the timer.
+        // If it wakes early, recheck CLOCK_MONOTONIC and keep the same request and deadline.
+        let start = TimerInstant::now();
+        let remaining = read_remaining(deadline_ns)?;
+        let deadline = start.checked_add(remaining).ok_or(READ_FAILED)?;
+        if let Ok(result) = timeout_at(deadline, read.as_mut()).await {
+            return result;
+        }
+    }
+}
+
+fn read_remaining(deadline_ns: u64) -> Result<Duration, &'static str> {
+    let now = monotonic_ns().ok_or(READ_FAILED)?;
+    deadline_ns
+        .checked_sub(now)
+        .filter(|&ns| ns != 0)
+        .map(Duration::from_nanos)
+        .ok_or_else(read_timed_out)
+}
+
+fn monotonic_ns() -> Option<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is writable for the entire timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u64::try_from(now.tv_nsec).ok()?;
+    let nanos_per_second = u64::try_from(Duration::from_secs(1).as_nanos()).ok()?;
+    if nanos >= nanos_per_second {
+        return None;
+    }
+    seconds.checked_mul(nanos_per_second)?.checked_add(nanos)
+}
+
 /// Sends a request, tells its head and returns its body. The connection is kept for another only
 /// where this ends with the body whole; anywhere else it is dropped, and so closed.
 async fn exchange(
@@ -602,11 +887,13 @@ async fn exchange(
     request: Request,
     answered: &Cell<bool>,
 ) -> Result<Vec<u8>, &'static str> {
+    owner.check_fetch()?;
     let idle = &shared.net.idle;
     // Looked for once: with none, the request makes its own and takes no other that comes free.
     let kept = idle.take(&owner.held, &destination);
     let (mut connection, response) =
-        send(kept, shared.dial(owner, &destination), request).await?;
+        send(kept, shared.dial(owner, &destination), request, owner).await?;
+    owner.check_fetch()?;
     let (parts, mut body) = response.into_parts();
     // Taken before the head is made as the worker takes it.
     if !owner.room.add(response_head_bytes(&parts)) {
@@ -619,8 +906,8 @@ async fn exchange(
         .await?;
     // Before the result is told: the worker's next request finds it. A head that says `close` is
     // taken at its word: `hyper` lets a `keep-alive` in a later field take it back.
-    if !says_close(&parts.headers) && connection.reusable().await {
-        idle.put(&owner.held, destination, connection, &owner.ended);
+    if !owner.stopped() && !says_close(&parts.headers) && connection.reusable().await {
+        idle.put(owner, destination, connection);
     }
     Ok(body)
 }

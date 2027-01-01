@@ -12,13 +12,14 @@ use std::future::{Future, poll_fn, ready};
 use std::io::{self, IoSlice};
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 
 use ::tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use ::tokio::net::TcpStream;
 use ::tokio::sync::Notify;
+use ::tokio::task::coop::unconstrained;
 use ::tokio::time::{Instant, sleep_until};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -28,8 +29,9 @@ use hyper_util::rt::TokioIo;
 use super::tokio::{MAX_HEAD, Refused};
 use super::workerd::{Io, Line, Watched};
 use super::workerd_tls as tls;
-use super::{FAILED_NO_ROOM, IDLE_LIMIT, MAX_HEADERS, lock};
+use super::{FAILED_NO_ROOM, MAX_HEADERS, Owner, lock};
 use crate::host_runtime::room::Hold;
+use crate::times;
 
 /// Where a request goes. A connection is used again only for the same.
 #[derive(PartialEq, Eq)]
@@ -54,6 +56,31 @@ pub(super) struct Connection {
     socket: RawFd,
     /// Where what TLS has read ends among its records. Without TLS it stays between two.
     record: Arc<Mutex<Record>>,
+    /// Whether TLS is spoken on it.
+    tls: bool,
+    /// Whether it waits for a next request: set as it is kept, cleared as it is taken.
+    waits: bool,
+}
+
+/// One that is closed while it waits, at the end of its time, for room, or as its Worker or the
+/// Host's use of it ends, first says so to a TLS peer with a `close_notify`. That is tried once:
+/// what the socket does not take at once is lost, and nothing is waited for or read. A peer that
+/// has closed, or has sent anything meanwhile, is told nothing.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !(self.waits && self.tls && self.driver.is_some() && self.quiet()) {
+            return;
+        }
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
+        // Shut down here: `hyper`, polled for it, would read as well.
+        let mut io = driver.into_parts().io.into_inner();
+        let shutdown = poll_fn(|cx| Pin::new(&mut io).poll_shutdown(cx));
+        // Unconstrained: a task that closes many would otherwise use up what tokio lets it do
+        // at a time, and the rest would not be written to.
+        let _ = pin!(unconstrained(shutdown)).poll(&mut Context::from_waker(Waker::noop()));
+    }
 }
 
 impl Connection {
@@ -99,6 +126,8 @@ impl Connection {
             line,
             socket,
             record,
+            tls: server_name.is_some(),
+            waits: false,
         })
     }
 
@@ -278,22 +307,16 @@ pub(super) struct Idle {
 }
 
 impl Idle {
-    /// Keeps a connection for its Worker's next request to the same place, unless the call that
-    /// had it has ended. `ended` is set before a Worker that goes has its connections closed, and
-    /// is read here with the list locked, so that none stays behind its Worker.
-    pub(super) fn put(
-        &self,
-        worker: &Arc<AtomicUsize>,
-        to: Destination,
-        connection: Connection,
-        ended: &AtomicBool,
-    ) {
+    /// Keeps a connection for its Worker's next request to the same place while the request is
+    /// still wanted. The check is made with the list locked so none stays behind its Worker.
+    pub(super) fn put(&self, owner: &Owner, to: Destination, mut connection: Connection) {
+        connection.waits = true;
         let mut kept = lock(&self.kept);
-        if !ended.load(Ordering::Acquire) {
+        if !owner.stopped() {
             kept.push_back(Kept {
-                worker: Arc::clone(worker),
+                worker: Arc::clone(&owner.held),
                 to,
-                until: Instant::now() + IDLE_LIMIT,
+                until: Instant::now() + times::get().fetch_idle_time,
                 connection,
             });
             self.added.notify_one();
@@ -309,7 +332,9 @@ impl Idle {
             if Arc::ptr_eq(&kept[at].worker, worker) && kept[at].to == *to {
                 let one = kept.remove(at)?;
                 if Instant::now() < one.until && one.connection.quiet() {
-                    return Some(one.connection);
+                    let mut connection = one.connection;
+                    connection.waits = false;
+                    return Some(connection);
                 }
             }
         }

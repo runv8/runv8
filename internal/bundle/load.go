@@ -98,6 +98,8 @@ type Bundle struct {
 	Digest          string
 	module          []byte
 	env             map[string]string
+	// bindingMounts is what Bindings judges.
+	bindingMounts []bindingMount
 }
 
 // Code returns a copy of the module bytes pinned by this Bundle.
@@ -184,6 +186,7 @@ func load(ctx context.Context, bundleDir string, dedicated bool) (Bundle, error)
 		SandboxID:        config.sandboxID,
 		PodLimits:        config.podLimits,
 		env:              config.env,
+		bindingMounts:    config.bindingMounts,
 		DedicatedLimits:  config.dedicatedLimits,
 	}
 	return loaded, nil

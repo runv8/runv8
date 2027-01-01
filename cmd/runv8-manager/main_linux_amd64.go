@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -43,6 +44,18 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "--install-stop=") {
+		if os.Args[1] == "--install-stop=stop" {
+			// Preserve the installer's shutdown signal policy across exec,
+			// including for the systemctl job started by the helper.
+			signal.Ignore(syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGPIPE)
+		}
+		if err := installStop(os.Args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "runv8-manager: install stop: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	// --check-policy=FILE only says whether the policy file would be accepted (install.sh asks it
 	// before it stops or replaces anything). It comes before every step of a start (arguments, log, writer
 	// lock, runtime directory) and takes no other argument.
@@ -97,6 +110,8 @@ func (h fileHold) Release() { _ = h.file.Close() }
 // runManagerSteps returns, so a panic in a step, which may hold one of them,
 // ends the process with its own stack instead of waiting on the lock.
 func runManager(args []string, logs *managerLog) error {
+	delegatedUnit, delegate := os.LookupEnv(delegateMemoryEnv)
+	_ = os.Unsetenv(delegateMemoryEnv)
 	lifetimeCtx, cancelLifetime := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancelLifetime()
 	startupCtx, cancelStartup := context.WithTimeout(lifetimeCtx, supervisor.MaxStartupTimeout)
@@ -104,6 +119,26 @@ func runManager(args []string, logs *managerLog) error {
 	cleanup := managerRunCleanup{}
 	cleanup.stopService = cancelLifetime
 	options, argErr := parseArgs(args)
+	var inheritedCgroup *os.File
+	if argErr == nil && delegate && (delegatedUnit == "" || options.placement || options.supervisorCgroupFD != 0) {
+		argErr = &managerOptionError{"--supervisor-cgroup-subtree", fmt.Errorf("%s requires a unit cgroup path and cannot be used with --placement or --supervisor-cgroup-fd", delegateMemoryEnv)}
+		fmt.Fprintf(os.Stderr, "runv8-manager: %v\n", argErr)
+	}
+	if argErr == nil {
+		var err error
+		inheritedCgroup, err = claimSupervisorCgroupFD(options)
+		if err != nil {
+			argErr = &managerOptionError{"--supervisor-cgroup-fd", fmt.Errorf("--supervisor-cgroup-fd: %w", err)}
+			fmt.Fprintf(os.Stderr, "runv8-manager: %v\n", argErr)
+		}
+		if inheritedCgroup != nil {
+			defer closeStartupFile(&inheritedCgroup)
+		}
+	}
+	if errors.Is(argErr, errDynamicHostUser) {
+		// The record of a start failure carries no error text.
+		fmt.Fprintf(os.Stderr, "runv8-manager: %v\n", argErr)
+	}
 	// A Gateway settles its values later, from the copy of its placement Manager.
 	if argErr == nil && !options.gateway {
 		settled, _, err := applySettings(options, false)
@@ -119,7 +154,7 @@ func runManager(args []string, logs *managerLog) error {
 			fmt.Fprintf(os.Stderr, "runv8-manager: %v\n", err)
 		}
 	}
-	runErr := runManagerSteps(args, logs, options, argErr, lifetimeCtx, startupCtx, cancelStartup, &cleanup)
+	runErr := runManagerSteps(args, logs, options, argErr, lifetimeCtx, startupCtx, cancelStartup, &cleanup, delegatedUnit, &inheritedCgroup)
 	startupErr := runErr
 	if argErr != nil {
 		// Readiness descriptor cleanup can add its own failure to runErr.
@@ -129,7 +164,7 @@ func runManager(args []string, logs *managerLog) error {
 	return cleanup.finish(runErr)
 }
 
-func runManagerSteps(args []string, logs *managerLog, options managerOptions, argErr error, lifetimeCtx, startupCtx context.Context, cancelStartup context.CancelFunc, cleanup *managerRunCleanup) error {
+func runManagerSteps(args []string, logs *managerLog, options managerOptions, argErr error, lifetimeCtx, startupCtx context.Context, cancelStartup context.CancelFunc, cleanup *managerRunCleanup, delegatedUnit string, inheritedCgroup **os.File) error {
 	var readiness *managerReadinessFD
 	if argErr != nil {
 		if managerReadinessRequested(args) {
@@ -143,6 +178,9 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	}
 	if err := logs.open(startupCtx, options); err != nil {
 		return err
+	}
+	if options.dedicatedHostIDs {
+		logs.dedicatedIDsUnused()
 	}
 	if options.managerReady {
 		var err error
@@ -282,6 +320,19 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 			return commonRuntimeDirRefused(err)
 		}
 	}
+	logs.stage = "start_empty"
+	if options.gateway {
+		if err := verifyGatewayRuntime(writerLock); err != nil {
+			return err
+		}
+	}
+	scope, err := prepareStartupCgroup(startupCtx, options, delegatedUnit, inheritedCgroup)
+	if err != nil {
+		err = &managerOptionError{"--supervisor-cgroup-subtree", fmt.Errorf("--supervisor-cgroup-subtree %q: %w", options.supervisorCgroup, err)}
+		fmt.Fprintf(os.Stderr, "runv8-manager: %v\n", err)
+		return err
+	}
+	defer scope.close()
 	// A single Manager publishes only once no Gateway runs on the directory.
 	if !options.gateway {
 		if err := publishConfig(); err != nil {
@@ -289,16 +340,13 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		}
 	}
 	logs.stage = "start_empty"
-	var startupErr error
 	// emptying names the cgroups of an earlier run that are still being emptied.
 	var emptying map[string]supervisor.CgroupID
-	if options.gateway {
-		startupErr = startGateway(options, writerLock)
-	} else {
-		emptying, cleanup.emptied, startupErr = startEmpty(lifetimeCtx, startupCtx, options, writerLock, logs.writer)
-	}
-	if err := startupErr; err != nil {
-		return err
+	if !options.gateway {
+		emptying, cleanup.emptied, err = startEmpty(lifetimeCtx, startupCtx, options, writerLock, logs.writer, scope)
+		if err != nil {
+			return err
+		}
 	}
 	if !options.gateway {
 		logs.stage = "boot_id"
@@ -386,9 +434,13 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	cleanup.closePodCgroups = podCgroups.Close
 
 	supervisorConfig := supervisor.Config{
-		ManagerBootID: bootID,
-		CgroupSubtree: options.supervisorCgroup,
-		RuntimeDir:    options.runtimeDir,
+		ManagerBootID:           bootID,
+		CgroupSubtree:           scope.canonical,
+		ConfiguredCgroupPath:    options.supervisorCgroup,
+		DelegatingUnitCgroup:    scope.unit,
+		RequireEmptySubtree:     options.gateway || !scope.reclaim,
+		RequireNoCgroupChildren: !options.gateway && !scope.reclaim,
+		RuntimeDir:              options.runtimeDir,
 		// Listed by start_empty, so not unknown to the check at start.
 		EmptyingCgroups: emptying,
 		Executables: map[supervisor.Role]string{
@@ -401,7 +453,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		DedicatedJournal:      journal,
 	}
 	logs.stage = "supervisor_init"
-	processes, err := supervisor.New(supervisorConfig)
+	processes, err := supervisor.New(supervisorConfig, scope.root, scope.mount)
 	if err != nil {
 		var executableErr *supervisor.ExecutableConfigError
 		if errors.As(err, &executableErr) {
@@ -410,6 +462,9 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		return fmt.Errorf("initialize process supervisor: %w", err)
 	}
 	cleanup.closeSupervisor = processes.Close
+	if err := scope.close(); err != nil {
+		return fmt.Errorf("close verified startup cgroup: %w", err)
+	}
 	dumpSupervisor.Store(processes)
 	if journal != nil {
 		// Its first pass runs once the Manager serves: what an earlier Manager
@@ -431,6 +486,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		StartupTimeout:    options.hostStartupBudget,
 		WorkerCount:       options.workerCount,
 		MaxTasksPerHost:   limits.MaxTasksPerHost,
+		Times:             options.times,
 		Diag:              logs.writer,
 		Correlate:         manager.CorrelateHostCall,
 	}
@@ -456,6 +512,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	sandboxes, err := podfront.NewRegistry(podfront.RegistryConfig{
 		ManagerBootID:  bootID,
 		StartupTimeout: supervisor.MaxStartupTimeout,
+		Times:          options.times,
 	}, registryDeps)
 	if err != nil {
 		return fmt.Errorf("initialize front registry: %w", err)
@@ -470,12 +527,28 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		AbandonedSandboxAfter: options.abandonedSandboxAfter,
 		HostMemoryMaxBytes:    options.hostMemoryMaxBytes,
 		Limits:                limits,
-		Fetch:                 hostpool.FetchLimits{ResponseBodyBytes: options.fetchResponseBodyBytes, RequestsPerCall: uint32(options.fetchRequestsPerCall)},
 		RuntimeDir:            options.runtimeDir,
 		ManagerSocket:         options.managerSocket,
 		StartupTimeout:        supervisor.MaxStartupTimeout,
+		Times:                 options.times,
+		ManagerResponseBytes:  int64(options.managerResponseBytes),
 		Handlers:              bootstrapHandlers(options),
 		Diag:                  logs.writer,
+		Fetch: hostpool.FetchLimits{
+			ResponseBodyBytes:         options.fetchResponseBodyBytes,
+			RequestsPerCall:           uint32(options.fetchRequestsPerCall),
+			ConcurrentRequestsPerCall: uint32(options.fetchConcurrentRequests),
+			MaxTimers:                 uint32(options.maxTimers),
+		},
+		BindingLimits: options.podBindingLimits(),
+		HostBindings: hostpool.BindingLimits{
+			FileBytes:        options.bindingFileBytes,
+			NameBytes:        uint32(options.bindingNameBytes),
+			KeyBytes:         uint32(options.bindingKeyBytes),
+			ConcurrentReads:  uint32(options.bindingConcurrentReads),
+			RoadRequestBytes: uint32(options.bindingRoadRequestBytes),
+			ReadOverhead:     options.bindingReadOverhead,
+		},
 	}
 	if journal != nil {
 		managerConfig.DedicatedOpen = journal.Opened
@@ -489,17 +562,34 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		TaskServices: taskServiceStarter{
 			runs: runs, registrar: directTaskServiceRegistrar{server: &directIPC}, runtimeDir: options.runtimeDir,
 			stdioRoots: options.stdioRoots, rootfsRoots: options.rootfsRoots, publicationRoot: placementRoot, gatewayLeases: leases,
+			kubeletRoot: options.kubeletRoot, bindingLimits: managerConfig.BindingLimits,
 		},
 	}
 	var egressTasks atomic.Pointer[manager.Manager]
 	managerDependencies.Egress = egress.New(egress.Config{
-		Task: func(key hostproto.TaskKey) (string, string, bool) {
-			if managed := egressTasks.Load(); managed != nil {
-				return managed.EgressTask(key)
+		Task: func(host any, key hostproto.TaskKey) (egress.TaskInfo, bool) {
+			managed := egressTasks.Load()
+			if managed == nil {
+				return egress.TaskInfo{}, false
 			}
-			return "", "", false
+			sandbox, bundleDir, bindings, ok := managed.EgressTask(host, key)
+			info := egress.TaskInfo{SandboxID: sandbox, BundleDir: bundleDir}
+			if bindings != nil {
+				info.PodUID, info.Volumes = bindings.PodUID, bindings.Volumes
+			}
+			return info, ok
 		},
-		NetNS: sandboxes.PodNetNS,
+		Bindings: egress.BindingLimits{
+			FileBytes:        int64(options.bindingFileBytes),
+			KeyBytes:         int(options.bindingKeyBytes),
+			CopyChunkBytes:   options.bindingEffectiveCopyChunkBytes,
+			RoadRequestBytes: options.bindingRoadRequestBytes,
+			ConcurrentReads:  uint32(options.bindingConcurrentReads),
+			ReadRetries:      uint32(options.bindingReadRetries),
+			GetTime:          options.times.FetchGetTime,
+		},
+		KubeletRoot: options.kubeletRoot,
+		NetNS:       sandboxes.PodNetNS,
 		Front: func(sandboxID, runID string) (egress.FrontSocket, bool) {
 			socket := sandboxes.FrontSocket(sandboxID, runID)
 			return socket, socket != nil
@@ -571,8 +661,9 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 	}
 	logs.stage = "ipc_bind"
 	server, err := manager.NewIPCServerWithOptions(startupCtx, managed, manager.IPCServerOptions{
-		SocketOwner:        managerControlSocketIPCAdapter{owner: socketOwner},
-		DeferSocketCleanup: true,
+		SocketOwner:          managerControlSocketIPCAdapter{owner: socketOwner},
+		DeferSocketCleanup:   true,
+		MaxLaunchConnections: int(options.maxLaunchConnections),
 	})
 	if server != nil {
 		cleanup.logs = logs
@@ -591,7 +682,7 @@ func runManagerSteps(args []string, logs *managerLog, options managerOptions, ar
 		}
 		identity := managerControlSocketIdentity{Path: record.SocketPath, Device: record.SocketDevice, Inode: record.SocketInode}
 		logs.stage = "activation_bind"
-		activations, err := placement.ListenGatewayActivations(lifetimeCtx, filepath.Join(options.runtimeDir, "activation.sock"), assignmentsDir, placementRoot, privateManagerSocketControl, 32, supervisor.MaxStartupTimeout, gatewayActivationHandler(lifetimeCtx, bootID, identity, leases, server))
+		activations, err := placement.ListenGatewayActivations(lifetimeCtx, filepath.Join(options.runtimeDir, "activation.sock"), assignmentsDir, placementRoot, privateManagerSocketControl, int(options.maxActivations), supervisor.MaxStartupTimeout, gatewayActivationHandler(lifetimeCtx, bootID, identity, leases, server))
 		if err != nil {
 			return fmt.Errorf("bind gateway activation listener: %w", err)
 		}
@@ -682,12 +773,15 @@ type taskServiceStarter struct {
 	rootfsRoots     []string
 	publicationRoot string
 	gatewayLeases   *placement.GatewayLeases
+	kubeletRoot     string
+	bindingLimits   bundle.BindingLimits
 }
 
 func (s taskServiceStarter) StartTaskService(ctx context.Context, start manager.TaskServiceStart) (*rolerun.Handle, error) {
 	return taskservice.StartTaskService(ctx, taskservice.TaskServiceConfig{
 		Runner: s.runs, Registrar: s.registrar, SandboxID: start.SandboxID, BundleDir: start.BundleDir,
 		RuntimeDir: s.runtimeDir, SocketRuntimeDir: start.SocketRuntimeDir, PublicationRoot: s.publicationRoot, GatewayLeases: s.gatewayLeases, Debug: start.Debug, Dedicated: start.Dedicated, StdioRoots: s.stdioRoots, RootfsRoots: s.rootfsRoots,
+		KubeletRoot: s.kubeletRoot, BindingLimits: s.bindingLimits,
 	})
 }
 

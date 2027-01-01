@@ -26,6 +26,26 @@ for f in deploy/*.sh deploy/runtime/*.sh; do # what an install runs or reads
 	sh -n "$f" || fail shell-syntax
 done
 ${CARGO:-cargo} check --quiet --locked --manifest-path host/Cargo.toml --target-dir host/target || fail cargo-check
+
+# Lazy Web API groups run after a module may have changed built-ins. Keep the factory wrapper
+# uniform and catch common ways of depending on ambient globals and iterators. Review still
+# checks what a factory can call and which intrinsics it takes from its private kit.
+for f in host/src/workers/web_api/*.js; do
+	awk '
+		function reject() { print FILENAME ":" FNR ": invalid Web API group syntax"; bad = 1 }
+		FNR == 1 && $0 != "(function (kit) {" { reject() }
+		FNR == 2 && $0 != "  \"use strict\";" { reject() }
+		/(^|[^[:alnum:]_$])(globalThis|eval|Function|import)([^[:alnum:]_$]|$)|\.\.\./ { reject() }
+		/(^|[^[:alnum:]_$])(const|let|var)[[:space:]]*\[|(^|[^[:alnum:]_$])with[[:space:]]*\(/ { reject() }
+		/(^|[^[:alnum:]_$])for([[:space:]]+await|[[:space:]]*$)/ { reject() }
+		/(^|[^[:alnum:]_$])for[[:space:]]*\(/ && $0 !~ /for[[:space:]]*\([^;]*;[^;]*;[^)]*\)/ { reject() }
+		END {
+			if ($0 != "});") reject()
+			exit bad
+		}
+	' "$f" >&2 || fail web-api-groups
+done
+
 # The supervisor keeps its process records itself: no other part names them.
 if grep -rnF --include='*.go' -e ProcessRecordKind cmd internal | grep -v '^internal/supervisor/' >&2; then
 	fail supervisor-records

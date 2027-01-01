@@ -21,8 +21,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// dedicatedGateSpec contains the exact values already selected by the owner.
-// It does not create a unit or grant authority to replace an uncertain one.
+// dedicatedGateSpec contains the exact values already selected by the owner,
+// and pid, invocation, uid and gid once the Hello has told them. It does not
+// create a unit or grant authority to replace an uncertain one.
 type dedicatedGateSpec struct {
 	unit, invocation            string
 	pid                         int
@@ -56,7 +57,7 @@ func sameCGIdentity(a, b podcgroup.CGIdentity) bool {
 		a.HandleType == b.HandleType && bytes.Equal(a.Handle, b.Handle)
 }
 
-func openDedicatedDirectory(parent *os.File, relative string) (*os.File, error) {
+func openCgroupDirectoryBeneath(parent *os.File, relative string) (*os.File, error) {
 	fd, err := unix.Openat2(int(parent.Fd()), relative, &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
@@ -91,7 +92,8 @@ func dedicatedStatus(pid int, uid, gid uint32) error {
 }
 
 func validateDedicatedStatus(data []byte, uid, gid uint32) error {
-	checks := map[string]bool{"Uid:": false, "Gid:": false, "Groups:": false, "NoNewPrivs:": false,
+	// Seccomp: 2 says that the process has a filter, not what it refuses.
+	checks := map[string]bool{"Uid:": false, "Gid:": false, "Groups:": false, "NoNewPrivs:": false, "Seccomp:": false,
 		"CapInh:": false, "CapPrm:": false, "CapEff:": false, "CapBnd:": false, "CapAmb:": false}
 	seen := make(map[string]bool)
 	for _, line := range strings.Split(string(data), "\n") {
@@ -123,6 +125,8 @@ func validateDedicatedStatus(data []byte, uid, gid uint32) error {
 			}
 		case "NoNewPrivs:":
 			checks[fields[0]] = len(fields) == 2 && fields[1] == "1"
+		case "Seccomp:":
+			checks[fields[0]] = len(fields) == 2 && fields[1] == "2"
 		default:
 			checks[fields[0]] = len(fields) == 2 && len(fields[1]) == 16 && strings.Trim(fields[1], "0") == ""
 		}
@@ -157,7 +161,7 @@ func dedicatedLimits(leaf *os.File, spec dedicatedGateSpec) error {
 		"memory.swap.max": "0",
 	}
 	for name, want := range expected {
-		value, err := readAtFile(int(leaf.Fd()), name, 128)
+		value, err := readCgroupControlAt(int(leaf.Fd()), name)
 		if err != nil {
 			return err
 		}
@@ -245,19 +249,45 @@ func dedicatedSystemdUnit(bus *systembus.Conn, spec dedicatedGateSpec, group str
 	if err = dbus.Store(body, &serviceProps); err != nil {
 		return err
 	}
-	return validateDedicatedServiceProperties(spec, group, expected, unitProps, serviceProps)
+	if err = validateDedicatedServiceProperties(spec, group, expected, unitProps, serviceProps); err != nil {
+		return err
+	}
+	// The gate's UID is that of the dynamic user the unit names. Where a fixed
+	// account has the name systemd would give it, the unit runs as that account,
+	// whose UID no dynamic user has: that is refused here.
+	var name string
+	if body, err = bus.Call(manager, "org.freedesktop.systemd1.Manager.LookupDynamicUserByUID", spec.uid); err != nil {
+		return err
+	}
+	if err = dbus.Store(body, &name); err != nil {
+		return err
+	}
+	if user, ok := serviceProps["User"].Value().(string); !ok || name == "" || user != name {
+		return ErrIdentityMismatch
+	}
+	return nil
 }
 
 // errDedicatedUnitStarting says every identity fact matches and the unit is
-// only still activating: the gate can say Hello a moment before PID 1 has
-// marked the Type=exec unit active.
+// only still activating, or PID 1 has not yet taken in the user that the
+// unit's process reported: the gate can say Hello a moment before either.
 var errDedicatedUnitStarting = errors.New("the unit is still activating")
+
+// unknownID is what the unit's UID and GID read until PID 1 knows them.
+const unknownID = ^uint32(0)
 
 func validateDedicatedServiceProperties(spec dedicatedGateSpec, group string, expected []byte, unitProps, serviceProps map[string]dbus.Variant) error {
 	actual, ok := unitProps["InvocationID"].Value().([]byte)
 	if !ok || !bytes.Equal(actual, expected) || unitProps["Id"].Value() != spec.unit || serviceProps["ControlGroup"].Value() != group ||
 		serviceProps["Slice"].Value() != path.Base(path.Dir(group)) || serviceProps["Type"].Value() != "exec" ||
-		serviceProps["Restart"].Value() != "no" || serviceProps["Delegate"].Value() != false || serviceProps["KillMode"].Value() != "control-group" {
+		serviceProps["Restart"].Value() != "no" || serviceProps["Delegate"].Value() != false || serviceProps["KillMode"].Value() != "control-group" ||
+		serviceProps["DynamicUser"].Value() != true {
+		return ErrIdentityMismatch
+	}
+	// A UID or GID that PID 1 has taken in and that is not the Hello's is
+	// refused at once: only one it has not taken in yet is waited for.
+	uid, gid := serviceProps["UID"].Value(), serviceProps["GID"].Value()
+	if uid != unknownID && uid != spec.uid || gid != unknownID && gid != spec.gid {
 		return ErrIdentityMismatch
 	}
 	if unitProps["ActiveState"].Value() == "activating" {
@@ -267,11 +297,14 @@ func validateDedicatedServiceProperties(spec dedicatedGateSpec, group string, ex
 		serviceProps["MainPID"].Value() != uint32(spec.pid) {
 		return ErrIdentityMismatch
 	}
+	if uid == unknownID || gid == unknownID {
+		return errDedicatedUnitStarting
+	}
 	return nil
 }
 
 // readDedicatedUnit is dedicatedSystemdUnit that waits out a unit that is only
-// still activating, until ctx ends.
+// still starting (errDedicatedUnitStarting), until ctx ends.
 func readDedicatedUnit(ctx context.Context, bus *systembus.Conn, spec dedicatedGateSpec, group string, pidfd int) error {
 	for wait := 2 * time.Millisecond; ; wait = min(2*wait, 64*time.Millisecond) {
 		err := dedicatedSystemdUnit(bus, spec, group, pidfd)
@@ -331,7 +364,7 @@ func dedicatedPlacement(ctx context.Context, bus *systembus.Conn, mount, parent,
 	if !sameCGIdentity(parentID, target.Identity) {
 		return ErrIdentityMismatch
 	}
-	currentParent, err := openDedicatedDirectory(mount, strings.TrimPrefix(target.Path, "/"))
+	currentParent, err := openCgroupDirectoryBeneath(mount, strings.TrimPrefix(target.Path, "/"))
 	if err != nil {
 		return err
 	}
@@ -343,7 +376,7 @@ func dedicatedPlacement(ctx context.Context, bus *systembus.Conn, mount, parent,
 	if !sameCGIdentity(currentParentID, target.Identity) {
 		return ErrIdentityMismatch
 	}
-	currentLeaf, err := openDedicatedDirectory(parent, spec.unit)
+	currentLeaf, err := openCgroupDirectoryBeneath(parent, spec.unit)
 	if err != nil {
 		return err
 	}
@@ -370,11 +403,19 @@ func dedicatedPlacement(ctx context.Context, bus *systembus.Conn, mount, parent,
 	if strings.TrimSpace(string(cg)) != "0::"+group {
 		return ErrIdentityMismatch
 	}
-	procs, err := readAtFile(int(leaf.Fd()), "cgroup.procs", 4096)
+	singleGate := false
+	err = walkCgroupIDs(ctx, int(leaf.Fd()), "cgroup.procs", func(pid int) bool {
+		if singleGate || pid != spec.pid {
+			singleGate = false
+			return false
+		}
+		singleGate = true
+		return true
+	})
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(string(procs)) != strconv.Itoa(spec.pid) {
+	if !singleGate {
 		return ErrIdentityMismatch
 	}
 	if err = dedicatedLimits(leaf, spec); err != nil {
@@ -408,21 +449,23 @@ func hasDeadline(ctx context.Context) bool {
 	return ok
 }
 
-// validDedicatedGateSpec checks what is known before the Hello: the unit, its
-// identity and its limits. pid and invocation come from the Hello.
+// validDedicatedGateSpec checks what is known before the Hello: the unit and
+// its limits. pid, invocation, uid and gid come from the Hello.
 func validDedicatedGateSpec(spec dedicatedGateSpec, target podcgroup.Target) bool {
-	return spec.uid != 0 && spec.gid != 0 && spec.cpuQuota != 0 && spec.cpuPeriod != 0 && spec.memory != 0 &&
+	return spec.cpuQuota != 0 && spec.cpuPeriod != 0 && spec.memory != 0 &&
 		spec.unit != "" && strings.IndexByte(spec.unit, 0) < 0 && path.Base(spec.unit) == spec.unit && strings.HasSuffix(spec.unit, ".service") &&
 		target.Path != "/" && path.IsAbs(target.Path) && path.Clean(target.Path) == target.Path && target.Slice != "" && path.Base(target.Path) == target.Slice
 }
 
 // placeDedicatedGate is the first stage of a commit: it waits for the gate's
-// Hello on channel, takes the pid and the invocation from it, and has PID 1 and
-// the kernel confirm that the process behind the Hello's pidfd is the unit's
-// gate, placed under target with the limits in spec. It sends nothing to the
-// gate. ctx must have a deadline: it bounds the wait for the Hello and the one
-// connection to systemd that serves every unit check. The returned spec has pid
-// and invocation filled in; any failure leaves the generation uncommitted.
+// Hello on channel, takes the pid, the invocation and the sender's uid and gid
+// from it, and has PID 1 and the kernel confirm that the process behind the
+// Hello's pidfd is the unit's gate, run as the unit's dynamic user and
+// confined, placed under target with the limits in spec. It sends nothing to
+// the gate. ctx must have a deadline: it bounds the wait for the Hello and the
+// one connection to systemd that serves every unit check. The returned spec has
+// pid, invocation, uid and gid filled in once a Hello was taken, also where a
+// later check fails; any failure leaves the generation uncommitted.
 func placeDedicatedGate(ctx context.Context, channel *net.UnixConn, mount, netns *os.File, target podcgroup.Target, spec dedicatedGateSpec) (_ systemdGateHello, _ dedicatedGateSpec, _ *verifiedDedicatedGate, err error) {
 	var noHello systemdGateHello
 	if !hasDeadline(ctx) || channel == nil || mount == nil || netns == nil || !validDedicatedGateSpec(spec, target) {
@@ -431,11 +474,12 @@ func placeDedicatedGate(ctx context.Context, channel *net.UnixConn, mount, netns
 	if err = ctx.Err(); err != nil {
 		return noHello, spec, nil, err
 	}
-	hello, pidfd, err := receiveSystemdGateHello(ctx, channel, spec.uid)
+	hello, sender, pidfd, err := receiveSystemdGateHello(ctx, channel)
 	if err != nil {
 		return noHello, spec, nil, err
 	}
 	spec.pid, spec.invocation = hello.PID, hello.Invocation
+	spec.uid, spec.gid = sender.Uid, sender.Gid
 	result := &verifiedDedicatedGate{pidfd: os.NewFile(uintptr(pidfd), "gate-pidfd")}
 	success := false
 	defer func() {
@@ -443,6 +487,10 @@ func placeDedicatedGate(ctx context.Context, channel *net.UnixConn, mount, netns
 			result.Close()
 		}
 	}()
+	// Not root and no fixed account: a UID and GID of systemd's dynamic range.
+	if !IsDynamicID(int(spec.uid)) || !IsDynamicID(int(spec.gid)) {
+		return noHello, spec, nil, ErrIdentityMismatch
+	}
 	var fs unix.Statfs_t
 	if err = unix.Fstatfs(int(mount.Fd()), &fs); err != nil {
 		return noHello, spec, nil, err
@@ -450,7 +498,7 @@ func placeDedicatedGate(ctx context.Context, channel *net.UnixConn, mount, netns
 	if fs.Type != unix.CGROUP2_SUPER_MAGIC {
 		return noHello, spec, nil, ErrIdentityMismatch
 	}
-	result.parent, err = openDedicatedDirectory(mount, strings.TrimPrefix(target.Path, "/"))
+	result.parent, err = openCgroupDirectoryBeneath(mount, strings.TrimPrefix(target.Path, "/"))
 	if err != nil {
 		return noHello, spec, nil, err
 	}
@@ -461,7 +509,7 @@ func placeDedicatedGate(ctx context.Context, channel *net.UnixConn, mount, netns
 	if !sameCGIdentity(parentID, target.Identity) {
 		return noHello, spec, nil, ErrIdentityMismatch
 	}
-	result.leaf, err = openDedicatedDirectory(result.parent, spec.unit)
+	result.leaf, err = openCgroupDirectoryBeneath(result.parent, spec.unit)
 	if err != nil {
 		return noHello, spec, nil, err
 	}

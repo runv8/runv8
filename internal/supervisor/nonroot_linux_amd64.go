@@ -15,12 +15,16 @@ func validHostIdentity(c *HostIdentity) bool {
 	if c.UID <= 0 || c.GID <= 0 || uint64(c.UID) >= 1<<32-1 || uint64(c.GID) >= 1<<32-1 {
 		return false
 	}
-	for _, p := range []string{c.ControlSocket, c.InvokeSocket} {
+	return validHostSockets(HostSockets{Control: c.ControlSocket, Invoke: c.InvokeSocket})
+}
+
+func validHostSockets(s HostSockets) bool {
+	for _, p := range []string{s.Control, s.Invoke} {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.IndexByte(p, 0) >= 0 || filepath.Base(p) == "." {
 			return false
 		}
 	}
-	return c.ControlSocket != c.InvokeSocket && filepath.Dir(c.ControlSocket) == filepath.Dir(c.InvokeSocket)
+	return s.Control != s.Invoke && filepath.Dir(s.Control) == filepath.Dir(s.Invoke)
 }
 
 // Called only by the committed gate on a locked OS thread. The directory and
@@ -31,7 +35,7 @@ func prepareNonrootHost(c *HostIdentity) error {
 	}
 	// The same bind as a dedicated Host's (bindHostListeners): both paths hand
 	// the Host two listening sockets made here, as root, in its private directory.
-	listeners, err := bindHostListeners(c)
+	listeners, err := bindHostListeners(HostSockets{Control: c.ControlSocket, Invoke: c.InvokeSocket})
 	if err != nil {
 		return err
 	}

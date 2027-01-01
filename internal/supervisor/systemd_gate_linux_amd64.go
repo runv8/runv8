@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -315,7 +316,13 @@ func runSystemdExecGate() int {
 		return 126
 	}
 	cfg.Args = args
-	return execGateConfig(cfg)
+	// The unit's user may be kept out of the Host's directory, which the
+	// READY writer alone can tell the Manager.
+	if err := syscall.Chdir(cfg.WorkingDir); err != nil {
+		reportGateFailure(gateChdirFailed, err)
+		return 126
+	}
+	return execGateTarget(cfg)
 }
 
 // configureSystemdGatePeer must run before systemd can send HELLO.
@@ -337,19 +344,21 @@ func configureSystemdGatePeer(channel int) error {
 // receiveSystemdGateHello uses per-message credentials rather than the
 // socketpair creator's SO_PEERCRED to identify the process that sent HELLO. The
 // pid and the invocation come from the Hello itself: the pid is the kernel's
-// record of the sender and must match the Hello and its pidfd, the uid must be
-// expectedUID, and the caller then asks PID 1 about the same pidfd.
-func receiveSystemdGateHello(ctx context.Context, channel *net.UnixConn, expectedUID uint32) (systemdGateHello, int, error) {
+// record of the sender and must match the Hello and its pidfd. The uid and gid
+// returned are the kernel's record of the sender too, which the caller judges
+// and asks PID 1 about, with the same pidfd.
+func receiveSystemdGateHello(ctx context.Context, channel *net.UnixConn) (systemdGateHello, unix.Ucred, int, error) {
 	var zero systemdGateHello
-	if ctx == nil || channel == nil || expectedUID == 0 {
-		return zero, -1, errors.New("invalid gate identity")
+	var none unix.Ucred
+	if ctx == nil || channel == nil {
+		return zero, none, -1, errors.New("invalid gate identity")
 	}
 	if err := ctx.Err(); err != nil {
-		return zero, -1, err
+		return zero, none, -1, err
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := channel.SetReadDeadline(deadline); err != nil {
-			return zero, -1, err
+			return zero, none, -1, err
 		}
 	}
 	done := make(chan struct{})
@@ -365,7 +374,7 @@ func receiveSystemdGateHello(ctx context.Context, channel *net.UnixConn, expecte
 	n, oobn, flags, _, readErr := channel.ReadMsgUnix(data, control)
 	messages, err := unix.ParseSocketControlMessage(control[:oobn])
 	if err != nil {
-		return zero, -1, err
+		return zero, none, -1, err
 	}
 	unexpected := false
 	var rights []int
@@ -379,13 +388,13 @@ func receiveSystemdGateHello(ctx context.Context, channel *net.UnixConn, expecte
 		if message.Header.Level == unix.SOL_SOCKET && message.Header.Type == unix.SCM_RIGHTS {
 			fds, err := unix.ParseUnixRights(&message)
 			if err != nil {
-				return zero, -1, err
+				return zero, none, -1, err
 			}
 			rights = append(rights, fds...)
 		}
 	}
 	if readErr != nil {
-		return zero, -1, readErr
+		return zero, none, -1, readErr
 	}
 	var creds *unix.Ucred
 	for _, message := range messages {
@@ -397,7 +406,7 @@ func receiveSystemdGateHello(ctx context.Context, channel *net.UnixConn, expecte
 			}
 			creds, err = unix.ParseUnixCredentials(&message)
 			if err != nil {
-				return zero, -1, err
+				return zero, none, -1, err
 			}
 		case message.Header.Level == unix.SOL_SOCKET && message.Header.Type == unix.SCM_RIGHTS:
 			// Collected above and released on every failed return.
@@ -405,26 +414,26 @@ func receiveSystemdGateHello(ctx context.Context, channel *net.UnixConn, expecte
 			unexpected = true
 		}
 	}
-	if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 || n == 0 || unexpected || len(rights) != 1 || creds == nil || creds.Pid <= 0 || creds.Uid != expectedUID {
-		return zero, -1, errors.New("invalid gate hello credentials or descriptor")
+	if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 || n == 0 || unexpected || len(rights) != 1 || creds == nil || creds.Pid <= 0 {
+		return zero, none, -1, errors.New("invalid gate hello credentials or descriptor")
 	}
 	var hello systemdGateHello
 	if err := decodeSystemdPacket(data[:n], &hello); err != nil {
-		return zero, -1, err
+		return zero, none, -1, err
 	}
 	if hello.PID != int(creds.Pid) || !validInvocation(hello.Invocation) {
-		return zero, -1, errors.New("gate hello identity mismatch")
+		return zero, none, -1, errors.New("gate hello identity mismatch")
 	}
 	info, err := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", rights[0]))
 	if err != nil || !strings.Contains(string(info), fmt.Sprintf("Pid:\t%d\n", hello.PID)) {
-		return zero, -1, errors.New("gate pidfd does not match hello")
+		return zero, none, -1, errors.New("gate pidfd does not match hello")
 	}
 	if err := unix.PidfdSendSignal(rights[0], 0, nil, 0); err != nil {
-		return zero, -1, err
+		return zero, none, -1, err
 	}
 	pidfd := rights[0]
 	rights = nil
-	return hello, pidfd, nil
+	return hello, *creds, pidfd, nil
 }
 
 // sendSystemdGateCommit transfers the ready writer directly to the gate.

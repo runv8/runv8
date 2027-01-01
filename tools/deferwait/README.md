@@ -26,7 +26,7 @@ is all.
   such as `var _` or `init`, gets `@2`, `@3` for its order in the file),
   the defer as `go/printer` writes it, quoted (so a space inside a string
   literal counts), and an optional note, separated by tabs. Equal defers of one
-  declaration are told apart by their order (`#2`, `#3` after the declaration).
+  declaration are told apart by their order (`[2]`, `[3]` after the declaration).
   A line has no line number, so it does not change when the code around it
   moves.
 - `go run ./tools/deferwait cmd internal` (the gate) fails when a defer of the

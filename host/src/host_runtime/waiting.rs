@@ -21,17 +21,13 @@ use crate::diag_log::CompletedInvoke;
 use crate::log_queue::LogQueue;
 use crate::net;
 use crate::reason;
-use crate::worker::{OPERATION_LIMIT, TurnInput, Turned, Worker};
-use crate::workers::{Answer, Output, Own, Ran};
+use crate::times;
+use crate::worker::{TurnInput, Turned, Worker};
+use crate::workers::{Answer, NextTimer, Output, Own, Ran};
 use runv8_host::wire::TerminationMode;
 use runv8_host::{EngineError, TaskKey};
 
-/// How long a call may take from its entry to its answer.
-const WAIT_LIMIT: Duration = Duration::from_secs(30);
-const WAIT_EXCEEDED: &str = "it did not answer within 30 s";
 const NO_ROOM: &str = "the answers its Host has not sent yet leave no room for it";
-/// A turn is not started with less than this of its call's running time left.
-const MIN_TURN: Duration = Duration::from_millis(1);
 
 /// What a worker shares with the Host.
 pub(super) struct WorkerShared {
@@ -55,13 +51,24 @@ struct Waiting {
     entered: Instant,
     /// The running time of the turns it owns.
     used: Duration,
-    /// When its earliest timer is due.
-    next: Option<Instant>,
+    next: Option<NextTimer>,
+    body_ready: Option<Instant>,
 }
 
 /// When a call that entered at `entered` has waited too long.
 pub(super) fn answer_by(entered: Instant) -> Instant {
-    entered + WAIT_LIMIT
+    entered + times::get().wait_time
+}
+
+/// Why such a call failed, with the time it had: in seconds where it is whole ones.
+fn wait_exceeded() -> String {
+    let wait = times::get().wait_time;
+    let (count, unit) = if wait.subsec_millis() == 0 {
+        (u128::from(wait.as_secs()), "s")
+    } else {
+        (wait.as_millis(), "ms")
+    };
+    format!("it did not answer within {count} {unit}")
 }
 
 impl Waiting {
@@ -121,35 +128,103 @@ fn terminating() -> HostError {
 
 /// A worker's waiting calls, by task. Empty, it has allocated nothing.
 #[derive(Default)]
-pub(super) struct WaitingCalls(HashMap<TaskKey, Vec<Waiting>>);
+pub(super) struct WaitingCalls(HashMap<TaskKey, TaskWaiting>);
+
+#[derive(Default)]
+struct TaskWaiting {
+    calls: Vec<Waiting>,
+    /// The boundary of an abort timer's ties once a timer at that time has entered.
+    abort_tie: Option<Instant>,
+}
+
+struct DueTimer {
+    key: TaskKey,
+    number: u64,
+    at: Instant,
+    abort_tie: Option<Instant>,
+}
 
 impl WaitingCalls {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// The next time a timer is due or a call has waited too long.
+    /// The next timer, response body turn, or waiting deadline.
     pub(super) fn until(&self) -> Option<Instant> {
         self.0
             .values()
-            .flatten()
+            .flat_map(|task| &task.calls)
             .map(|call| {
                 call.next
-                    .map_or(call.deadline(), |next| next.min(call.deadline()))
+                    .map(|next| next.at)
+                    .into_iter()
+                    .chain(call.body_ready)
+                    .fold(call.deadline(), Instant::min)
             })
             .min()
     }
 
-    fn earliest_due(&self, now: Instant) -> Option<(TaskKey, u64)> {
+    fn abort_boundary(&self, key: &TaskKey) -> Option<Instant> {
+        let task = self.0.get(key)?;
+        task.calls
+            .iter()
+            .filter_map(|call| call.next?.abort)
+            .chain(task.abort_tie)
+            .min()
+    }
+
+    fn retain_abort_tie(&mut self, key: &TaskKey, started: Option<Instant>) {
+        if let Some(task) = self.0.get_mut(key) {
+            task.abort_tie = started.or(task.abort_tie).filter(|at| {
+                task.calls
+                    .iter()
+                    .any(|call| call.next.is_some_and(|next| next.at == *at))
+            });
+        }
+    }
+
+    fn earliest_due(&self, now: Instant) -> Option<DueTimer> {
+        let (due, key, number) = self
+            .0
+            .iter()
+            .flat_map(|(key, task)| task.calls.iter().map(move |call| (key, call)))
+            .filter_map(|(key, call)| {
+                let at = call.next?.at;
+                (at <= now).then_some((at, key, call.number))
+            })
+            .min_by_key(|(at, _, number)| (*at, *number))?;
+        // Across isolates keep the usual choice of owner. Timers tied with an abort timeout
+        // in that isolate follow their registration order across calls.
+        let abort_tie = self.abort_boundary(key).filter(|at| *at == due);
+        let number = if abort_tie.is_some() {
+            self.0
+                .get(key)?
+                .calls
+                .iter()
+                .filter_map(|call| {
+                    let next = call.next?;
+                    (next.at == due).then_some((next.order, call.number))
+                })
+                .min()?
+                .1
+        } else {
+            number
+        };
+        Some(DueTimer {
+            key: key.clone(),
+            number,
+            at: due,
+            abort_tie,
+        })
+    }
+
+    fn earliest_body(&self) -> Option<(Instant, TaskKey, u64)> {
         self.0
             .iter()
-            .flat_map(|(key, calls)| calls.iter().map(move |call| (key, call)))
-            .filter_map(|(key, call)| {
-                let next = call.next.filter(|next| *next <= now)?;
-                Some((next, key, call.number))
-            })
-            .min_by_key(|(next, _, number)| (*next, *number))
-            .map(|(_, key, number)| (key.clone(), number))
+            .flat_map(|(key, task)| task.calls.iter().map(move |call| (key, call)))
+            .filter_map(|(key, call)| Some((call.body_ready?, key, call.number)))
+            .min_by_key(|(at, _, number)| (*at, *number))
+            .map(|(at, key, number)| (at, key.clone(), number))
     }
 
     fn contains(&self, key: &TaskKey) -> bool {
@@ -159,21 +234,22 @@ impl WaitingCalls {
     fn get_mut(&mut self, key: &TaskKey, number: u64) -> Option<&mut Waiting> {
         self.0
             .get_mut(key)?
+            .calls
             .iter_mut()
             .find(|call| call.number == number)
     }
 
     fn push(&mut self, key: &TaskKey, call: Waiting) {
-        self.0.entry(key.clone()).or_default().push(call);
+        self.0.entry(key.clone()).or_default().calls.push(call);
     }
 
     /// Takes the calls of a task that `leaves` picks.
     fn take(&mut self, key: &TaskKey, leaves: impl Fn(&Waiting) -> bool) -> Vec<Waiting> {
-        let Some(calls) = self.0.get_mut(key) else {
+        let Some(task) = self.0.get_mut(key) else {
             return Vec::new();
         };
-        let taken = calls.extract_if(.., |call| leaves(call)).collect();
-        if calls.is_empty() {
+        let taken = task.calls.extract_if(.., |call| leaves(call)).collect();
+        if task.calls.is_empty() {
             self.0.remove(key);
         }
         taken
@@ -183,7 +259,7 @@ impl WaitingCalls {
     pub(super) fn end_task(&mut self, worker: &Worker, key: &TaskKey) {
         // A call's requests end before the call is answered.
         worker.end_fetches(key);
-        for call in self.0.remove(key).unwrap_or_default() {
+        for call in self.0.remove(key).unwrap_or_default().calls {
             call.work.gate.record_completed(
                 key,
                 CompletedInvoke::Exception,
@@ -202,7 +278,10 @@ pub(super) enum TurnOf {
         entered: Instant,
     },
     /// A timer, or the results of requests, of the waiting call of this number.
-    Later(u64),
+    Later {
+        number: u64,
+        abort_tie: Option<Instant>,
+    },
 }
 
 /// Ends a turn that was entered.
@@ -228,13 +307,13 @@ pub(super) fn end_turn(
     };
 
     let mut call = None;
-    let (gate, invoke_sequence, timer) = match turn {
+    let (gate, invoke_sequence, timer, abort_tie) = match turn {
         TurnOf::Call { work, entered } => {
-            let owner = (Arc::clone(&work.gate), work.invoke_sequence, None);
+            let owner = (Arc::clone(&work.gate), work.invoke_sequence, None, None);
             call = Some((work, entered));
             owner
         }
-        TurnOf::Later(number) => {
+        TurnOf::Later { number, abort_tie } => {
             let Some(owner) = waiting.get_mut(key, number) else {
                 return;
             };
@@ -243,6 +322,7 @@ pub(super) fn end_turn(
                 Arc::clone(&owner.work.gate),
                 owner.work.invoke_sequence,
                 Some(number),
+                abort_tie,
             )
         }
     };
@@ -282,6 +362,7 @@ pub(super) fn end_turn(
                             entered,
                             used,
                             next: None,
+                            body_ready: None,
                         },
                     );
                 }
@@ -319,15 +400,17 @@ pub(super) fn end_turn(
                     answered.push((call, settled.answer));
                 }
             }
-            for (number, next) in ran.waiting {
-                if let Some(call) = waiting.get_mut(key, number) {
-                    call.next = next;
+            for work in ran.waiting {
+                if let Some(call) = waiting.get_mut(key, work.number) {
+                    call.next = work.next;
+                    call.body_ready = work.body_ready;
                 }
             }
             for call in waiting.take(key, |call| killed || call.overdue(now)) {
                 let why = call.unanswered(killed, now);
                 unanswered.push((call, why));
             }
+            waiting.retain_abort_tie(key, abort_tie);
         }
         if let Some(entry) = entry {
             let mut queue = shared
@@ -442,6 +525,11 @@ fn reply_of(worker: &mut Worker, key: &TaskKey, answer: Answer) -> (CompletedInv
                 message: "host worker returned invalid JSON bytes",
             })),
         },
+        Output::HeldBytes {
+            metadata,
+            body,
+            held,
+        } => WorkerReply::output_bytes(metadata, body, held),
         Output::Failed(error) => WorkerReply::plain(Err(host_error_from_engine(error))),
         Output::NoRoom => {
             worker.log_failure(key, reason::started("the answer was dropped", NO_ROOM));
@@ -467,7 +555,7 @@ fn end_unanswered(
         call.work.gate.let_go_for_leaving();
     }
     if why == Unanswered::TooLong {
-        worker.log_failure(key, reason::started("fetch failed", WAIT_EXCEEDED));
+        worker.log_failure(key, reason::started("fetch failed", &wait_exceeded()));
     }
     call.work
         .gate
@@ -481,7 +569,7 @@ pub(super) fn end_overdue(shared: &WorkerShared, worker: &mut Worker, waiting: &
     let overdue: Vec<TaskKey> = waiting
         .0
         .iter()
-        .filter(|(_, calls)| calls.iter().any(|call| call.overdue(now)))
+        .filter(|(_, task)| task.calls.iter().any(|call| call.overdue(now)))
         .map(|(key, _)| key.clone())
         .collect();
     for key in overdue {
@@ -491,6 +579,7 @@ pub(super) fn end_overdue(shared: &WorkerShared, worker: &mut Worker, waiting: &
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let calls = waiting.take(&key, |call| call.overdue(now));
+            waiting.retain_abort_tie(&key, None);
             let entry = lifecycle.tasks.get_mut(&key).filter(|entry| {
                 calls.iter().any(|call| {
                     entry
@@ -532,31 +621,45 @@ pub(super) fn end_overdue(shared: &WorkerShared, worker: &mut Worker, waiting: &
     }
 }
 
-/// Runs, as a turn of its call, what is due first: the earliest timer, or what came for the
-/// requests of a call. False: nothing was due.
+/// Runs the earliest due work as a turn of its call. False when there is nothing to run.
 pub(super) fn run_due_turn(
     shared: &WorkerShared,
     worker: &mut Worker,
     waiting: &mut WaitingCalls,
 ) -> bool {
-    let timer = waiting.earliest_due(Instant::now());
-    let arrived = net::oldest(shared.worker_id).filter(|at| {
-        timer.as_ref().is_none_or(|(key, number)| {
-            waiting
-                .get_mut(key, *number)
-                .and_then(|call| call.next)
-                .is_none_or(|due| *at <= due)
-        })
+    let (now, arrival) = net::oldest(shared.worker_id);
+    let timer = waiting.earliest_due(now);
+    let arrived = arrival.and_then(|arrival| {
+        let cutoff = waiting.abort_boundary(&arrival.key);
+        (cutoff.is_none_or(|at| arrival.at < at)
+            && timer.as_ref().is_none_or(|timer| arrival.at <= timer.at))
+        .then_some((arrival, cutoff))
     });
+    let ready_body = waiting.earliest_body();
+    let ordinary_at = arrived
+        .as_ref()
+        .map(|(arrival, _)| arrival.at)
+        .or_else(|| timer.as_ref().map(|timer| timer.at));
+    let run_body = ready_body
+        .as_ref()
+        .is_some_and(|(at, _, _)| ordinary_at.is_none_or(|ordinary| *at < ordinary));
+    let after_body = ready_body
+        .as_ref()
+        .and_then(|(at, _, _)| at.checked_add(Duration::from_nanos(1)));
     let mut events = Vec::new();
-    let (key, number) = if arrived.is_some() {
-        events = net::take_call(shared.worker_id);
-        let Some(first) = events.first() else {
-            return false;
-        };
-        (first.key.clone(), first.call)
+    let (key, number, abort_tie) = if let Some((_, key, number)) = ready_body.filter(|_| run_body) {
+        (key, number, None)
+    } else if let Some((arrival, cutoff)) = arrived {
+        // The inbox uses an exclusive boundary. Include arrivals tied with the ready
+        // body, but stop before a later arrival. Instant has nanosecond resolution.
+        let cutoff = cutoff.into_iter().chain(after_body).min();
+        events = net::take_call(shared.worker_id, &arrival, cutoff);
+        if events.is_empty() {
+            return true;
+        }
+        (arrival.key, arrival.call, None)
     } else if let Some(timer) = timer {
-        timer
+        (timer.key, timer.number, timer.abort_tie)
     } else {
         return false;
     };
@@ -564,7 +667,10 @@ pub(super) fn run_due_turn(
     let Some(call) = waiting.get_mut(&key, number) else {
         return true;
     };
-    let left = OPERATION_LIMIT.saturating_sub(call.used);
+    if run_body {
+        call.body_ready = None;
+    }
+    let left = times::get().run_time.saturating_sub(call.used);
     let gate = Arc::new(ExecutionStartGate::new());
     // Entry is decided as a call's first one is: under the lifecycle lock, so that a kill is
     // seen here or finds the turn's gate.
@@ -589,16 +695,18 @@ pub(super) fn run_due_turn(
         let Some(entry) = entry.filter(|_| !has_receipt) else {
             // The task is on its way out, and takes the call with it.
             call.next = None;
+            call.body_ready = None;
+            waiting.retain_abort_tie(&key, None);
             return true;
         };
-        // A caller the Host accepted does not leave between this look and the entry.
+        // Keep a caller the Host accepted from leaving between this look and the entry.
         let _stays = call.work.wake.as_ref().and_then(CallerWake::stays);
-        // Here and nowhere earlier: a call that has only to be answered runs nothing more,
-        // and the worker answers it in its next round.
+        // A call that only has to be answered runs nothing more. The positive-budget entry
+        // checks again at the instant the execution is registered.
         if call.overdue(Instant::now()) {
             return true;
         }
-        if left < MIN_TURN {
+        if left.is_zero() {
             entry.invoke_running = true;
             None
         } else {
@@ -608,6 +716,7 @@ pub(super) fn run_due_turn(
                 call.work.invoke_sequence,
                 &gate,
                 &call.work.gate,
+                |now| !call.overdue(now),
             ) {
                 Ok(Some(prepared)) => {
                     entry.invoke_running = true;
@@ -615,23 +724,26 @@ pub(super) fn run_due_turn(
                     let unsent = Arc::clone(&entry.unsent_bytes);
                     Some((prepared, TaskRoom::new(&shared.answer_room, unsent)))
                 }
-                // Nothing ran: the timer stays due, and what came waits.
-                Ok(None) => {
-                    net::put_back(shared.worker_id, events);
-                    return true;
-                }
+                // The caller is done waiting. The worker answers it in the next round.
+                Ok(None) => return true,
                 Err(_) => {
                     call.next = None;
+                    call.body_ready = None;
+                    drop(_stays);
+                    waiting.retain_abort_tie(&key, None);
                     return true;
                 }
             }
         }
     };
-    let input = if events.is_empty() {
+    let input = if run_body {
+        TurnInput::ResponseBody(number)
+    } else if events.is_empty() {
         TurnInput::Timer(number)
     } else {
         TurnInput::Responses(number, &mut events)
     };
+    let abort_tie = abort_tie.filter(|_| prepared.is_some());
     let turned = match prepared {
         Some((prepared, answers)) => worker.run_turn(&key, input, prepared, &answers),
         // Nothing left of its running time: the task ends as for a turn past its deadline.
@@ -648,6 +760,13 @@ pub(super) fn run_due_turn(
     // What came is the isolate's now, in its heap or, for the bytes of a body, in an ArrayBuffer
     // of its own: what `fetch()` held of the room is given back.
     drop(events);
-    end_turn(shared, worker, waiting, &key, TurnOf::Later(number), turned);
+    end_turn(
+        shared,
+        worker,
+        waiting,
+        &key,
+        TurnOf::Later { number, abort_tie },
+        turned,
+    );
     true
 }

@@ -13,9 +13,52 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
-use runv8_host::TaskKey;
+use runv8_host::{TaskKey, wire::MAX_JSON_BYTES};
+
+static PAGE_BYTES: LazyLock<Option<usize>> = LazyLock::new(|| {
+    usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .ok()
+        .filter(|&size| size != 0)
+});
+
+pub(crate) enum OutputReserve {
+    TooLarge,
+    NoRoom,
+    Allocation,
+}
+
+/// Reserves room before growing an answer buffer. Spare capacity is charged until freed.
+pub(crate) fn reserve_output(
+    output: &mut Vec<u8>,
+    held: &Hold,
+    length: usize,
+) -> Result<(), OutputReserve> {
+    if length > MAX_JSON_BYTES {
+        return Err(OutputReserve::TooLarge);
+    }
+    if length <= output.capacity() {
+        return Ok(());
+    }
+    let preferred = PAGE_BYTES
+        .and_then(|page| length.div_ceil(page).checked_mul(page))
+        .unwrap_or(length)
+        .min(MAX_JSON_BYTES);
+    let spare = output.capacity();
+    let capacity = if preferred != length && held.fit(preferred - spare) {
+        preferred
+    } else if held.add(length - spare) {
+        length
+    } else {
+        return Err(OutputReserve::NoRoom);
+    };
+    if output.try_reserve_exact(capacity - output.len()).is_err() {
+        held.release(capacity - spare);
+        return Err(OutputReserve::Allocation);
+    }
+    Ok(())
+}
 
 /// Gives back one thing that the task counted keeps only in case it is wanted again. False when
 /// it keeps none.
@@ -100,6 +143,21 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
+    /// Gives back storage its holder has just freed.
+    pub(crate) fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut held = self
+            .room
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        *held -= bytes;
+        self.task.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
     /// Holds `bytes` more. False, and nothing more held, when the task would
     /// then hold more than is now free, with nothing spare left to give back.
     pub(crate) fn add(&self, bytes: usize) -> bool {

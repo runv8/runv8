@@ -250,7 +250,9 @@ func bootstrapLaunchWithin(ctx context.Context, timeout time.Duration, route lau
 	}
 	response, err := call()
 	if placementEnabled && wait.Err() == nil && err != nil {
-		if direct && (deleteDeadErrorCode(err) == api.CodeUnavailable || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)) {
+		if direct && (deleteDeadErrorCode(err) == api.CodeUnavailable ||
+			errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) ||
+			(!sent && errors.Is(err, errBootstrapSocketChanged))) {
 			direct = false
 			response, err = callAfter(err)
 			if err == nil && !response.Placed {
@@ -406,6 +408,8 @@ func bootstrapRefusal(err error) *LaunchError {
 	return refused
 }
 
+var errBootstrapSocketChanged = errors.New("socket identity changed")
+
 func verifyBootstrapSocket(path string, expected socketIdentity) error {
 	if expected.inode == 0 {
 		return errors.New("socket identity is missing")
@@ -415,7 +419,7 @@ func verifyBootstrapSocket(path string, expected socketIdentity) error {
 		return err
 	}
 	if actual != expected {
-		return errors.New("socket identity changed")
+		return errBootstrapSocketChanged
 	}
 	return nil
 }
@@ -536,6 +540,11 @@ type TaskServiceConfig struct {
 	// FIFOs and of rootfs sources, besides RuntimeDir.
 	StdioRoots  []string
 	RootfsRoots []string
+	// KubeletRoot is where the kubelet keeps the Pods' volumes, which the
+	// bindings of an app are checked against.
+	KubeletRoot string
+	// BindingLimits applies to app Create requests.
+	BindingLimits bundle.BindingLimits
 }
 
 // StartTaskService runs one sandbox's TaskService and returns its handle once

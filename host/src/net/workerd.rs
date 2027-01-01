@@ -39,7 +39,7 @@ use hyper::http::response::Parts;
 
 use super::pool::{Connection, Request};
 use super::tokio::{MAX_HEAD, Refused, send_failure};
-use super::{FAILED_NO_ROOM, lock};
+use super::{FAILED_NO_ROOM, Owner, lock};
 use crate::host_runtime::room::Hold;
 
 /// The most one read gives, which bounds what `hyper` reserves for its reads to twice as much.
@@ -225,10 +225,12 @@ pub(super) async fn send(
     kept: Option<Connection>,
     dial: impl Future<Output = Result<Connection, &'static str>>,
     mut request: Request,
+    owner: &Owner,
 ) -> Result<(Connection, hyper::Response<Incoming>), &'static str> {
     if let Some(mut connection) = kept {
         let (parts, body) = request.into_parts();
         let replay = replayable(&parts, &body).then(|| parts.clone());
+        owner.check_fetch()?;
         let mut failed = match connection
             .send(hyper::Request::from_parts(parts, body))
             .await
@@ -247,7 +249,9 @@ pub(super) async fn send(
             },
         };
     }
+    owner.check_fetch()?;
     let mut connection = dial.await?;
+    owner.check_fetch()?;
     match connection.send(request).await {
         Ok(response) => Ok((connection, response)),
         Err(failed) => Err(send_failure(failed.error())),

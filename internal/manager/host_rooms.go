@@ -35,6 +35,12 @@ const (
 // grows it needs twice what it holds before the body, and twice the body.
 func leastFetchBytes(responseBody uint64) uint64 { return 2 * (fetchHeadBytes + responseBody) }
 
+// MaxBindingReadBytes is the largest binding read weight that can fit by itself
+// in the fetch room of either a shared Host or the smallest dedicated Host.
+func MaxBindingReadBytes(responseBody uint64) uint64 {
+	return leastFetchBytes(min(responseBody, MaxFetchResponseBody)) / 2
+}
+
 // hostRooms is the sizes of a Host's four rooms, in bytes: the input of the
 // calls, the answers, the connections that wait and fetch(). The first two are
 // the same for every Host: a task is refused what would make it hold more of a

@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/runv8/runv8/internal/api"
+	"github.com/runv8/runv8/internal/fsguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -36,7 +37,8 @@ func (s *Service) bindGatewayTaskSocket(ctx context.Context, address string) (*n
 		if err := unix.Fchmod(fd, 0600); err != nil {
 			return err
 		}
-		bindPath := fmt.Sprintf("/proc/self/fd/%d/task.sock", directory)
+		const procFDDir = "/proc/self/fd"
+		bindPath := fmt.Sprintf(procFDDir+"/%d/task.sock", directory)
 		if err := unix.Bind(fd, &unix.SockaddrUnix{Name: bindPath}); err != nil {
 			return err
 		}
@@ -80,8 +82,14 @@ func (s *Service) bindGatewayTaskSocket(ctx context.Context, address string) (*n
 		if !sameGatewaySocket(firstStat, held) || !sameGatewaySocket(firstStat, named) {
 			return unix.ESTALE
 		}
+		// x/sys returns EOPNOTSUPP for AT_EMPTY_PATH when fchmodat2 is unavailable.
 		if err := unix.Fchmodat(pathFD, "", 0600, unix.AT_EMPTY_PATH); err != nil {
-			return err
+			if !errors.Is(err, unix.EOPNOTSUPP) {
+				return err
+			}
+			if err := fsguard.ChmodPinnedSocket(procFDDir, pathFD, held); err != nil {
+				return fmt.Errorf("secure bound task socket permissions: %w", err)
+			}
 		}
 		if err := unix.Fstat(pathFD, &held); err != nil {
 			return err

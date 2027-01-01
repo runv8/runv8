@@ -3,11 +3,12 @@
 package supervisor
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -71,11 +72,8 @@ func (s *Supervisor) observeChildKill(ctx context.Context, identity ProcessIdent
 	if child == nil || child.exitLog == nil {
 		return send()
 	}
-	if group != nil {
-		member, err := groupContainsPID(group, identity.PID)
-		if err == nil && !member {
-			return send()
-		}
+	if group != nil && !s.groupMightContainPID(ctx, group, identity.PID) {
+		return send()
 	}
 	l := child.exitLog
 	l.mu.Lock()
@@ -95,16 +93,45 @@ func (s *Supervisor) observeChildKill(ctx context.Context, identity ProcessIdent
 	return signalErr
 }
 
-func groupContainsPID(group *os.File, pid int) (bool, error) {
-	data, err := readAtFile(int(group.Fd()), "cgroup.procs", 1<<20)
-	if err != nil {
-		return false, err
-	}
-	want := strconv.Itoa(pid)
-	for _, member := range bytes.Fields(data) {
-		if string(member) == want {
-			return true, nil
+// A shared leaf normally has one leader. Once a second entry is seen,
+// compare the leader's current cgroup to the decoded group for the log.
+// Each observation uses one extra descriptor, and failures are inconclusive.
+func (s *Supervisor) groupMightContainPID(ctx context.Context, group *os.File, pid int) bool {
+	seenOther, multiple, found := false, false, false
+	err := walkCgroupIDs(ctx, int(group.Fd()), "cgroup.procs", func(id int) bool {
+		if id == pid {
+			found = true
+			return false
 		}
+		multiple = seenOther
+		seenOther = true
+		return !multiple
+	})
+	if err != nil || found {
+		return true
 	}
-	return false, nil
+	if !multiple {
+		return false
+	}
+	membership, err := readKernelControlAt(unix.AT_FDCWD, filepath.Join("/proc", strconv.Itoa(pid), "cgroup"), unix.PROC_SUPER_MAGIC)
+	if err != nil || ctx.Err() != nil {
+		return true
+	}
+	path, err := unifiedCgroupPath(membership)
+	if err != nil {
+		return true
+	}
+	relative := strings.TrimPrefix(path, "/")
+	if relative == "" {
+		relative = "."
+	}
+	current, err := openCgroupDirectoryBeneath(s.state.mount, relative)
+	if err != nil {
+		return true
+	}
+	var now, target unix.Stat_t
+	statErr := unix.Fstat(int(current.Fd()), &now)
+	closeErr := current.Close()
+	return statErr != nil || closeErr != nil || unix.Fstat(int(group.Fd()), &target) != nil ||
+		now.Dev == target.Dev && now.Ino == target.Ino
 }

@@ -3,7 +3,7 @@
 
     python3 tools/third-party-notices.py                       write THIRD_PARTY_NOTICES at the repository root
     python3 tools/third-party-notices.py --check               exit 1 if the file is not what this would write
-    python3 tools/third-party-notices.py --check-local         the same without the network: the component list, and the texts of Go and Rust
+    python3 tools/third-party-notices.py --check-local         check the component list and locally available texts without the network
     python3 tools/third-party-notices.py --check-archive FILE  compare the V8 table with the symbols of librusty_v8.a
 
 What is generated, and what is typed here:
@@ -14,7 +14,9 @@ What is generated, and what is typed here:
     library and its own third-party crates from the toolchain's COPYRIGHT-library.html.
   - Code that runv8's own sources take from another project is no module or crate: TAKEN below is
     a table written by hand, of the files that hold it and of what was changed, with the license
-    files taken from the upstream repository at the commit the code was taken from.
+    texts read from the vendored sources or fetched from the pinned upstream commit.
+  - The Unicode data for the Workers URL API is generated from the versioned Unicode data files
+    listed in tools/unicode-idna/manifest.json. The license text is in the same directory.
   - The prebuilt V8 archive (rusty_v8) is not a list the tools can read: UPSTREAM below is
     a table written by hand. It names what the archive links in, with the license files taken
     from the upstream repositories at the commits that rusty_v8 pins for its version (the
@@ -121,13 +123,15 @@ UPSTREAM = [
 ]
 
 WORKERD_SHA = "d414dccaea47e4ce00b4e9019739efab0c1120f6"
+SPHLIB_SHA = "15b6b8d8f3e4a43c58ba102d712fa6b8a3317035"
+SPHLIB_DIR = "host/vendor/sphlib/"
 
-# (name, commit, SPDX expression, repository, copyright line, [license file URLs],
+# (name, commit, SPDX expression, repository, [notes], [license URLs or local paths],
 # [(file here, file there, what it holds and what was changed)]). The name has no space: it is read
 # back from the "Used by" lines.
 TAKEN = [
     ("workerd", WORKERD_SHA, "Apache-2.0", "https://github.com/cloudflare/workerd",
-     "Copyright (c) 2017-2026 Cloudflare, Inc.",
+     ["Copyright (c) 2017-2026 Cloudflare, Inc."],
      [gh("cloudflare/workerd", WORKERD_SHA, "LICENSE")],
      [("host/src/net/workerd.rs", "src/rust/cxx/kj-hyper/client.rs",
        ["The transport of a connection of a pooled HTTP/1.1 client, the resending of a request and",
@@ -139,6 +143,20 @@ TAKEN = [
         "with the node's certificate authorities or those of webpki-roots; no platform verifier,",
         "client certificates, extra trust or server side; no session resumption; ring alone",
         "verifies signatures; HTTP/1.1 only."])]),
+    ("sphlib", SPHLIB_SHA, "MIT", "https://github.com/pornin/sphlib",
+     ["Copyright (c) 2007-2011  Projet RNRT SAPHIR",
+      "Changes and upstream checksums are recorded in host/vendor/sphlib/README.md."],
+     # Every vendored C file and header carries the same embedded notice.
+     [SPHLIB_DIR + "LICENSE", SPHLIB_DIR + "c/sph_types.h"],
+     [(SPHLIB_DIR + path, path, details) for path, details in [
+         ("c/sha1.c", ["SHA-1."]),
+         ("c/sha2.c", ["SHA-256 and SHA-224."]),
+         ("c/sha2big.c", ["SHA-384 and SHA-512."]),
+         ("c/md_helper.c", ["Shared digest update and finalization code."]),
+         ("c/sph_sha1.h", ["SHA-1 declarations."]),
+         ("c/sph_sha2.h", ["SHA-2 declarations."]),
+         ("c/sph_types.h", ["Shared types and utilities."]),
+     ]]),
 ]
 
 # What a V8 build can link in (some of it from the same repositories) and this archive does not:
@@ -347,8 +365,23 @@ def fetch(url, cache):
         return f.read().decode("utf-8", "replace")
 
 
-def license_files(urls, cache):
-    return {url.split("?")[0].rsplit("/", 1)[1]: fetch(url, cache) for url in urls}
+def license_files(sources, cache):
+    files = {}
+    for source in sources:
+        if source.startswith("https://"):
+            if cache is not None:
+                files[source.split("?")[0].rsplit("/", 1)[1]] = fetch(source, cache)
+            continue
+        with open(os.path.join(ROOT, source), encoding="utf-8") as f:
+            text = f.read()
+        if source.endswith(".h"):
+            match = re.search(r"^ \* [^\n]*\(LICENSE BEGIN\)[^\n]*\n(.*?)^ \* [^\n]*\(LICENSE END\)",
+                              text, re.M | re.S)
+            if not match:
+                die("cannot find the license notice in %s" % source)
+            text = "\n".join(line.removeprefix(" *").removeprefix(" ") for line in match[1].splitlines())
+        files[os.path.basename(source)] = text
+    return files
 
 
 def upstream_components(cache):
@@ -356,7 +389,34 @@ def upstream_components(cache):
 
 
 def taken_components(cache):
-    return [(name, sha[:12], spdx, license_files(urls, cache)) for name, sha, spdx, _, _, urls, _ in TAKEN]
+    return [(name, sha[:12], spdx, license_files(sources, cache))
+            for name, sha, spdx, _, _, sources, _ in TAKEN]
+
+
+def unicode_data_component():
+    with open(os.path.join(ROOT, "tools/unicode-idna/manifest.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    def read_verified(key):
+        entry = manifest[key]
+        with open(os.path.join(ROOT, entry["path"]), "rb") as f:
+            data = f.read()
+        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            die("%s differs from the SHA-256 in the Unicode data manifest" % entry["path"])
+        return data
+
+    read_verified("output")
+    license_text = read_verified("license").decode("utf-8")
+    return ("Unicode URL data", manifest["unicode_version"], "Unicode-3.0", {"LICENSE.txt": license_text})
+
+
+def unicode_data_section():
+    return (
+        "UNICODE DATA GENERATED INTO RUNV8'S OWN SOURCES\n\n"
+        "host/src/workers/web_api/url_idna_data.js contains data from the Unicode Character Database\n"
+        "and the IDNA Mapping Table for Unicode Technical Standard 46. The sources, version and\n"
+        "checksums are recorded in tools/unicode-idna/manifest.json. The Unicode license text is below."
+    )
 
 
 def taken_section():
@@ -364,11 +424,10 @@ def taken_section():
     out = [
         "CODE TAKEN INTO RUNV8'S OWN SOURCES",
         "",
-        "These files of runv8-host hold code of another project, changed for runv8. The header of each",
-        "lists the changes in full. The license texts are below.",
+        "These files of runv8-host contain code from other projects. The license texts are below.",
     ]
-    for name, sha, spdx, repository, copyright_line, _, files in TAKEN:
-        out += ["", "%s, %s, commit %s  [%s]" % (name, repository, sha, spdx), copyright_line]
+    for name, sha, spdx, repository, notes, _, files in TAKEN:
+        out += ["", "%s, %s, commit %s  [%s]" % (name, repository, sha, spdx), *notes]
         for here, there, what in files:
             if not os.path.isfile(os.path.join(ROOT, here)):
                 die("TAKEN names %s, which is not there: update the table in this script" % here)
@@ -405,7 +464,7 @@ def render(components):
         "",
     ]
     out += [component_line(c) for c in sorted(components, key=lambda c: (c[0], c[1]))]
-    out += ["", taken_section(), ""]
+    out += ["", taken_section(), "", unicode_data_section(), ""]
     for key in sorted(texts, key=lambda k: (sorted(users[k])[0][0], sorted(users[k])[0][2], k)):
         out += ["", RULE, "", "Used by:"]
         out += ["  %s %s (%s)" % u for u in sorted(users[key])]
@@ -431,19 +490,20 @@ def parse(text):
 
 def check_local(components):
     """The committed file against what the tree and the toolchain give now: the whole component list
-    (the rows of the two tables included), what is said of the taken code, and the license texts of
-    the Go modules and Rust crates."""
+    (the rows of the two tables included), what is said of the taken code and generated data, and
+    their locally available license texts."""
     with open(os.path.join(ROOT, "THIRD_PARTY_NOTICES")) as f:
         text = f.read()
     lines, blocks = parse(text)
-    # The rows of the tables too (name, version, license), but not their texts: those need the network.
+    # The upstream component list is checked here. Its license texts need the network.
     expected = {component_line(c) for c in components} | {component_line((n, v, s, None)) for n, v, s, _, _ in UPSTREAM}
-    expected |= {component_line((row[0], row[1][:12], row[2], None)) for row in TAKEN}
     actual = {line for line in lines if line.strip()}
     problems = ["listed but not in the tree or the tables now: " + l.strip() for l in sorted(actual - expected)]
     problems += ["in the tree or the tables but not listed: " + l.strip() for l in sorted(expected - actual)]
     if "\n\n" + taken_section() + "\n\n" not in text:
         problems.append("what is said of the code taken into runv8's own sources differs from the file")
+    if "\n\n" + unicode_data_section() + "\n\n" not in text:
+        problems.append("what is said of the generated Unicode data differs from the file")
     for name, version, _, files in components:
         for filename, text in files.items():
             if not any((name, version, filename) in users and body == normalize(text) for users, body in blocks):
@@ -477,17 +537,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--check", action="store_true", help="fail if THIRD_PARTY_NOTICES is out of date")
     parser.add_argument("--check-local", action="store_true",
-                        help="fail if its component list or its Go and Rust texts are out of date (no network)")
+                        help="fail if its component list or its locally available texts are out of date (no network)")
     parser.add_argument("--check-archive", metavar="FILE", help="compare the V8 table with the symbols of librusty_v8.a")
     parser.add_argument("--cache", default=os.path.expanduser("~/.cache/runv8-notices"))
     args = parser.parse_args()
     if args.check_archive:
         check_archive(args.check_archive)
         return
+    components = go_components() + rust_components() + [unicode_data_component()]
+    components += taken_components(None if args.check_local else args.cache)
     if args.check_local:
-        check_local(go_components() + rust_components())
+        check_local(components)
         return
-    components = go_components() + rust_components() + upstream_components(args.cache) + taken_components(args.cache)
+    components += upstream_components(args.cache)
     text = render(components)
     target = os.path.join(ROOT, "THIRD_PARTY_NOTICES")
     if args.check:

@@ -90,6 +90,15 @@ func (l *managerLog) open(ctx context.Context, options managerOptions) error {
 	return nil
 }
 
+// dedicatedIDsUnused says, once at a start, that the UID:GID of
+// --dedicated-host-user names no user.
+func (l *managerLog) dedicatedIDsUnused() {
+	r := diag.New(diag.LevelWarn, diag.EventManagerOptionValueUnused)
+	r.Op, r.Result, r.Reason, r.Scope, r.Next = "start", diag.ResultOK, "dynamic_user", diag.ScopeProcess, diag.NextOperator
+	r.Str(diag.FieldOption, "--dedicated-host-user")
+	l.writer.Emit(r)
+}
+
 func (l *managerLog) stopEnd() {
 	r := diag.New(diag.LevelInfo, diag.EventManagerStopEnd)
 	r.Op, r.Result = "stop", diag.ResultOK
@@ -164,6 +173,7 @@ var managerSentinels = []diag.Sentinel{
 	{Err: errNoLongerSupported, Class: diag.ClassUnsupported},
 	{Err: errRuntimeDirTooLong, Class: diag.ClassInvalidConfig},
 	{Err: errReservedName, Class: diag.ClassInvalidConfig},
+	{Err: errDynamicHostUser, Class: diag.ClassInvalidConfig},
 	{Err: errPlacementHostMemory, Class: diag.ClassUnsupported},
 	{Err: errInvalidPolicy, Class: diag.ClassInvalidConfig},
 	{Err: errInvalidConfigFile, Class: diag.ClassInvalidConfig},

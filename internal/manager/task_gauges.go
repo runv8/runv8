@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"github.com/runv8/runv8/internal/bundle"
 	"github.com/runv8/runv8/internal/hostproto"
 )
 
@@ -40,16 +41,18 @@ func (m *Manager) endFetchesLocked(task *taskRecord) {
 	}
 }
 
-// EgressTask tells, of a task that still runs, the sandbox it is of and its
-// bundle: what its requests of fetch() go through.
-func (m *Manager) EgressTask(key hostproto.TaskKey) (sandboxID, bundleDir string, ok bool) {
+// EgressTask tells what the requests of a task's calls go through: the sandbox
+// it is of, its bundle and its bindings (not to be changed). host is the Host
+// that asks: only of a task it runs, whose Start published and whose module may
+// make requests, and only until that module runs no more.
+func (m *Manager) EgressTask(host any, key hostproto.TaskKey) (sandboxID, bundleDir string, bindings *bundle.Bindings, ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	task := m.tasks[key]
-	if task == nil || fetchesOver(task) {
-		return "", "", false
+	if task == nil || any(task.backend) != host || !startPublished(task) || !task.fetches || fetchesOver(task) {
+		return "", "", nil, false
 	}
-	return task.SandboxID, task.BundleDir, true
+	return task.SandboxID, task.BundleDir, task.bindings, true
 }
 
 // fetchesOver reports whether a task's module runs no more: what its requests

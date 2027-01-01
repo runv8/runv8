@@ -1,6 +1,10 @@
 package api
 
-import "time"
+import (
+	"time"
+
+	"github.com/runv8/runv8/internal/bundle"
+)
 
 // Generation identifies one creation of a task by one owner session of one
 // runtime boot.
@@ -104,11 +108,13 @@ type CreateRequest struct {
 	BundleDigest   string            `json:"bundle_digest"`
 	CodeUTF8       string            `json:"code_utf8"`
 	Env            map[string]string `json:"env,omitempty"`
-	HeapBytes      uint64            `json:"heap_bytes"`
-	SharingGroup   string            `json:"sharing_group,omitempty"`
-	Stdout         string            `json:"stdout,omitempty"`
-	Stderr         string            `json:"stderr,omitempty"`
-	Terminal       bool              `json:"terminal"`
+	// Bindings are the volumes an app reads through env, nil when it has none.
+	Bindings     *bundle.Bindings `json:"bindings,omitempty"`
+	HeapBytes    uint64           `json:"heap_bytes"`
+	SharingGroup string           `json:"sharing_group,omitempty"`
+	Stdout       string           `json:"stdout,omitempty"`
+	Stderr       string           `json:"stderr,omitempty"`
+	Terminal     bool             `json:"terminal"`
 	// Bundle-backed adapter tasks require both fields. An inline module Create
 	// with no BundleDir retains the original runtime API representation.
 	BundleIdentity   *BundleIdentity `json:"bundle_identity,omitempty"`

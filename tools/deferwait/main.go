@@ -35,12 +35,12 @@ type entry struct {
 }
 
 // key is the three fields of a line of the list: the file, the declaration (with
-// "#n" for the n-th of equal defers, n > 1), and the defer as go/printer writes
+// "[n]" for the n-th of equal defers, n > 1), and the defer as go/printer writes
 // it, quoted so that it stands on one line and every space of it counts.
 func (e entry) key() string {
 	decl := e.decl
 	if e.nth > 1 {
-		decl += "#" + strconv.Itoa(e.nth)
+		decl += "[" + strconv.Itoa(e.nth) + "]"
 	}
 	return e.file + "\t" + decl + "\t" + strconv.Quote(e.text)
 }
@@ -185,7 +185,7 @@ func printed(fset *token.FileSet, n ast.Node) string {
 
 // notes reads the list: each line is the file, the declaration and the quoted
 // defer, then an optional note, separated by tabs. The lines of equal defers
-// carry "#n", so a line stands once.
+// carry "[n]", so a line stands once.
 func notes(list string) map[string]string {
 	out := map[string]string{}
 	for _, l := range strings.Split(list, "\n") {

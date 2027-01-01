@@ -232,17 +232,7 @@ func placementPreviousOwnerAbsent(record managerControlSocketRecord) error {
 		return err
 	}
 	defer unix.Close(pidFD)
-	fd, err := unix.Openat(pidFD, "stat", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	file := os.NewFile(uintptr(fd), "placement-owner-stat")
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, managerProcStatMaxBytes+1))
-	if err != nil {
-		return err
-	}
-	pid, ticks, err := parseManagerProcStat(data)
+	pid, ticks, err := readManagerProcStat(pidFD)
 	if err != nil {
 		return err
 	}

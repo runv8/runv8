@@ -12,12 +12,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const gatewayReadyPrefix = "gateway-ready-"
+
 func gatewayReadyName(instance string) (string, []byte, error) {
 	_, data, err := gatewayStopEvidenceName(instance, [16]byte{1})
 	if err != nil {
 		return "", nil, err
 	}
-	return "gateway-ready-" + instance, data[:16], nil
+	return gatewayReadyPrefix + instance, data[:16], nil
 }
 
 // LoadGatewayReady returns the last recorded running invocation. ENOENT means

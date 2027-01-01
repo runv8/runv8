@@ -17,9 +17,9 @@ import (
 // refusing, gone or late) is the answer ErrHostStatsUnavailable or
 // ErrStatsBudgetExceeded, and Stats itself raises no doubt about the Host. A
 // call the Host never answers is like any other control call it never
-// answers: the host connection fails AnswerGrace after the call was written,
-// and what a failed connection means for the Host is decided where it is for
-// every call. The budget here bounds only how long the caller waits.
+// answers: the host connection fails host.control_answer_timeout after the call
+// was written, and what a failed connection means for the Host is decided where
+// it is for every call. The budget here bounds only how long the caller waits.
 //
 // The answer by the task's and the Host's state (rows are tried in order):
 //

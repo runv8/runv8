@@ -3,6 +3,20 @@ package placement
 import (
 	"path/filepath"
 	"strings"
+
+	"github.com/runv8/runv8/internal/fsguard"
+)
+
+type removalRank int
+
+const (
+	removePin removalRank = iota
+	removeReservation
+	removeAssignment
+	removeLock
+	removeOther
+	removeGatewayReady
+	removeGatewayStop
 )
 
 // RemovalRank orders the names in an assignments directory for a removal of all
@@ -14,20 +28,49 @@ import (
 // The records of the Gateways go last, as a Delete yet to be answered needs them
 // to show that its owner's Gateway ended.
 func RemovalRank(name string) int {
+	rank, _ := classifyRemoval(name)
+	if rank == removeGatewayStop {
+		rank = removeGatewayReady
+	}
+	return int(rank)
+}
+
+func classifyRemoval(name string) (rank removalRank, sandboxID string) {
 	// A sandbox ID has no dot, so the suffix of its record is the whole of it.
-	switch filepath.Ext(name) {
+	ext := filepath.Ext(name)
+	switch ext {
 	case ".task-socket-pin", ".task-directory-pins":
-		return 0
+		rank = removePin
 	case ".task-directory-reservation":
-		return 1
+		rank = removeReservation
 	case ".assignment":
-		return 2
+		rank = removeAssignment
 	case ".lock":
-		return 3
+		rank = removeLock
+	default:
+		if ext == "" {
+			switch {
+			case strings.HasPrefix(name, gatewayReadyPrefix):
+				return removeGatewayReady, ""
+			case strings.HasPrefix(name, gatewayStopPrefix):
+				return removeGatewayStop, ""
+			}
+		}
+		return removeOther, ""
 	}
-	if !strings.Contains(name, ".") && (strings.HasPrefix(name, "gateway-stop-") || strings.HasPrefix(name, "gateway-ready-")) {
-		return 5
+	id := strings.TrimSuffix(name, ext)
+	if fsguard.ValidID(id) {
+		return rank, id
 	}
-	// Claims, results, unfinished writes and whatever else is there.
-	return 4
+	return rank, ""
+}
+
+func taskRecordOwner(name string) (sandboxID string, result bool) {
+	id, _, _ := strings.Cut(name, taskRecordInfix)
+	if fsguard.ValidID(id) {
+		if _, result, ok := sandboxTaskRecordName(id, name); ok {
+			return id, result
+		}
+	}
+	return "", false
 }

@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/runv8/runv8/internal/diag"
+	"github.com/runv8/runv8/internal/fsguard"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -31,6 +33,9 @@ const (
 	gateCommitFD      = 4
 	gateConfigFD      = 5
 	gateExecFailed    = byte('E')
+	// gateChdirFailed is a dedicated Host's gate that could not enter the
+	// Host's working directory.
+	gateChdirFailed = byte('D')
 )
 
 type gateConfig struct {
@@ -103,6 +108,12 @@ func execGateConfig(cfg gateConfig) int {
 	if err := syscall.Chdir(cfg.WorkingDir); err != nil {
 		return 126
 	}
+	return execGateTarget(cfg)
+}
+
+// execGateTarget is what is left of execGateConfig for a gate that is already
+// in cfg.WorkingDir.
+func execGateTarget(cfg gateConfig) int {
 	if cfg.HostIdentity != nil {
 		runtime.LockOSThread()
 		if err := prepareNonrootHost(cfg.HostIdentity); err != nil {
@@ -114,17 +125,23 @@ func execGateConfig(cfg gateConfig) int {
 	if err := syscall.Exec(cfg.Executable, argv, cfg.Env); err != nil {
 		// A successful exec gives the READY writer to the target. Only on
 		// failure does the gate use it to send a bounded errno report.
-		if errno, ok := err.(syscall.Errno); ok && errno > 0 && errno <= 4095 {
-			if ready := os.NewFile(gateReadyFD, "runv8-ready"); ready != nil {
-				status := [3]byte{gateExecFailed}
-				binary.LittleEndian.PutUint16(status[1:], uint16(errno))
-				_ = writePipeAll(ready, status[:])
-				_ = ready.Close()
-			}
-		}
+		reportGateFailure(gateExecFailed, err)
 		return 127
 	}
 	return 127
+}
+
+// reportGateFailure sends, on the READY writer, the step that failed and its
+// errno.
+func reportGateFailure(step byte, err error) {
+	if errno, ok := err.(syscall.Errno); ok && errno > 0 && errno <= 4095 {
+		if ready := os.NewFile(gateReadyFD, "runv8-ready"); ready != nil {
+			status := [3]byte{step}
+			binary.LittleEndian.PutUint16(status[1:], uint16(errno))
+			_ = writePipeAll(ready, status[:])
+			_ = ready.Close()
+		}
+	}
 }
 
 func validGateConfig(cfg gateConfig) bool {
@@ -148,13 +165,12 @@ func validGateConfig(cfg gateConfig) bool {
 	return true
 }
 
-func New(cfg Config) (*Supervisor, error) {
-	return newWithHandleKernel(cfg, realCgroupHandleKernel{})
-}
-
-func newWithHandleKernel(cfg Config, kernel cgroupHandleKernel) (*Supervisor, error) {
+// New takes independent ownership of its mount and subtree descriptors. The
+// Manager's pinned descriptors remain available to its background cleanup.
+func New(cfg Config, verifiedRoot, verifiedMount *os.File) (*Supervisor, error) {
+	kernel := realCgroupHandleKernel{}
 	if cfg.ManagerBootID == "" || len(cfg.ManagerBootID) > 128 ||
-		kernel == nil ||
+		verifiedRoot == nil || verifiedMount == nil ||
 		cfg.HostMemoryMaxBytes == 0 || cfg.HostMemoryMaxBytes%uint64(os.Getpagesize()) != 0 || cfg.CleanupTimeout < 0 ||
 		!filepath.IsAbs(cfg.CgroupSubtree) || filepath.Clean(cfg.CgroupSubtree) != cfg.CgroupSubtree ||
 		cfg.CgroupSubtree == string(filepath.Separator) ||
@@ -179,47 +195,37 @@ func newWithHandleKernel(cfg Config, kernel cgroupHandleKernel) (*Supervisor, er
 	if err := validatePrivateRuntimeDir(cfg.RuntimeDir); err != nil {
 		return nil, fmt.Errorf("%w: runtime directory is not private", ErrInvalidConfig)
 	}
-	rootFD, err := openAbsoluteDirectory(cfg.CgroupSubtree)
+	st, err := CgroupDirectoryID(int(verifiedRoot.Fd()))
 	if err != nil {
-		return nil, fmt.Errorf("%w: cannot open configured cgroup subtree", ErrInvalidConfig)
+		return nil, fmt.Errorf("%w: identify verified cgroup subtree: %w", ErrInvalidConfig, err)
 	}
+	fd, err := OpenCgroupAt(int(verifiedRoot.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return nil, fmt.Errorf("%w: open verified cgroup subtree: %w", ErrInvalidConfig, err)
+	}
+	rootFD := os.NewFile(uintptr(fd), cfg.CgroupSubtree)
 	closeOnError := true
 	defer func() {
 		if closeOnError {
 			_ = rootFD.Close()
 		}
 	}()
-	var fs syscall.Statfs_t
-	if err := syscall.Fstatfs(int(rootFD.Fd()), &fs); err != nil || uint64(fs.Type) != cgroup2SuperMagic {
-		return nil, fmt.Errorf("%w: configured subtree is not cgroup v2", ErrInvalidConfig)
-	}
-	controllers, err := readAtFile(int(rootFD.Fd()), "cgroup.controllers", 4096)
+	controllers, err := readStartupCgroupControl(int(rootFD.Fd()), "cgroup.controllers")
 	if err != nil || !containsWord(string(controllers), "memory") {
 		return nil, fmt.Errorf("%w: memory controller is unavailable in the delegated subtree", ErrInvalidConfig)
 	}
-	var st syscall.Stat_t
-	if err := syscall.Fstat(int(rootFD.Fd()), &st); err != nil || st.Ino == 0 {
-		return nil, fmt.Errorf("%w: cannot identify configured cgroup subtree", ErrInvalidConfig)
-	}
-	if _, err := cgroupProcPath(cfg.CgroupSubtree); err != nil {
-		return nil, fmt.Errorf("%w: cgroup subtree cannot be mapped to proc identity", ErrInvalidConfig)
-	}
-	mountFD, err := openAbsoluteDirectory("/sys/fs/cgroup")
+	fd, err = OpenCgroupAt(int(verifiedMount.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return nil, fmt.Errorf("%w: cgroup_mount: %w", ErrInvalidConfig, err)
 	}
+	mountFD := os.NewFile(uintptr(fd), CgroupMountPath)
 	defer func() {
 		if closeOnError {
 			_ = mountFD.Close()
 		}
 	}()
-	var mountFS syscall.Statfs_t
-	var mountStat syscall.Stat_t
-	if err := syscall.Fstatfs(int(mountFD.Fd()), &mountFS); err != nil || uint64(mountFS.Type) != cgroup2SuperMagic {
-		return nil, fmt.Errorf("%w: cgroup_mount is not cgroup v2", ErrInvalidConfig)
-	}
-	if err := syscall.Fstat(int(mountFD.Fd()), &mountStat); err != nil || mountStat.Dev != st.Dev {
-		return nil, fmt.Errorf("%w: cgroup_mount device differs from delegated subtree", ErrInvalidConfig)
+	if err := verifyStartupCgroupPath(cfg, mountFD, st); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	if err := probeOwnCgroupHandles(mountFD, kernel); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
@@ -235,8 +241,8 @@ func newWithHandleKernel(cfg Config, kernel cgroupHandleKernel) (*Supervisor, er
 	closeOnError = false
 	return &Supervisor{state: &supervisorState{
 		kernelBootID: kernelBootID,
-		cfg:          cfg, root: rootFD, rootDev: uint64(st.Dev), rootIno: st.Ino,
-		mount: mountFD, mountDevice: uint64(mountStat.Dev), handleKernel: kernel,
+		cfg:          cfg, root: rootFD, rootDev: st.Device, rootIno: st.Inode,
+		mount: mountFD, mountDevice: st.Device, handleKernel: kernel,
 		cleanupTimeout: cleanupBudget(cfg.CleanupTimeout),
 		active:         make(map[string]*managedProcess),
 		records:        make(map[string]ProcessRecord),
@@ -299,22 +305,47 @@ func openAbsoluteDirectory(path string) (*os.File, error) {
 	return os.NewFile(uintptr(current), path), nil
 }
 
-func readAtFile(dirFD int, name string, limit int64) ([]byte, error) {
-	fd, err := syscall.Openat(dirFD, name, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+func readCgroupControlAt(dirFD int, name string) ([]byte, error) {
+	return readKernelControlAt(dirFD, name, cgroup2SuperMagic)
+}
+
+func readStartupCgroupControl(dirFD int, name string) ([]byte, error) {
+	file, err := OpenCgroupControl(dirFD, name, unix.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(file)
+	return data, errors.Join(err, file.Close())
+}
+
+// openKernelDataAt checks the type and filesystem on the descriptor that
+// will be read. The caller supplies the path of a known kernel data file.
+func openKernelDataAt(dirFD int, name string, filesystem int64) (*os.File, error) {
+	fd, err := syscall.Openat(dirFD, name, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	file := os.NewFile(uintptr(fd), name)
-	data, readErr := io.ReadAll(io.LimitReader(file, limit+1))
+	if err := fsguard.CheckKernelDataFile(fd, filesystem); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// readKernelControlAt reads a short kernel control file.
+func readKernelControlAt(dirFD int, name string, filesystem int64) ([]byte, error) {
+	file, err := openKernelDataAt(dirFD, name, filesystem)
+	if err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(file)
 	closeErr := file.Close()
 	if readErr != nil {
 		return nil, readErr
 	}
 	if closeErr != nil {
 		return nil, closeErr
-	}
-	if int64(len(data)) > limit {
-		return nil, errors.New("cgroup control file exceeded read limit")
 	}
 	return data, nil
 }
@@ -324,7 +355,10 @@ func writeAtFile(dirFD int, name string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	file := os.NewFile(uintptr(fd), name)
+	return writeAndCloseFile(os.NewFile(uintptr(fd), name), data)
+}
+
+func writeAndCloseFile(file *os.File, data []byte) error {
 	for len(data) > 0 {
 		n, writeErr := file.Write(data)
 		if n > 0 {
@@ -349,41 +383,6 @@ func containsWord(value, word string) bool {
 		}
 	}
 	return false
-}
-
-func cgroupProcPath(configuredPath string) (string, error) {
-	data, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return "", err
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		separator := -1
-		for i, field := range fields {
-			if field == "-" {
-				separator = i
-				break
-			}
-		}
-		if separator < 0 || len(fields) <= separator+1 || fields[separator+1] != "cgroup2" || len(fields) < 6 {
-			continue
-		}
-		root := UnescapeMountField(fields[3])
-		mount := UnescapeMountField(fields[4])
-		rel, relErr := filepath.Rel(mount, configuredPath)
-		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			continue
-		}
-		base := filepath.Clean(root)
-		if base == "." {
-			base = string(filepath.Separator)
-		}
-		if rel != "." {
-			base = filepath.Join(base, rel)
-		}
-		return filepath.Clean(base), nil
-	}
-	return "", errors.New("no cgroup v2 mount contains configured subtree")
 }
 
 // UnescapeMountField gives a field of /proc/self/mountinfo as it was before the
@@ -588,9 +587,7 @@ func (s *Supervisor) Spawn(ctx context.Context, cfg ProcessConfig) (_ ProcessIde
 	}
 	startTicks, err := processStartTime(leaderPID)
 	if err == nil {
-		probe := processRecord
-		probe.PID, probe.StartTimeTicks = leaderPID, startTicks
-		err = s.verifyProcessMembership(probe)
+		err = s.verifyCgroupMembership(startupCtx, leaderPID, processRecord)
 	}
 	if err != nil {
 		_ = syscall.Close(pidfd)

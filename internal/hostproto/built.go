@@ -11,10 +11,6 @@ import (
 	"unicode/utf8"
 )
 
-// maxRequestIDBytes is the longest request ID a request carries
-// (validIdentifier).
-const maxRequestIDBytes = 128
-
 // BuiltRequest is a request built, checked and encoded once, written under a
 // fresh request ID each time it is sent: a Prepare asked again while its Host
 // is busy carries the same module at every attempt. A control call is built
@@ -39,6 +35,16 @@ func BuildRequest(method Method, key TaskKey, payload any) (*BuiltRequest, error
 		return nil, fmt.Errorf("%w: %s carries a wire deadline", ErrInvalidRequest, method)
 	}
 	return buildRequest(method, key, payload, 0)
+}
+
+// BuildPrepare builds a Prepare with the Manager's binding name limit.
+func BuildPrepare(key TaskKey, payload PreparePayload, nameBytes int) (*BuiltRequest, error) {
+	for _, name := range payload.Bindings {
+		if len(name) > nameBytes {
+			return nil, fmt.Errorf("%w: binding name too long", ErrInvalidPayload)
+		}
+	}
+	return BuildRequest(MethodPrepare, key, payload)
 }
 
 // BuildInitialize builds an Initialize and retains its wire deadline.
@@ -99,7 +105,7 @@ func buildRequest(method Method, key TaskKey, payload any, extra int) (*BuiltReq
 		}
 		body = append(append(append(make([]byte, 0, len(envelope)+len(raw)+1), envelope...), raw...), '}')
 	}
-	if len(body)+maxRequestIDBytes+extra > int(MaxFrameSize) {
+	if len(body)+MaxIdentifierBytes+extra > int(MaxFrameSize) {
 		return nil, ErrFrameTooLarge
 	}
 	if !utf8.Valid(body) {

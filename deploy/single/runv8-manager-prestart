@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prepares what runv8-manager checks at startup: its private runtime directory. The cgroup
-# subtree it runs Hosts in is prepared by runv8-delegate-memory.
+# subtree it runs Hosts in is prepared by the Manager started by runv8-delegate-memory.
 set -eu
 # RUNV8_BUNDLE_ROOTS and RUNV8_STDIO_ROOTS are comma-separated lists, split at commas only. Every
 # element of both is checked before anything is made: one the Manager refuses (empty, relative,

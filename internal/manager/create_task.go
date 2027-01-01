@@ -60,6 +60,7 @@ type createCallerContextKey struct{}
 func (m *Manager) createTask(ctx context.Context, request CreateRequest) (_ hostproto.Generation, resultErr error) {
 	started := time.Now()
 	request.Env = maps.Clone(request.Env)
+	request.Bindings = request.Bindings.Clone()
 	c := &createCall{m: m, ctx: ctx, request: request, stage: api.StageAdmission}
 	// The one exit is registered first, before the request is checked: every
 	// outcome, a refusal of the first check too, is concluded once.
@@ -200,8 +201,16 @@ func (c *createCall) checkRequest() error {
 	// Front.
 	if !hostproto.ValidEnvironment(request.Env) ||
 		request.TaskKind == TaskApp && request.BundleDigest != moduleDigest(request.CodeUTF8) ||
-		request.TaskKind == TaskInfra && (request.CodeUTF8 != "" || request.BundleDigest != "" || len(request.Env) != 0) {
+		request.TaskKind == TaskInfra && (request.CodeUTF8 != "" || request.BundleDigest != "" || len(request.Env) != 0) ||
+		request.Bindings != nil && (request.TaskKind != TaskApp || !request.Bindings.Valid(m.cfg.BindingLimits)) {
 		return ErrFailedPrecondition
+	}
+	// env has one property for each name, and the Host closes on a Prepare that
+	// has one twice.
+	for _, name := range request.Bindings.Names() {
+		if _, also := request.Env[name]; also {
+			return ErrFailedPrecondition
+		}
 	}
 	group, ok := m.sandboxGroup(owner.sandbox)
 	if !ok || request.SharingGroup != "" && request.SharingGroup != group {
@@ -517,6 +526,7 @@ func (c *createCall) recordTaskLocked() error {
 		State: StateStarting, Reservation: request.TaskKind == TaskApp, CreatedAt: now, UpdatedAt: now,
 		changed: make(chan struct{}), createDone: make(chan struct{}), createCancel: cancelCreate,
 		createCtx: c.createCtx, createLease: owner.lease,
+		bindings: request.Bindings,
 	}
 	// The marker of the container's exit is made in the hold that records the
 	// task: whatever else sees the task finds its marker made. A container
@@ -754,9 +764,13 @@ func (c *createCall) placeApp() (bool, error) {
 		return true, c.settleCreateFailure(closed, false)
 	}
 	// The heap of this task is all that is known of as the Host starts.
-	groupHost := hostpool.GroupHost{SingleSandbox: group == task.SandboxID, Pod: dedicatedPod,
-		RoomBytes: hostRooms(dedicatedPod, request.HeapBytes, m.cfg.Limits.CommonHostCostBytes, m.cfg.Fetch.ResponseBodyBytes),
-		Fetch:     m.cfg.Fetch}
+	groupHost := hostpool.GroupHost{
+		SingleSandbox: group == task.SandboxID,
+		Pod:           dedicatedPod,
+		RoomBytes:     hostRooms(dedicatedPod, request.HeapBytes, m.cfg.Limits.CommonHostCostBytes, m.cfg.Fetch.ResponseBodyBytes),
+		Fetch:         m.cfg.Fetch,
+		Bindings:      m.cfg.HostBindings,
+	}
 	startup, hostIdentity, backend, hostErr := m.joinHostStartupLocked(createCtx, group, groupHost)
 	m.unlockRPC()
 	if startup != nil {
@@ -835,8 +849,9 @@ func (c *createCall) placeApp() (bool, error) {
 	// built is never sent, and the Create is refused before binding. It is
 	// built before the Host's checks below, so the NoSwap check stays the one
 	// just before the RSS sample.
-	prepare, err := hostproto.BuildRequest(hostproto.MethodPrepare, task.Key,
-		hostproto.PreparePayload{CodeUTF8: request.CodeUTF8, ModuleDigest: c.codeHash, HeapBytes: request.HeapBytes, Env: request.Env})
+	prepare, err := hostproto.BuildPrepare(task.Key,
+		hostproto.PreparePayload{CodeUTF8: request.CodeUTF8, ModuleDigest: c.codeHash, HeapBytes: request.HeapBytes, Env: request.Env,
+			Bindings: request.Bindings.Names()}, m.cfg.BindingLimits.NameBytes)
 	if err != nil {
 		return true, c.settleCreateFailure(api.HostRefusal{Reason: api.HostRefusalNotSent}, false)
 	}

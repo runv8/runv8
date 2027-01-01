@@ -30,10 +30,6 @@ func validKernelBootID(value string) bool {
 	return true
 }
 
-func (s *Supervisor) verifyProcessMembership(process ProcessRecord) error {
-	return s.verifyCgroupMembership(process.PID, process.CgroupPath)
-}
-
 func exitUnproven(cause error) error {
 	return errors.Join(ErrExitUnproven, cause)
 }

@@ -36,6 +36,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+	// containerd 2 asks for it when it creates a container.
+	if len(args) == 1 && args[0] == "-info" {
+		if err := writeRuntimeInfo(stdout); err != nil {
+			return 1
+		}
+		return 0
+	}
 	if len(args) > 0 && strings.HasPrefix(args[0], "--") {
 		launchFailed(stderr, taskservice.LaunchResult{}, &taskservice.LaunchError{Reason: "invalid_argument", Option: "invalid", Err: errors.New("unknown internal launcher mode")})
 		return 1

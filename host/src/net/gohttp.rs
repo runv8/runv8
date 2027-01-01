@@ -309,8 +309,9 @@ fn canonical(name: &str) -> String {
         .collect()
 }
 
-/// What `handle` returned as a response. Err: the text of the 502 answered.
-pub(super) fn returned(json: &str) -> Result<Returned, &'static str> {
+/// Interprets output as an HTTP response. An internal Worker byte body moves to the
+/// response as it is. Err: the text of the 502 answered.
+pub(super) fn returned(json: &str, bytes: Option<Vec<u8>>) -> Result<Returned, &'static str> {
     const SHAPE: &str = "runv8: handle must return {status, headers, body}";
     const HEADERS: &str = "runv8: handle returned invalid headers";
     const TOO_LARGE: &str = "runv8: handle returned too many or too large headers";
@@ -353,10 +354,12 @@ pub(super) fn returned(json: &str) -> Result<Returned, &'static str> {
     {
         return Err(HEADERS);
     }
-    let body = match output.body.as_deref() {
-        None => Vec::new(),
-        Some(raw) if raw.get() == "null" => Vec::new(),
-        Some(raw) => match string_of(raw) {
+    let body = match (bytes, output.body.as_deref()) {
+        (Some(body), None) => body,
+        (Some(_), Some(_)) => return Err(SHAPE),
+        (None, None) => Vec::new(),
+        (None, Some(raw)) if raw.get() == "null" => Vec::new(),
+        (None, Some(raw)) => match string_of(raw) {
             Some(text) => text.into_bytes(),
             None => {
                 headers

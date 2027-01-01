@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/runv8/runv8/internal/fsguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,14 +26,13 @@ const (
 	managerSocketOwnerRecordID   = "owner"
 	managerSocketOwnerSchema     = 1
 	managerSocketPathMaxBytes    = 4096
-	managerProcStatMaxBytes      = 4096
 	linuxProcSuperMagic          = 0x9fa0
 )
 
 func procRootForManager() string { return "/proc" }
 
 // managerProcFDDir is the procfs directory of this process's descriptors. The
-// bound socket's mode is set through it (see chmodPinnedManagerSocket).
+// bound socket's mode is set through it (see fsguard.ChmodPinnedSocket).
 const managerProcFDDir = "/proc/self/fd"
 
 type managerControlSocketRecord struct {
@@ -78,8 +78,8 @@ func validManagerBootID(value string) bool {
 }
 
 func parseManagerProcStat(data []byte) (int, uint64, error) {
-	if len(data) == 0 || len(data) > managerProcStatMaxBytes {
-		return 0, 0, errors.New("process stat is empty or too large")
+	if len(data) == 0 {
+		return 0, 0, errors.New("process stat is empty")
 	}
 	open := bytes.IndexByte(data, '(')
 	close := bytes.LastIndexByte(data, ')')
@@ -490,7 +490,7 @@ func (owner *managerControlSocketOwner) Listen(ctx context.Context, socketPath s
 	if err := checkManagerContext(ctx); err != nil {
 		return closeListener(err)
 	}
-	if err := chmodPinnedManagerSocket(owner.procFDDir, socketFD, pinned); err != nil {
+	if err := fsguard.ChmodPinnedSocket(owner.procFDDir, socketFD, pinned); err != nil {
 		return closeListener(fmt.Errorf("secure manager socket permissions through its pinned descriptor: %w", err))
 	}
 	if err := checkManagerContext(ctx); err != nil {
@@ -688,37 +688,6 @@ func pinManagerSocket(parentFD int, name string) (int, unix.Stat_t, error) {
 	return fd, info, nil
 }
 
-// chmodPinnedManagerSocket sets mode 0600 on the inode held by fd. fchmodat
-// with AT_SYMLINK_NOFOLLOW needs fchmodat2 (Linux 6.6, or a backport), and a
-// chmod of the path could follow a replaced name. The procfs descriptor link
-// resolves to the pinned inode itself.
-func chmodPinnedManagerSocket(procFDDir string, fd int, pinned unix.Stat_t) error {
-	dirFD, err := unix.Open(procFDDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return fmt.Errorf("open process descriptor directory: %w", err)
-	}
-	defer unix.Close(dirFD)
-	var fs unix.Statfs_t
-	if err := unix.Fstatfs(dirFD, &fs); err != nil || uint64(fs.Type) != linuxProcSuperMagic {
-		if err == nil {
-			err = errors.New("process descriptor directory is not procfs")
-		}
-		return err
-	}
-	if err := unix.Fchmodat(dirFD, strconv.Itoa(fd), 0o600, 0); err != nil {
-		return err
-	}
-	var after unix.Stat_t
-	if err := unix.Fstat(fd, &after); err != nil {
-		return fmt.Errorf("inspect pinned manager socket after chmod: %w", err)
-	}
-	if after.Dev != pinned.Dev || after.Ino != pinned.Ino || after.Mode&unix.S_IFMT != unix.S_IFSOCK ||
-		after.Uid != uint32(os.Geteuid()) || after.Mode&0o7777 != 0o600 {
-		return errors.New("pinned manager socket did not become a private socket")
-	}
-	return nil
-}
-
 func (owner *managerControlSocketOwner) statSocketPath() (unix.Stat_t, error) {
 	var info unix.Stat_t
 	if err := owner.fileOperations().Fstatat(owner.socketParentFD, owner.socketName, &info, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -773,31 +742,35 @@ func readCurrentManagerStartTimeTicks() (uint64, error) {
 		return 0, fmt.Errorf("open current manager proc directory: %w", err)
 	}
 	defer unix.Close(pidFD)
-	statFD, err := unix.Openat(pidFD, "stat", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	pid, startTicks, err := readManagerProcStat(pidFD)
 	if err != nil {
-		return 0, fmt.Errorf("open current manager proc stat: %w", err)
+		return 0, fmt.Errorf("read current manager process identity: %w", err)
 	}
-	file := os.NewFile(uintptr(statFD), "current-manager-proc-stat")
-	if file == nil {
-		_ = unix.Close(statFD)
-		return 0, errors.New("open current manager proc stat returned invalid descriptor")
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, managerProcStatMaxBytes+1))
-	if err != nil || len(data) > managerProcStatMaxBytes {
-		if err == nil {
-			err = errors.New("current process stat exceeds bounded read")
-		}
-		return 0, fmt.Errorf("read current manager proc stat: %w", err)
-	}
-	pid, startTicks, err := parseManagerProcStat(data)
-	if err != nil || pid != os.Getpid() {
-		if err == nil {
-			err = errors.New("current manager stat PID does not match this process")
-		}
-		return 0, fmt.Errorf("parse current manager process identity: %w", err)
+	if pid != os.Getpid() {
+		return 0, errors.New("current manager stat PID does not match this process")
 	}
 	return startTicks, nil
+}
+
+func readManagerProcStat(pidFD int) (int, uint64, error) {
+	fd, err := unix.Openat(pidFD, "stat", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open proc stat: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), "stat")
+	if file == nil {
+		_ = unix.Close(fd)
+		return 0, 0, errors.New("open proc stat returned invalid descriptor")
+	}
+	defer file.Close()
+	if err := fsguard.CheckKernelDataFile(fd, linuxProcSuperMagic); err != nil {
+		return 0, 0, fmt.Errorf("verify proc stat: %w", err)
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return 0, 0, fmt.Errorf("read proc stat: %w", err)
+	}
+	return parseManagerProcStat(data)
 }
 
 // checkManagerContext fails once ctx has ended or its deadline has passed. It is

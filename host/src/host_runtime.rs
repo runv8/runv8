@@ -8,7 +8,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use crate::diag_log::{
 };
 use crate::log_queue::{LogQueue, LogRecord};
 use crate::net;
+use crate::times::{self, Times};
 use crate::worker::{
     GatedInitializationEntry, GatedInvokeEntry, TurnInput, UsageBoard, Worker, initialize_v8,
 };
@@ -53,9 +54,6 @@ const LOG_BATCH_BYTES: usize = 16 << 10;
 const LOG_HELD_WAIT: Duration = Duration::from_micros(250);
 const CONTROL_OWNER_OPERATION_CAPACITY: usize = 2 * MAX_TASKS;
 const ERROR_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
-// An answer without a caller deadline is ordered as due this long after its
-// first `selected_deadline()` call.
-const UNDATED_ANSWER_DUE: Duration = Duration::from_secs(1);
 const MANAGED_READY_PUBLICATION_TIMEOUT: Duration = Duration::from_millis(100);
 // How long a Host that a Manager started waits for the two connections, from
 // shortly before its READY. The Manager connects within its startup budget (5 s
@@ -69,11 +67,16 @@ struct HostError {
     message: &'static str,
 }
 
+pub(crate) enum InvokeOutput {
+    Json(String),
+    Bytes { metadata: String, body: Vec<u8> },
+}
+
 enum WorkerResult {
     Unit,
     /// The task's worker, and whether its module may use `fetch()`.
     Initialized(u16, bool),
-    Output(String),
+    Output(InvokeOutput),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,7 +133,17 @@ impl WorkerReply {
     fn output(output: String, held: Hold) -> Self {
         Self {
             held: Some(held),
-            ..Self::plain(Ok(WorkerResult::Output(output)))
+            ..Self::plain(Ok(WorkerResult::Output(InvokeOutput::Json(output))))
+        }
+    }
+
+    fn output_bytes(metadata: String, body: Vec<u8>, held: Hold) -> Self {
+        Self {
+            held: Some(held),
+            ..Self::plain(Ok(WorkerResult::Output(InvokeOutput::Bytes {
+                metadata,
+                body,
+            })))
         }
     }
 
@@ -245,7 +258,33 @@ enum CallerWake {
     Front(Arc<front::FrontWake>),
 }
 
+/// The caller's departure flag, without keeping its wake or connection alive.
+pub(crate) enum CallerWakeWeak {
+    Connection(Weak<AtomicBool>),
+    Front(Weak<front::FrontWake>),
+}
+
+impl CallerWakeWeak {
+    pub(crate) fn reader_ended(&self) -> bool {
+        match self {
+            Self::Connection(ended) => ended
+                .upgrade()
+                .is_none_or(|ended| ended.load(Ordering::Acquire)),
+            Self::Front(wake) => wake.upgrade().is_none_or(|wake| wake.gone()),
+        }
+    }
+}
+
 impl CallerWake {
+    fn downgrade(&self) -> CallerWakeWeak {
+        match self {
+            Self::Connection(wake) => {
+                CallerWakeWeak::Connection(Arc::downgrade(&wake.reader_ended))
+            }
+            Self::Front(wake) => CallerWakeWeak::Front(Arc::downgrade(wake)),
+        }
+    }
+
     fn wake(&self) {
         match self {
             Self::Connection(wake) => wake.wake(),
@@ -353,39 +392,38 @@ struct InitializeResponseTicket {
 
 /// The one control operation a worker carries out for a connection: a task's
 /// Prepare.
-#[derive(Clone)]
 struct ControlOperationToken {
     key: TaskKey,
     worker_id: u16,
     expected_phase: TaskPhase,
     phase_version: u64,
     operation_id: u64,
+    outcome: OnceLock<PrepareOutcome>,
 }
 
-impl ControlOperationToken {
-    fn same_identity(&self, other: &Self) -> bool {
-        self.key == other.key
-            && self.worker_id == other.worker_id
-            && self.expected_phase == other.expected_phase
-            && self.phase_version == other.phase_version
-            && self.operation_id == other.operation_id
-    }
+#[derive(Clone, Copy)]
+enum PrepareOutcome {
+    Prepared,
+    Failed,
 }
 
 struct ControlResponseTicket {
     request_id: String,
-    deadline: Option<Instant>,
+    priority_at: Instant,
     response: Receiver<WorkerReply>,
     response_published: bool,
     sequence: u64,
 }
 
 enum ControlAdmission {
-    Direct {
-        response: Response,
-        deadline: Option<Instant>,
-    },
+    Direct(Response),
     Pending(ControlResponseTicket),
+}
+
+enum AnswerOrder {
+    Deadline(Option<Instant>),
+    /// The fixed rank assigned when Prepare, End, Forget or Stats is read.
+    Control(Instant),
 }
 
 /// A Check, which the net thread answers.
@@ -414,18 +452,17 @@ enum ConnectionResponseWork {
         request_id: String,
         method: Option<Method>,
         response: Response,
-        deadline: Option<Instant>,
-        publication: Option<ErrorPublication>,
+        order: AnswerOrder,
     },
 }
 
 enum WorkerCommand {
     Prepare {
-        key: TaskKey,
         code_utf8: String,
         heap_bytes: u64,
         env: Option<HashMap<String, String>>,
-        owner_token: ControlOperationToken,
+        bindings: Vec<String>,
+        owner_token: Arc<ControlOperationToken>,
         reply: ReplySender,
     },
     Initialize {
@@ -474,7 +511,7 @@ struct TaskEntry {
     /// another call of the task.
     waiting: bool,
     phase_version: u64,
-    owner_operation: Option<ControlOperationToken>,
+    owner_operation: Option<Arc<ControlOperationToken>>,
     /// Set by a kill asked of the task; a reserved destruction reads it when
     /// it chooses its receipt's cause. A receipt published by the run that a
     /// kill or a deadline ends takes its cause from that run.
@@ -483,11 +520,67 @@ struct TaskEntry {
     unsent_bytes: Arc<AtomicUsize>,
 }
 
+impl TaskEntry {
+    /// Reflects the outcome in the entry and releases its owner slot. A failed
+    /// Prepare removes the entry, so it returns false for that outcome.
+    fn retain_after_prepare(&mut self, key: &TaskKey, pending: &mut HashSet<u64>) -> bool {
+        let Some(token) = self.owner_operation.as_ref().filter(|token| {
+            token.key == *key
+                && token.worker_id == self.worker_id
+                && token.expected_phase == self.phase
+                && token.phase_version == self.phase_version
+        }) else {
+            return true;
+        };
+        let Some(outcome) = token.outcome.get().copied() else {
+            return true;
+        };
+        if !pending.remove(&token.operation_id) {
+            return true;
+        }
+        match outcome {
+            PrepareOutcome::Prepared => {
+                self.phase = TaskPhase::Prepared;
+                self.owner_operation = None;
+                true
+            }
+            PrepareOutcome::Failed => false,
+        }
+    }
+}
+
 struct Registry {
     tasks: HashMap<TaskKey, TaskEntry>,
     next_worker: usize,
     next_control_operation_id: u64,
     pending_owner_operations: HashSet<u64>,
+}
+
+impl Registry {
+    /// Reflects a single task's Prepare before admission. Returns whether a
+    /// failed Prepare removed the task.
+    fn apply_prepare_result(&mut self, key: &TaskKey) -> bool {
+        let pending = &mut self.pending_owner_operations;
+        if !pending.is_empty()
+            && self
+                .tasks
+                .get_mut(key)
+                .is_some_and(|entry| !entry.retain_after_prepare(key, pending))
+        {
+            self.tasks.remove(key);
+            return true;
+        }
+        false
+    }
+
+    /// Prepare admission counts the tasks and owner slots across all workers.
+    fn apply_prepare_results(&mut self) {
+        let pending = &mut self.pending_owner_operations;
+        if !pending.is_empty() {
+            self.tasks
+                .retain(|key, entry| entry.retain_after_prepare(key, pending));
+        }
+    }
 }
 
 type SharedRegistry = Arc<Mutex<Registry>>;
@@ -564,6 +657,8 @@ struct Host {
     registry: SharedRegistry,
     /// The sizes of the Host's rooms.
     rooms: net::Sizes,
+    /// The Manager's connection can receive the byte response format.
+    invoke_response_bytes: bool,
     /// Taken in a hold of the lifecycle lock, given back in one or out of it.
     seats: Arc<Seats>,
     diagnostics: Option<Emitter>,
@@ -637,6 +732,7 @@ impl Host {
         destroy_lanes: Vec<SharedDestroyLane>,
         ack_wake: Arc<AckWake>,
         rooms: net::Sizes,
+        invoke_response_bytes: bool,
     ) -> Self {
         let (asks, asked) = net::asks();
         Self {
@@ -649,6 +745,7 @@ impl Host {
             terminal_receipts,
             registry,
             rooms,
+            invoke_response_bytes,
             seats: rooms.seats(),
             diagnostics: None,
             shut: AtomicBool::new(false),
@@ -696,6 +793,7 @@ impl Host {
         wake: Option<ResponseWake>,
     ) -> Result<InitializeResponseTicket, HostError> {
         let mut registry = self.registry();
+        registry.apply_prepare_result(&key);
         let entry = registry.tasks.get_mut(&key).ok_or(HostError {
             code: "unknown_task",
             message: "unknown task",
@@ -745,36 +843,20 @@ impl Host {
     fn admit_control(
         &self,
         request: Request,
-        decoded_at: Instant,
+        priority_at: Instant,
     ) -> Result<ControlAdmission, HostError> {
-        let deadline = if request.method == Method::Stats {
-            Some(decoded_at + Duration::from_millis(250))
-        } else {
-            request.response_deadline()
-        };
         let request_id = request.request_id;
-        if !matches!(
-            request.method,
-            Method::Prepare | Method::End | Method::Forget | Method::Stats
-        ) {
-            return Err(HostError {
-                code: "wrong_connection",
-                message: "method is not available on this host connection",
-            });
-        }
         match (request.method, request.key, request.payload) {
             (Method::Prepare, key, RequestPayload::Prepare(payload)) => {
-                self.admit_prepare(request_id, key, payload, deadline)
+                self.admit_prepare(request_id, key, payload, priority_at)
             }
             (Method::End, key, RequestPayload::End(payload)) => {
-                self.admit_end(request_id, key, payload.mode, deadline)
+                self.admit_end(request_id, key, payload.mode)
             }
             (Method::Forget, key, RequestPayload::ForgetReceipt(receipt)) => {
-                self.admit_forget_receipt(request_id, key, receipt, deadline)
+                self.admit_forget_receipt(request_id, key, receipt)
             }
-            (Method::Stats, key, RequestPayload::Empty) => {
-                self.admit_stats(request_id, key, deadline)
-            }
+            (Method::Stats, key, RequestPayload::Empty) => self.admit_stats(request_id, key),
             _ => Err(HostError {
                 code: "invalid_request",
                 message: "request payload does not match method",
@@ -806,9 +888,10 @@ impl Host {
         request_id: String,
         key: TaskKey,
         payload: PreparePayload,
-        deadline: Option<Instant>,
+        priority_at: Instant,
     ) -> Result<ControlAdmission, HostError> {
         let mut registry = self.try_registry()?;
+        registry.apply_prepare_results();
         if registry.tasks.contains_key(&key) {
             return Err(HostError {
                 code: "duplicate_task",
@@ -837,13 +920,14 @@ impl Host {
             .ok_or_else(internal_worker_error)?;
         let operation_id = Self::reserve_control_operation(&mut registry)?;
         let phase_version = 1;
-        let token = ControlOperationToken {
+        let token = Arc::new(ControlOperationToken {
             key: key.clone(),
             worker_id,
             expected_phase: TaskPhase::Preparing,
             phase_version,
             operation_id,
-        };
+            outcome: OnceLock::new(),
+        });
         registry.tasks.insert(
             key.clone(),
             TaskEntry {
@@ -858,18 +942,18 @@ impl Host {
                 turn_gate: None,
                 waiting: false,
                 phase_version,
-                owner_operation: Some(token.clone()),
+                owner_operation: Some(Arc::clone(&token)),
                 kill_override: Arc::new(AtomicBool::new(false)),
                 unsent_bytes: Arc::default(),
             },
         );
         let (reply, response) = mpsc::sync_channel(1);
         let command = WorkerCommand::Prepare {
-            key: key.clone(),
             code_utf8: payload.code_utf8,
             heap_bytes: payload.heap_bytes,
             env: payload.env,
-            owner_token: token.clone(),
+            bindings: payload.bindings,
+            owner_token: token,
             reply,
         };
         if worker_sender.send(command).is_err() {
@@ -878,10 +962,13 @@ impl Host {
             registry.next_control_operation_id = previous_operation_id;
             return Err(worker_unavailable());
         }
+        // The queued command pins this Preparing entry and its owner slot
+        // until the worker publishes its outcome. Only applying that outcome
+        // can change or remove the entry.
         registry.next_worker = usize::from(worker_id) + 1;
         Ok(ControlAdmission::Pending(ControlResponseTicket {
             request_id,
-            deadline,
+            priority_at,
             response,
             response_published: false,
             sequence: 0,
@@ -905,13 +992,13 @@ impl Host {
         request_id: String,
         key: TaskKey,
         mode: EndMode,
-        deadline: Option<Instant>,
     ) -> Result<ControlAdmission, HostError> {
         let mode = match mode {
             EndMode::Term => TerminationMode::Drain,
             EndMode::Kill => TerminationMode::Kill,
         };
         let mut registry = self.try_registry()?;
+        registry.apply_prepare_result(&key);
         let entry = registry.tasks.get(&key).ok_or(HostError {
             code: "unknown_task",
             message: "unknown task",
@@ -969,10 +1056,10 @@ impl Host {
                 state: EndState::Ended,
                 receipt: Some(receipt.ack.clone()),
             };
-            return Ok(ControlAdmission::Direct {
-                response: success_response(&request_id, &result)?,
-                deadline,
-            });
+            return Ok(ControlAdmission::Direct(success_response(
+                &request_id,
+                &result,
+            )?));
         }
         let entry = registry
             .tasks
@@ -1079,10 +1166,10 @@ impl Host {
             state: EndState::Accepted,
             receipt: None,
         };
-        Ok(ControlAdmission::Direct {
-            response: success_response(&request_id, &result)?,
-            deadline,
-        })
+        Ok(ControlAdmission::Direct(success_response(
+            &request_id,
+            &result,
+        )?))
     }
 
     /// Forget(receipt): releases the task the complete receipt names, once
@@ -1096,7 +1183,6 @@ impl Host {
         request_id: String,
         key: TaskKey,
         named: DestroyAck,
-        deadline: Option<Instant>,
     ) -> Result<ControlAdmission, HostError> {
         let mismatch = HostError {
             code: "invalid_request",
@@ -1105,6 +1191,7 @@ impl Host {
         // The named form neither replays nor retains an answer: forgotten
         // means this call released the task.
         let mut registry = self.try_registry()?;
+        registry.apply_prepare_result(&key);
         let Some(entry) = registry.tasks.get(&key) else {
             return Err(mismatch);
         };
@@ -1130,10 +1217,10 @@ impl Host {
         }
         registry.tasks.remove(&key);
         terminal_receipts.remove(&key);
-        Ok(ControlAdmission::Direct {
-            response: success_response(&request_id, &forgotten_result())?,
-            deadline,
-        })
+        Ok(ControlAdmission::Direct(success_response(
+            &request_id,
+            &forgotten_result(),
+        )?))
     }
 
     /// Answers from the usage the task's worker published at its last
@@ -1142,25 +1229,17 @@ impl Host {
     /// does not make the answer fail. A task with nothing on the board (its
     /// Initialize has not completed, or it was destroyed) has nothing to
     /// report.
-    fn admit_stats(
-        &self,
-        request_id: String,
-        key: TaskKey,
-        deadline: Option<Instant>,
-    ) -> Result<ControlAdmission, HostError> {
+    fn admit_stats(&self, request_id: String, key: TaskKey) -> Result<ControlAdmission, HostError> {
         let usage = self.usage.get(&key).ok_or_else(stats_unavailable)?;
-        Ok(ControlAdmission::Direct {
-            response: success_response(
-                &request_id,
-                &StatsResult {
-                    heap_used_bytes: usage.heap_used_bytes,
-                    heap_limit_bytes: usage.heap_limit_bytes,
-                    external_bytes: usage.external_bytes,
-                    cpu_ns: usage.cpu_ns,
-                },
-            )?,
-            deadline,
-        })
+        Ok(ControlAdmission::Direct(success_response(
+            &request_id,
+            &StatsResult {
+                heap_used_bytes: usage.heap_used_bytes,
+                heap_limit_bytes: usage.heap_limit_bytes,
+                external_bytes: usage.external_bytes,
+                cpu_ns: usage.cpu_ns,
+            },
+        )?))
     }
 
     fn finish_control_operation(
@@ -1207,6 +1286,7 @@ impl Host {
         wake: Option<CallerWake>,
     ) -> Result<InvokeTicket, InvokeAdmissionError> {
         let mut registry = self.registry();
+        registry.apply_prepare_result(&key);
         let length = input_json.len();
         let (mut ticket, seat) = self.admit_invoke(
             &mut registry,
@@ -1225,8 +1305,8 @@ impl Host {
     }
 
     /// Admits an Invoke in the caller's lifecycle hold: the task's state and limits are read
-    /// in it, with whatever else the caller has read there. `seat` takes the call's room in the
-    /// Host's seats, or refuses it, once the task is known to take calls.
+    /// in it, after the caller applies the task's Prepare result. `seat` takes the call's room in
+    /// the Host's seats, or refuses it, once the task is known to take calls.
     fn admit_invoke<S>(
         &self,
         registry: &mut Registry,
@@ -1452,7 +1532,7 @@ impl Host {
         &self,
         ticket: InvokeTicket,
         response: WorkerReply,
-    ) -> Result<String, HostError> {
+    ) -> Result<InvokeOutput, HostError> {
         let result = match response.result {
             Ok(WorkerResult::Output(output)) => Ok(output),
             Ok(_) => Err(internal_worker_error()),
@@ -1687,66 +1767,6 @@ fn complete_initialization(
     }
 }
 
-fn finalize_control_operation_on_creator(
-    token: &ControlOperationToken,
-    result: Result<WorkerResult, HostError>,
-    registry: &SharedRegistry,
-) -> Result<WorkerResult, HostError> {
-    loop {
-        let mut registry = match registry.try_lock() {
-            Ok(registry) => registry,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-        };
-        let matches = registry.tasks.get(&token.key).is_some_and(|entry| {
-            entry.phase == token.expected_phase
-                && entry.phase_version == token.phase_version
-                && entry
-                    .owner_operation
-                    .as_ref()
-                    .is_some_and(|current| current.same_identity(token))
-        });
-        if !matches {
-            registry
-                .pending_owner_operations
-                .remove(&token.operation_id);
-            return Err(worker_unavailable());
-        }
-
-        match result {
-            Ok(WorkerResult::Unit) => {
-                let entry = registry
-                    .tasks
-                    .get_mut(&token.key)
-                    .expect("exact owner token keeps the task registered");
-                entry.phase = TaskPhase::Prepared;
-                entry.owner_operation = None;
-                registry
-                    .pending_owner_operations
-                    .remove(&token.operation_id);
-                return Ok(WorkerResult::Unit);
-            }
-            Ok(_) => {
-                registry.tasks.remove(&token.key);
-                registry
-                    .pending_owner_operations
-                    .remove(&token.operation_id);
-                return Err(internal_worker_error());
-            }
-            Err(error) => {
-                registry.tasks.remove(&token.key);
-                registry
-                    .pending_owner_operations
-                    .remove(&token.operation_id);
-                return Err(error);
-            }
-        }
-    }
-}
-
 fn worker_loop(
     shared: WorkerShared,
     receiver: CommandReceiver,
@@ -1805,18 +1825,33 @@ fn worker_loop(
         match command {
             WorkerCommand::Wake => {}
             WorkerCommand::Prepare {
-                key,
                 code_utf8,
                 heap_bytes,
                 env,
+                bindings,
                 owner_token,
                 reply,
             } => {
                 let result = worker
-                    .prepare(key, code_utf8, heap_bytes, env)
-                    .map(|_| WorkerResult::Unit)
+                    .prepare(
+                        owner_token.key.clone(),
+                        code_utf8,
+                        heap_bytes,
+                        env,
+                        bindings,
+                    )
                     .map_err(host_error_from_engine);
-                let result = finalize_control_operation_on_creator(&owner_token, result, registry);
+                let outcome = if result.is_ok() {
+                    PrepareOutcome::Prepared
+                } else {
+                    PrepareOutcome::Failed
+                };
+                // Only this queued command can publish to its token. Once
+                // published, the next Registry observer can apply the result.
+                let result = match owner_token.outcome.set(outcome) {
+                    Ok(()) => result.map(|()| WorkerResult::Unit),
+                    Err(_) => Err(worker_unavailable()),
+                };
                 let _ = reply.send(WorkerReply::plain(result));
             }
             WorkerCommand::Initialize {
@@ -2052,6 +2087,7 @@ fn process_scheduled_invoke(
                 TurnInput::Call {
                     input: work.input_json.as_bytes(),
                     answer_by: waiting::answer_by(entered),
+                    wake: work.wake.as_ref().map(CallerWake::downgrade),
                 },
                 prepared,
                 &answers,
@@ -2561,18 +2597,22 @@ fn serve_connection(
             )
         })?;
     let mut read_end = None;
+    let binding_name_bytes = net::binding_limits().name_bytes;
     let read_result = (|| {
         loop {
             wait_for_input(&reader);
             // The Manager passes the road on the invoke connection.
             let mut passed = None;
             let read = if control_connection {
-                wire::read_connection_frame(&mut reader)
+                wire::read_connection_frame(&mut reader, binding_name_bytes)
             } else {
-                wire::read_connection_frame(&mut DescriptorReader {
-                    stream: &reader,
-                    passed: &mut passed,
-                })
+                wire::read_connection_frame(
+                    &mut DescriptorReader {
+                        stream: &reader,
+                        passed: &mut passed,
+                    },
+                    binding_name_bytes,
+                )
             };
             let frame = match read {
                 Ok(Some(frame)) => frame,
@@ -2671,46 +2711,37 @@ fn serve_connection(
                 continue;
             }
             if control_connection {
-                let control_deadline = if request.method == Method::Stats {
-                    Some(decoded_at + Duration::from_millis(250))
-                } else {
-                    response_deadline
+                let order = match request.method {
+                    Method::Prepare | Method::End | Method::Forget => {
+                        AnswerOrder::Control(decoded_at + times::get().undated_priority_after)
+                    }
+                    Method::Stats => {
+                        AnswerOrder::Control(decoded_at + times::get().stats_priority_after)
+                    }
+                    _ => AnswerOrder::Deadline(response_deadline),
                 };
-                let admission = host.admit_control(request, decoded_at);
-                match admission {
-                    Ok(ControlAdmission::Direct { response, deadline }) => {
-                        response_sender
-                            .send(ConnectionResponseWork::Direct {
-                                request_id,
-                                method,
-                                response,
-                                deadline,
-                                publication: None,
-                            })
-                            .map_err(|_| {
-                                io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped")
-                            })?;
-                    }
-                    Ok(ControlAdmission::Pending(ticket)) => response_sender
-                        .send(ConnectionResponseWork::Control(ticket))
-                        .map_err(|_| {
-                            io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped")
-                        })?,
-                    Err(error) => {
-                        let response = failure_response(&request_id, error);
-                        response_sender
-                            .send(ConnectionResponseWork::Direct {
-                                request_id,
-                                method,
-                                response,
-                                deadline: control_deadline,
-                                publication: None,
-                            })
-                            .map_err(|_| {
-                                io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped")
-                            })?;
-                    }
+                let admission = match order {
+                    AnswerOrder::Control(priority_at) => host.admit_control(request, priority_at),
+                    AnswerOrder::Deadline(_) => Err(HostError {
+                        code: "wrong_connection",
+                        message: "method is not available on this host connection",
+                    }),
                 }
+                .unwrap_or_else(|error| {
+                    ControlAdmission::Direct(failure_response(&request_id, error))
+                });
+                let response = match admission {
+                    ControlAdmission::Pending(ticket) => ConnectionResponseWork::Control(ticket),
+                    ControlAdmission::Direct(response) => ConnectionResponseWork::Direct {
+                        response,
+                        request_id,
+                        method,
+                        order,
+                    },
+                };
+                response_sender.send(response).map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped")
+                })?;
                 continue;
             }
             if !control_connection && request.method == Method::Invoke {
@@ -2729,8 +2760,7 @@ fn serve_connection(
                                 request_id,
                                 method,
                                 response,
-                                deadline: response_deadline,
-                                publication: None,
+                                order: AnswerOrder::Deadline(response_deadline),
                             })
                             .map_err(|_| {
                                 io::Error::new(io::ErrorKind::BrokenPipe, "host writer stopped")
@@ -2827,8 +2857,7 @@ fn serve_connection(
                     response: failure_response(&request_id, error),
                     request_id,
                     method,
-                    deadline: response_deadline,
-                    publication: None,
+                    order: AnswerOrder::Deadline(response_deadline),
                 },
             };
             response_sender
@@ -2878,6 +2907,7 @@ fn serve_connection(
 
 enum OutboundFrameKind {
     Response,
+    InvokeBytes(wire::InvokeBytes),
     Ack(DestroyAck),
 }
 
@@ -2894,8 +2924,12 @@ struct OutboundGroup {
     frames: VecDeque<OutboundFrame>,
     caller_deadline: Option<Instant>,
     publication: Option<ErrorPublication>,
-    /// Set at the first `selected_deadline`; orders an answer without a caller deadline.
+    /// Orders an answer without a caller deadline. Stats starts with a date. The control
+    /// writer can exchange this date between Stats and other commands, to preserve the
+    /// order in which Check can pass waiting answers.
     transport_deadline: Option<Instant>,
+    /// The fixed rank among control answers other than Check.
+    control_priority: Option<Instant>,
     uncompleted_acks: Vec<DestroyAck>,
     // The answered request's place among the connection's: the writer takes
     // each request's work from the reader in the order the requests were
@@ -2915,6 +2949,36 @@ enum OutboundStep {
 }
 
 impl OutboundGroup {
+    fn response(
+        request_id: String,
+        method: Option<Method>,
+        response_ok: bool,
+        frame: OutboundFrame,
+        order: AnswerOrder,
+        publication: Option<ErrorPublication>,
+        sequence: u64,
+    ) -> Self {
+        let (caller_deadline, control_priority) = match order {
+            AnswerOrder::Deadline(deadline) => (deadline, None),
+            AnswerOrder::Control(priority_at) => (None, Some(priority_at)),
+        };
+        // Acknowledgments join an answer when it is selected, so they do not wait
+        // with it behind earlier deadlines.
+        Self {
+            request_id,
+            method,
+            response_ok,
+            frames: VecDeque::from([frame]),
+            caller_deadline,
+            publication,
+            transport_deadline: control_priority.filter(|_| method == Some(Method::Stats)),
+            control_priority,
+            uncompleted_acks: Vec::new(),
+            sequence,
+            held: None,
+        }
+    }
+
     // The order in which waiting answers are selected. A deadline here only
     // orders: an answer whose deadline has passed is still written.
     fn priority_deadline(&self) -> Option<Instant> {
@@ -2922,10 +2986,8 @@ impl OutboundGroup {
             // ErrorPublication is classified by the owner/worker and puts the
             // correlated error answer ahead of the others.
             Some(publication) => Some(publication.deadline),
-            // A group without a caller deadline gets a transport deadline at its
-            // first `selected_deadline`, which may be before its first byte and
-            // whether or not another group waits; after it yields at a frame
-            // boundary, that orders it among the waiting groups.
+            // A group without either deadline gets a transport deadline at its first
+            // `selected_deadline`. It keeps that date if it yields at a frame boundary.
             None => self.caller_deadline.or(self.transport_deadline),
         }
     }
@@ -2935,7 +2997,7 @@ impl OutboundGroup {
         self.priority_deadline().unwrap_or_else(|| {
             *self
                 .transport_deadline
-                .insert(Instant::now() + UNDATED_ANSWER_DUE)
+                .insert(Instant::now() + times::get().undated_priority_after)
         })
     }
 
@@ -2956,6 +3018,15 @@ impl OutboundGroup {
             .is_some_and(|frame| matches!(frame.kind, OutboundFrameKind::Ack(_)))
     }
 
+    fn discard_unsent_encoding(&mut self) {
+        if let Some(frame) = self.frames.front_mut()
+            && frame.offset == 0
+            && matches!(frame.kind, OutboundFrameKind::InvokeBytes(_))
+        {
+            frame.bytes = Vec::new();
+        }
+    }
+
     /// A group of ack frames with no answer: no request ID to retire and no
     /// caller deadline.
     fn acks_only() -> Self {
@@ -2967,6 +3038,7 @@ impl OutboundGroup {
             caller_deadline: None,
             publication: None,
             transport_deadline: None,
+            control_priority: None,
             uncompleted_acks: Vec::new(),
             sequence: 0,
             held: None,
@@ -2990,6 +3062,50 @@ fn compare_outbound_priority(left: &OutboundGroup, right: &OutboundGroup) -> std
     .then(left.sequence.cmp(&right.sequence))
 }
 
+// The earliest transport deadline still determines whether Check goes next. At a turn
+// for another control answer, compare the first command with the earliest Stats by the
+// priorities they got when read. Keep a command that already yielded at the front.
+fn select_control_answer(ready: &mut [OutboundGroup]) -> usize {
+    let mut first = 0;
+    let mut command = None::<usize>;
+    let mut stats = None::<usize>;
+    let control_order = |group: &OutboundGroup| (group.control_priority, group.sequence);
+    for (index, group) in ready.iter().enumerate() {
+        if compare_outbound_priority(group, &ready[first]).is_lt() {
+            first = index;
+        }
+        if group.control_priority.is_none() {
+            continue;
+        }
+        if group.method == Some(Method::Stats) {
+            if stats.is_none_or(|other| control_order(group) < control_order(&ready[other])) {
+                stats = Some(index);
+            }
+        } else if command
+            .is_none_or(|other| compare_outbound_priority(group, &ready[other]).is_lt())
+        {
+            command = Some(index);
+        }
+    }
+    let earliest = &ready[first];
+    if earliest.control_priority.is_none()
+        || (earliest.method != Some(Method::Stats) && earliest.transport_deadline.is_some())
+    {
+        return first;
+    }
+    let selected = command
+        .into_iter()
+        .chain(stats)
+        .min_by_key(|&index| control_order(&ready[index]))
+        .unwrap_or(first);
+    // Use the same deadline the writer would have taken before choosing among control
+    // answers. Leave the other group's deadline in its place in the order for Check.
+    let deadline = ready[first].transport_deadline;
+    ready[first].transport_deadline = ready[selected].transport_deadline;
+    ready[selected].transport_deadline = deadline;
+    selected
+}
+
 fn encoded_outbound_frame(
     kind: OutboundFrameKind,
     write: impl FnOnce(&mut Vec<u8>) -> Result<(), WireError>,
@@ -3002,6 +3118,68 @@ fn encoded_outbound_frame(
         offset: 0,
         kind,
     })
+}
+
+fn response_outbound_frame(response: &Response) -> io::Result<OutboundFrame> {
+    encoded_outbound_frame(OutboundFrameKind::Response, |frame| {
+        wire::write_response(frame, response)
+    })
+}
+
+fn invoke_byte_wire_error(error: WireError) -> HostError {
+    match error {
+        WireError::FrameTooLarge => host_error_from_engine(EngineError::TooLarge),
+        WireError::AllocationFailed => host_error_from_engine(EngineError::OutOfMemory),
+        _ => internal_worker_error(),
+    }
+}
+
+fn invoke_outbound_frame(
+    request_id: &str,
+    completed: Result<InvokeOutput, HostError>,
+    receipt: Option<DestroyAck>,
+    accept_bytes: bool,
+    held: &mut Option<Hold>,
+) -> io::Result<(OutboundFrame, bool)> {
+    let error = match completed {
+        Ok(InvokeOutput::Json(output_json)) => {
+            match success_response(request_id, &InvokeResult { output_json }) {
+                Ok(response) => return Ok((response_outbound_frame(&response)?, true)),
+                Err(error) => error,
+            }
+        }
+        Ok(InvokeOutput::Bytes { metadata, body }) => {
+            let bytes = if accept_bytes {
+                wire::InvokeBytes::new(request_id, metadata, body).map_err(invoke_byte_wire_error)
+            } else {
+                drop((metadata, body));
+                // Old Managers recognize this code and can conclusively resolve the Invoke.
+                Err(HostError {
+                    code: "invalid_json",
+                    message: "the manager does not support byte responses",
+                })
+            };
+            match bytes {
+                Ok(bytes) => {
+                    return Ok((
+                        OutboundFrame {
+                            kind: OutboundFrameKind::InvokeBytes(bytes),
+                            bytes: Vec::new(),
+                            offset: 0,
+                        },
+                        true,
+                    ));
+                }
+                Err(error) => {
+                    drop(held.take());
+                    error
+                }
+            }
+        }
+        Err(error) => error,
+    };
+    let response = failure_response_with_receipt(request_id, error, receipt);
+    Ok((response_outbound_frame(&response)?, false))
 }
 
 /// Adds the acknowledgments not yet sent or claimed. A task's console
@@ -3030,30 +3208,21 @@ fn append_ack_frames(host: &Host, group: &mut OutboundGroup) -> io::Result<()> {
 fn make_outbound_group(
     method: Option<Method>,
     response: Response,
-    caller_deadline: Option<Instant>,
+    order: AnswerOrder,
     publication: Option<ErrorPublication>,
     sequence: u64,
 ) -> io::Result<OutboundGroup> {
-    let response_frame = encoded_outbound_frame(OutboundFrameKind::Response, |frame| {
-        wire::write_response(frame, &response)
-    })?;
-    let mut group = OutboundGroup {
-        response_ok: response.is_ok(),
-        request_id: response.request_id,
+    let frame = response_outbound_frame(&response)?;
+    let response_ok = response.is_ok();
+    Ok(OutboundGroup::response(
+        response.request_id,
         method,
-        frames: VecDeque::new(),
-        caller_deadline,
+        response_ok,
+        frame,
+        order,
         publication,
-        transport_deadline: None,
-        uncompleted_acks: Vec::new(),
         sequence,
-        held: None,
-    };
-    // Acknowledgments join an answer when it is selected, not here: an answer
-    // waits behind earlier deadlines, and an acknowledgment must not wait
-    // with it.
-    group.frames.push_back(response_frame);
-    Ok(group)
+    ))
 }
 
 /// Puts the acknowledgments not yet sent or claimed ahead of a selected
@@ -3106,10 +3275,25 @@ fn write_outbound_step(
     group: &mut OutboundGroup,
 ) -> io::Result<OutboundStep> {
     group.selected_deadline();
-    // No frame is empty, and one is taken off as its last byte goes.
+    // A frame is taken off as its last byte goes.
     let Some(frame) = group.frames.front_mut() else {
         return Ok(OutboundStep::Complete);
     };
+    // The byte answer is still raw until it reaches the head, after earlier
+    // acknowledgments and any partial log frame.
+    if let OutboundFrameKind::InvokeBytes(body) = &frame.kind
+        && frame.bytes.is_empty()
+    {
+        match body.encode(&group.request_id) {
+            Ok(bytes) => frame.bytes = bytes,
+            Err(error) => {
+                let response = failure_response(&group.request_id, invoke_byte_wire_error(error));
+                *frame = response_outbound_frame(&response)?;
+                group.response_ok = false;
+                drop(group.held.take());
+            }
+        }
+    }
     let remaining = frame.bytes.len() - frame.offset;
     let chunk_size = remaining.min(16 * 1024);
     // SAFETY: the frame slice remains live and readable during this nonblocking send.
@@ -3124,7 +3308,7 @@ fn write_outbound_step(
     if sent > 0 {
         frame.offset += sent as usize;
         let response_frame_completed =
-            matches!(&frame.kind, OutboundFrameKind::Response) && frame.offset == frame.bytes.len();
+            !matches!(&frame.kind, OutboundFrameKind::Ack(_)) && frame.offset == frame.bytes.len();
         // The last byte was sent even if a later ack frame fails.
         if response_frame_completed {
             if let (Some(log), Some(method)) = (&host.diagnostics, group.method) {
@@ -3139,7 +3323,7 @@ fn write_outbound_step(
         if frame.offset == frame.bytes.len() {
             let finished = group.frames.pop_front().expect("front frame exists");
             match finished.kind {
-                OutboundFrameKind::Response => {
+                OutboundFrameKind::Response | OutboundFrameKind::InvokeBytes(_) => {
                     // Behind an error publication the acknowledgments follow its
                     // answer, the one response frame of the group.
                     if group.publication.is_some() {
@@ -3356,7 +3540,7 @@ fn response_dispatch_loop(
                         match make_outbound_group(
                             Some(Method::Invoke),
                             response,
-                            deadline,
+                            AnswerOrder::Deadline(deadline),
                             publication,
                             sequence,
                         ) {
@@ -3390,8 +3574,7 @@ fn response_dispatch_loop(
                     request_id,
                     method,
                     response,
-                    deadline,
-                    publication,
+                    order,
                 }) => {
                     if writer_stop.is_some() {
                         request_ids
@@ -3399,13 +3582,7 @@ fn response_dispatch_loop(
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .complete(&request_id);
                     } else {
-                        match make_outbound_group(
-                            method,
-                            response,
-                            deadline,
-                            publication,
-                            sequence,
-                        ) {
+                        match make_outbound_group(method, response, order, None, sequence) {
                             Ok(group) => {
                                 ready.push(group);
                             }
@@ -3505,7 +3682,7 @@ fn response_dispatch_loop(
             };
             let pending_ticket = pending.remove(index);
             // Goes with the answer's frames; dropped here when nothing is written.
-            let held = response.held.take();
+            let mut held = response.held.take();
             let publication = host.classify_error_publication(&pending_ticket.ticket, &response);
             // The receipt of the task this Invoke ended goes with every form
             // of its failed answer.
@@ -3517,39 +3694,29 @@ fn response_dispatch_loop(
                     error.code == expected.code && error.message == expected.message
                 })
             });
-            let response = if let Some(publication) = publication {
-                failure_response_with_receipt(
-                    &pending_ticket.request_id,
-                    publication.error(),
-                    receipt,
-                )
-            } else {
-                match completed {
-                    Ok(output_json) => {
-                        success_response(&pending_ticket.request_id, &InvokeResult { output_json })
-                            .unwrap_or_else(|error| {
-                                failure_response(&pending_ticket.request_id, error)
-                            })
-                    }
-                    Err(error) => {
-                        failure_response_with_receipt(&pending_ticket.request_id, error, receipt)
-                    }
-                }
-            };
             if writer_stop.is_some() {
                 request_ids
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .complete(&pending_ticket.request_id);
             } else {
-                match make_outbound_group(
-                    Some(Method::Invoke),
-                    response,
-                    pending_ticket.deadline,
-                    publication,
-                    pending_ticket.sequence,
+                match invoke_outbound_frame(
+                    &pending_ticket.request_id,
+                    completed,
+                    receipt,
+                    host.invoke_response_bytes,
+                    &mut held,
                 ) {
-                    Ok(mut group) => {
+                    Ok((frame, response_ok)) => {
+                        let mut group = OutboundGroup::response(
+                            pending_ticket.request_id,
+                            Some(Method::Invoke),
+                            response_ok,
+                            frame,
+                            AnswerOrder::Deadline(pending_ticket.deadline),
+                            publication,
+                            pending_ticket.sequence,
+                        );
                         group.held = held;
                         ready.push(group);
                     }
@@ -3609,7 +3776,7 @@ fn response_dispatch_loop(
                 match make_outbound_group(
                     Some(Method::Initialize),
                     response,
-                    ticket.deadline,
+                    AnswerOrder::Deadline(ticket.deadline),
                     None,
                     ticket.sequence,
                 ) {
@@ -3651,7 +3818,7 @@ fn response_dispatch_loop(
                         match make_outbound_group(
                             Some(Method::Prepare),
                             response,
-                            ticket.deadline,
+                            AnswerOrder::Control(ticket.priority_at),
                             None,
                             ticket.sequence,
                         ) {
@@ -3704,7 +3871,7 @@ fn response_dispatch_loop(
             match make_outbound_group(
                 Some(Method::Check),
                 response,
-                Some(ticket.read_at),
+                AnswerOrder::Deadline(Some(ticket.read_at)),
                 None,
                 ticket.sequence,
             ) {
@@ -3731,6 +3898,7 @@ fn response_dispatch_loop(
             if earlier_waiting && !active.has_partial_frame() && !active.has_ack_ahead() {
                 // Its request's place orders it again among the others of
                 // its priority.
+                active.discard_unsent_encoding();
                 ready.push(current.take().expect("current group exists"));
                 progressed = true;
             }
@@ -3756,14 +3924,16 @@ fn response_dispatch_loop(
         }
 
         if writer_stop.is_none() && current.is_none() && !ready.is_empty() {
-            // The highest priority is selected, and among answers of one
-            // priority the one whose request came first, of any kind.
-            let selected = ready
-                .iter()
-                .enumerate()
-                .min_by(|(_, left), (_, right)| compare_outbound_priority(left, right))
-                .map(|(index, _)| index)
-                .expect("ready response set is nonempty");
+            let selected = if control_connection {
+                select_control_answer(&mut ready)
+            } else {
+                ready
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, left), (_, right)| compare_outbound_priority(left, right))
+                    .map(|(index, _)| index)
+                    .expect("ready response set is nonempty")
+            };
             let mut selected = ready.remove(selected);
             // The acknowledgments waiting now go out ahead of the answer that
             // is written next, whatever its deadline. An error publication
@@ -3960,12 +4130,15 @@ struct StartupOptions {
     invoke_path: PathBuf,
     worker_count: usize,
     managed_ready_fd: bool,
+    invoke_response_bytes: bool,
     managed_listeners: bool,
     // The descriptors of the inherited control and invoke listeners: 6 and 7
     // unless the starter names others (--managed-listeners=CONTROL,INVOKE).
     managed_listener_fds: (libc::c_int, libc::c_int),
     rooms: net::Sizes,
     fetch: net::FetchLimits,
+    bindings: net::BindingLimits,
+    times: Times,
     debug: bool,
 }
 
@@ -3990,18 +4163,20 @@ fn parse_managed_listener_fds(value: &str) -> io::Result<(libc::c_int, libc::c_i
     Ok((control, invoke))
 }
 
-const STARTUP_ARGS_EXPECTED: &str =
-    "expected socket paths, room bytes, fetch limits, optional worker count, log level, and managed fd 3";
+const STARTUP_ARGS_EXPECTED: &str = "expected socket paths, room bytes, fetch limits, binding limits, times, optional worker count, log level, managed fd 3, and byte responses";
 
 fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<StartupOptions> {
     let mut control = None;
     let mut invoke = None;
     let mut worker_count = None;
     let mut managed_ready_fd = false;
+    let mut invoke_response_bytes = false;
     let mut managed_listeners = false;
     let mut managed_listener_fds = DEFAULT_MANAGED_LISTENER_FDS;
     let mut rooms = None;
     let mut fetch = None;
+    let mut bindings = None;
+    let mut times = None;
     let mut debug = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -4058,12 +4233,45 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
                         .ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::InvalidInput,
-                                "fetch limits must be two numbers from 1: response_body,requests_per_call",
+                                "fetch limits must be four positive integers: response_body,requests_per_call,concurrent_requests_per_call,max_timers",
+                            )
+                        })?,
+                );
+            }
+            Some("--binding-limits") if bindings.is_none() => {
+                let value = args.next();
+                bindings = Some(
+                    value
+                        .as_deref()
+                        .and_then(|value| value.to_str())
+                        .and_then(net::BindingLimits::parse)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "invalid binding limits: expected file_bytes,name_bytes,key_bytes,concurrent_reads,read_overhead,road_request_bytes",
+                            )
+                        })?,
+                );
+            }
+            Some("--times") if times.is_none() => {
+                let value = args.next();
+                times = Some(
+                    value
+                        .as_deref()
+                        .and_then(|value| value.to_str())
+                        .and_then(Times::parse)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "times must be eleven positive unsigned 32-bit numbers in milliseconds: entry_deadline,run_time,wait_time,initialize_time,http_answer_time,read_header_timeout,fetch_response_time,fetch_get_time,fetch_idle_time,undated_priority_after,stats_priority_after",
                             )
                         })?,
                 );
             }
             Some("--managed-ready-fd=3") if !managed_ready_fd => managed_ready_fd = true,
+            Some("--invoke-response-bytes") if !invoke_response_bytes => {
+                invoke_response_bytes = true;
+            }
             Some("--managed-listeners") if !managed_listeners => managed_listeners = true,
             Some(named) if !managed_listeners && named.starts_with("--managed-listeners=") => {
                 managed_listener_fds = parse_managed_listener_fds(&named["--managed-listeners=".len()..])?;
@@ -4114,15 +4322,23 @@ fn parse_startup_args(mut args: impl Iterator<Item = OsString>) -> io::Result<St
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "room bytes are required"))?;
     let fetch = fetch
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "fetch limits are required"))?;
+    let bindings = bindings.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "binding limits are required")
+    })?;
+    let times =
+        times.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "times are required"))?;
     Ok(StartupOptions {
         control_path,
         invoke_path,
         worker_count: worker_count.unwrap_or(DEFAULT_WORKER_COUNT),
         managed_ready_fd,
+        invoke_response_bytes,
         managed_listeners,
         managed_listener_fds,
         rooms,
         fetch,
+        bindings,
+        times,
         debug: debug.unwrap_or(false),
     })
 }
@@ -4440,6 +4656,8 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
     let shared_host = Arc::new(OnceLock::new());
     let answer_room = Room::new(options.rooms.answer);
     net::set_fetch_limits(options.fetch);
+    net::set_binding_limits(options.bindings);
+    times::set(options.times);
     for worker_id in 0..options.worker_count {
         let (sender, receiver) = command_queue::channel();
         let shared = WorkerShared {
@@ -4502,6 +4720,7 @@ fn run_managed(options: StartupOptions, log: &crate::diag_log::Writer) -> io::Re
         destroy_lanes,
         ack_wake,
         options.rooms,
+        options.invoke_response_bytes,
     );
     host.diagnostics = Some(diagnostics);
     let host = Arc::new(host);

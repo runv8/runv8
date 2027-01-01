@@ -7,13 +7,16 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
+use crate::console;
 use crate::deadline::{DeadlineRegistry, DeadlineToken, ExecutionOutcome, ExecutionStartGate};
 use crate::diag_log::{CompletedInvoke, Emitter, IsolateEvent};
+use crate::host_runtime::CallerWakeWeak;
 use crate::host_runtime::room::TaskRoom;
 use crate::json::{NotJson, Unsent};
 use crate::module;
 use crate::net;
 use crate::reason;
+use crate::times;
 use crate::workers;
 use crate::{DestroyAck, DestroyCause, DestroyExecutionKind, EngineError, TaskKey};
 
@@ -36,7 +39,6 @@ static V8_INITIALIZED: OnceLock<()> = OnceLock::new();
 const MAX_CONSOLE_RECORDS: usize = 64;
 const MAX_CONSOLE_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_CONSOLE_RECORD_BYTES: usize = 1024;
-const MAX_CONSOLE_ARGUMENTS: usize = 32;
 /// What one task may log, over time: a sustained rate, and what may go at once
 /// after a quiet while. A record beyond it is dropped like one beyond a call's
 /// own bounds: its number is missing from the Pod's log, and the log reports
@@ -177,11 +179,17 @@ pub(crate) enum GatedInvokeEntry {
 /// What a turn runs.
 pub(crate) enum TurnInput<'a> {
     /// `handle` or `fetch`, with the request, and until when a `fetch` may wait.
-    Call { input: &'a [u8], answer_by: Instant },
+    Call {
+        input: &'a [u8],
+        answer_by: Instant,
+        wake: Option<CallerWakeWeak>,
+    },
     /// The earliest timer of the waiting call of this number.
     Timer(u64),
     /// What came for the requests of the waiting call of this number.
     Responses(u64, &'a mut [net::Event]),
+    /// The internal response reader of this waiting call can make progress.
+    ResponseBody(u64),
 }
 
 /// A turn that was entered.
@@ -307,6 +315,7 @@ impl Worker {
         code_utf8: String,
         heap_bytes: u64,
         env: Option<HashMap<String, String>>,
+        bindings: Vec<String>,
     ) -> Result<(), EngineError> {
         self.check_thread()?;
         if heap_bytes < LEAST_HEAP_BYTES as u64 {
@@ -324,6 +333,7 @@ impl Worker {
                 code_utf8,
                 heap_bytes,
                 env,
+                bindings,
             },
         );
         Ok(())
@@ -466,6 +476,7 @@ impl Worker {
             slot.initialize_module(
                 module.code_utf8.as_bytes(),
                 &module.env,
+                &module.bindings,
                 &token,
                 &mut failure,
             )
@@ -597,7 +608,7 @@ impl Worker {
         // deadline: cut short by it, the call would end the task, and the
         // calls waiting behind it, because this one had waited.
         let entry_time = Instant::now();
-        let deadline = entry_time + OPERATION_LIMIT;
+        let deadline = entry_time + times::get().run_time;
         if deadline > caller_deadline {
             return Err(EngineError::QueueDeadlineExceeded);
         }
@@ -655,6 +666,7 @@ impl Worker {
         invoke_sequence: u64,
         gate: &ExecutionStartGate,
         owner: &ExecutionStartGate,
+        caller_is_waiting: impl FnOnce(Instant) -> bool,
     ) -> Result<Option<PreparedInvoke>, EngineError> {
         self.check_thread()?;
         let handle = self
@@ -662,20 +674,13 @@ impl Worker {
             .get(key)
             .ok_or(EngineError::UnknownTask)?
             .isolate_handle()?;
-        let entry_time = Instant::now();
-        let deadline = entry_time + left;
-        let registry = DeadlineRegistry::global();
-        let token = registry.arm_for_gated_entry(key.clone(), handle, deadline);
-        if gate.publish(token.clone()) && gate.begin_entry() {
-            owner.observe(&token);
-            return Ok(Some(PreparedInvoke {
+        Ok(gate
+            .enter_turn(key.clone(), handle, left, owner, caller_is_waiting)
+            .map(|(token, entry_time)| PreparedInvoke {
                 token,
                 entry_time,
                 invoke_sequence,
-            }));
-        }
-        let _ = registry.finish(&token, Instant::now());
-        Ok(None)
+            }))
     }
 
     /// Ends a task whose call has no running time left for its next turn.
@@ -724,7 +729,7 @@ impl Worker {
 
     /// The Host's line on why a call failed, for a call that fails between turns.
     pub(crate) fn log_failure(&mut self, key: &TaskKey, line: String) {
-        self.begin_call_state(key, Instant::now() + OPERATION_LIMIT);
+        self.begin_call_state(key, Instant::now() + times::get().run_time);
         record_failure(line);
         self.collect_call_logs(key);
     }
@@ -1057,6 +1062,7 @@ struct PreparedModule {
     code_utf8: String,
     heap_bytes: u64,
     env: Option<HashMap<String, String>>,
+    bindings: Vec<String>,
 }
 
 impl Drop for Worker {
@@ -1098,6 +1104,16 @@ fn accepts_environment(
         && value
             .number_value(scope)
             .is_some_and(|number| number >= 2.0))
+}
+
+fn freeze(
+    scope: &mut v8::PinScope<'_, '_>,
+    object: v8::Local<v8::Object>,
+) -> Result<(), EngineError> {
+    match object.set_integrity_level(scope, v8::IntegrityLevel::Frozen) {
+        Some(true) => Ok(()),
+        _ => Err(EngineError::JsException),
+    }
 }
 
 struct SlotGlobals {
@@ -1244,30 +1260,7 @@ impl IsolateSlot {
             Some(v8::Global::new(context_scope, prototype))
         });
 
-        let console = v8::Object::new(context_scope);
-        let log_name = v8::String::new(context_scope, "log").ok_or(EngineError::JsException)?;
-        let log = v8::Function::new(context_scope, console_log_callback)
-            .ok_or(EngineError::JsException)?;
-        let error_name = v8::String::new(context_scope, "error").ok_or(EngineError::JsException)?;
-        let error = v8::Function::new(context_scope, console_error_callback)
-            .ok_or(EngineError::JsException)?;
-        if !console
-            .set(context_scope, log_name.into(), log.into())
-            .unwrap_or(false)
-            || !console
-                .set(context_scope, error_name.into(), error.into())
-                .unwrap_or(false)
-        {
-            return Err(EngineError::JsException);
-        }
-        let console_name =
-            v8::String::new(context_scope, "console").ok_or(EngineError::JsException)?;
-        if !global
-            .set(context_scope, console_name.into(), console.into())
-            .unwrap_or(false)
-        {
-            return Err(EngineError::JsException);
-        }
+        console::install(context_scope, global)?;
 
         self.globals = Some(SlotGlobals {
             context,
@@ -1285,6 +1278,7 @@ impl IsolateSlot {
         &mut self,
         module_bytes: &[u8],
         env: &Option<HashMap<String, String>>,
+        bindings: &[String],
         run_token: &DeadlineToken,
         failure: &mut Option<String>,
     ) -> Result<(), EngineError> {
@@ -1306,13 +1300,16 @@ impl IsolateSlot {
             v8::scope!(let scope, context_scope);
             v8::tc_scope!(let try_catch, scope);
             check_operation_deadline(deadline)?;
-            let env_object = if let Some(env) = env {
+            // Frozen once it has all it is to have: the bindings' objects are made by the
+            // adapter, which is there only once the module has loaded. Until then only the
+            // Host holds it.
+            let env_object = if env.is_some() || !bindings.is_empty() {
                 let object = v8::Object::new(try_catch);
                 let null = v8::null(try_catch);
                 if object.set_prototype(try_catch, null.into()) != Some(true) {
                     return Err(EngineError::JsException);
                 }
-                for (name, value) in env {
+                for (name, value) in env.iter().flatten() {
                     check_operation_deadline(deadline)?;
                     let name = v8::String::new(try_catch, name).ok_or(EngineError::JsException)?;
                     let value =
@@ -1323,16 +1320,24 @@ impl IsolateSlot {
                         return Err(EngineError::JsException);
                     }
                 }
-                if object.set_integrity_level(try_catch, v8::IntegrityLevel::Frozen) != Some(true) {
-                    return Err(EngineError::JsException);
-                }
                 Some(object)
             } else {
                 None
             };
-            let (module, entry) = match module::compile(try_catch, module_bytes, run_token) {
+            let binds = !bindings.is_empty();
+            let loaded = module::compile(
+                try_catch,
+                module_bytes,
+                run_token,
+                binds,
+                room.diagnostics,
+            );
+            let (module, entry) = match loaded {
                 Ok(loaded) => loaded,
                 Err((error, why)) => {
+                    if run_token.is_stopped() {
+                        return Err(EngineError::DeadlineExceeded);
+                    }
                     let caught = caught!(try_catch);
                     *failure = reason::not_loaded(try_catch, room, run_token, why, caught);
                     return Err(error);
@@ -1344,6 +1349,7 @@ impl IsolateSlot {
                     if let Some(env_object) = env_object
                         && accepts_environment(try_catch, handle)?
                     {
+                        freeze(try_catch, env_object)?;
                         globals.env = Some(v8::Global::new(try_catch, env_object));
                     }
                     globals.handle = Some(v8::Global::new(try_catch, handle));
@@ -1351,7 +1357,13 @@ impl IsolateSlot {
                 // `fetch` always has an `env`, empty without environment variables.
                 module::Entry::Fetch(fetcher) => {
                     let env_object = match env_object {
-                        Some(env_object) => env_object,
+                        Some(env_object) => {
+                            fetcher
+                                .bind(try_catch, env_object, bindings)
+                                .ok_or(EngineError::JsException)?;
+                            freeze(try_catch, env_object)?;
+                            env_object
+                        }
                         None => workers::empty_env(try_catch).ok_or(EngineError::JsException)?,
                     };
                     globals.env = Some(v8::Global::new(try_catch, env_object));
@@ -1409,8 +1421,12 @@ impl IsolateSlot {
             answers,
             failures,
         };
-        let (input, answer_by) = match input {
-            TurnInput::Call { input, answer_by } => (input, answer_by),
+        let (input, answer_by, wake) = match input {
+            TurnInput::Call {
+                input,
+                answer_by,
+                wake,
+            } => (input, answer_by, wake),
             TurnInput::Timer(number) => {
                 let fetcher = globals.fetcher.as_mut().ok_or(EngineError::UnknownTask)?;
                 return fetcher.fire(context_scope, &mut turn, number);
@@ -1418,6 +1434,10 @@ impl IsolateSlot {
             TurnInput::Responses(number, events) => {
                 let fetcher = globals.fetcher.as_mut().ok_or(EngineError::UnknownTask)?;
                 return fetcher.deliver(context_scope, &mut turn, number, events);
+            }
+            TurnInput::ResponseBody(number) => {
+                let fetcher = globals.fetcher.as_mut().ok_or(EngineError::UnknownTask)?;
+                return fetcher.collect_body(context_scope, &mut turn, number);
             }
         };
         // In both forms, a scope releases the Host's temporary handles, to the input and to
@@ -1432,7 +1452,7 @@ impl IsolateSlot {
                 let input = crate::json::parse_input(try_catch, input, reflect_own_keys, deadline)?;
                 check_operation_deadline(deadline)?;
                 let env = v8::Local::new(try_catch, env);
-                fetcher.enter(try_catch, &mut turn, input, env, answer_by)
+                fetcher.enter(try_catch, &mut turn, input, env, answer_by, wake)
             };
             return fetcher.finish(context_scope, &mut turn, called);
         }
@@ -1541,13 +1561,10 @@ pub(crate) fn is_syntax_error<'s>(
     }
 }
 
-/// How long one Initialize or one Invoke may run.
-pub(crate) const OPERATION_LIMIT: Duration = Duration::from_secs(1);
-
 /// An Initialize's deadline: its time, cut short by its caller's deadline.
 fn operation_deadline(entry: Instant, caller: Instant) -> Instant {
     entry
-        .checked_add(OPERATION_LIMIT)
+        .checked_add(times::get().initialize_time)
         .map_or(caller, |private| caller.min(private))
 }
 
@@ -1613,50 +1630,6 @@ extern "C" fn report_nothing(
     0
 }
 
-fn console_log_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    _return_value: v8::ReturnValue,
-) {
-    record_console(scope, args, "stdout");
-}
-
-fn console_error_callback(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    _return_value: v8::ReturnValue,
-) {
-    record_console(scope, args, "stderr");
-}
-
-fn record_console(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    level: &'static str,
-) {
-    // One that cannot be kept is not formatted either: the gap in the
-    // numbers is the whole of its report.
-    let Some(seq) = number_record() else {
-        return;
-    };
-
-    let mut message = String::new();
-    let count = usize::try_from(args.length()).unwrap_or(0);
-    for index in 0..count.min(MAX_CONSOLE_ARGUMENTS) {
-        if index > 0 {
-            push_bounded(&mut message, " ", MAX_CONSOLE_RECORD_BYTES);
-        }
-        let value = args.get(index as i32);
-        let formatted = console_value(scope, value);
-        push_bounded(&mut message, &formatted, MAX_CONSOLE_RECORD_BYTES);
-    }
-    if count > MAX_CONSOLE_ARGUMENTS {
-        push_bounded(&mut message, " …", MAX_CONSOLE_RECORD_BYTES);
-    }
-
-    keep_record(level, seq, message);
-}
-
 /// What a callback that V8 calls during a run needs to write a line on what was thrown.
 #[derive(Clone)]
 pub(crate) struct Reporting {
@@ -1716,7 +1689,7 @@ pub(crate) fn record_unless_stopped(run: &DeadlineToken, line: Option<String>) {
 
 /// Numbers the call's next console record. Every record is numbered when it is
 /// written, kept or not; the number is returned if the call may still keep it.
-fn number_record() -> Option<u64> {
+pub(crate) fn number_record() -> Option<u64> {
     CURRENT_CALL.with(|current| {
         let mut current = current.borrow_mut();
         let state = current.as_mut()?;
@@ -1726,7 +1699,7 @@ fn number_record() -> Option<u64> {
 }
 
 /// Keeps a numbered record, if the call still can.
-fn keep_record(level: &'static str, seq: u64, message: String) {
+pub(crate) fn keep_record(level: &'static str, seq: u64, message: String) {
     CURRENT_CALL.with(|current| {
         let mut current = current.borrow_mut();
         let Some(state) = current.as_mut() else {
@@ -1741,33 +1714,6 @@ fn keep_record(level: &'static str, seq: u64, message: String) {
             message,
         });
     });
-}
-
-fn console_value(scope: &v8::PinScope<'_, '_>, value: v8::Local<v8::Value>) -> String {
-    if value.is_function() {
-        return "[function]".to_owned();
-    }
-    if value.is_symbol() {
-        return "[symbol]".to_owned();
-    }
-    if value.is_big_int() {
-        return "[bigint]".to_owned();
-    }
-    if value.is_object() && !value.is_string() {
-        return "[object]".to_owned();
-    }
-    let Some(string) = value.to_string(scope) else {
-        return "[value]".to_owned();
-    };
-    // Each UTF-16 code unit takes at least one byte of UTF-8, so a longer
-    // string is over the bound without being measured. Measuring one makes V8
-    // flatten it: a copy of the whole string, however long.
-    if string.length() > MAX_CONSOLE_RECORD_BYTES
-        || string.utf8_length(scope) > MAX_CONSOLE_RECORD_BYTES
-    {
-        return "[large string]".to_owned();
-    }
-    string.to_rust_string_lossy(scope)
 }
 
 pub(crate) fn push_bounded(target: &mut String, value: &str, limit: usize) {

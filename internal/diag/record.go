@@ -175,11 +175,13 @@ var fieldValues = map[Field]map[string]bool{
 	FieldHostHeld:        set("true", "false"),
 	FieldBlocker:         set("poisoned", "permanent_reason", "create_in_flight", "host_held", "sandbox_retiring", "app_unsettled", "sandbox_fencing", ""),
 	FieldRetirementPhase: set("none", "cleanup", "pruning", "forgetting"),
-	FieldResource:        set("runtime_cgroup", "host_control_socket", "host_invoke_socket", "task_service_socket"),
-	FieldSource:          set("cli", "task_service", "abandoned", "bundle_gone", "manager", "host_pool", "supervisor", "front_registry"),
-	FieldOutcome:         set("failed", "unknown_outcome", "not_written", "stream_failed"),
-	FieldState:           set("UNKNOWN", "CREATED", "RUNNING", "STOPPED", "PAUSED", "PAUSING"),
-	FieldTarget:          set("task", "exec"),
+	FieldResource: set("runtime_cgroup", "host_control_socket", "host_invoke_socket", "task_service_socket",
+		// What a dedicated Host's user was kept out of (spawn.failed).
+		"gate_executable", "host_executable", "host_working_directory"),
+	FieldSource:  set("cli", "task_service", "abandoned", "bundle_gone", "manager", "host_pool", "supervisor", "front_registry"),
+	FieldOutcome: set("failed", "unknown_outcome", "not_written", "stream_failed"),
+	FieldState:   set("UNKNOWN", "CREATED", "RUNNING", "STOPPED", "PAUSED", "PAUSING"),
+	FieldTarget:  set("task", "exec"),
 	FieldStage: set("admitted", "dispatched", "handed", "written", "cancel_written", "intent_recorded", "confirmed", "reading",
 		"bootstrap", "validate", "publish", "received", "live_check", "write", "handler_started", "handler_done", "manager_call",
 		"intent", "cgroup", "exec", "commit", "ready", "config_sent", "commit_sent", "ready_received",
@@ -193,8 +195,9 @@ var fieldValues = map[Field]map[string]bool{
 		// Where a task service's start failed (taskservice.ManagedError).
 		"args", "bundle", "register", "bind", "serve",
 		// Where a dedicated Host's start failed: its unit's submission and
-		// commit (supervisor.SpawnDedicated).
-		"start",
+		// commit (supervisor.SpawnDedicated); "chdir" where its working
+		// directory could not be entered.
+		"start", "chdir",
 		// A refused Create's stages (api.Stage*) that no list above has.
 		api.StageAdmission, api.StageBeforeHost, api.StageBeforePrepare, api.StageDispatch),
 	FieldPhase: set("create_intent", "assigned", "prepare_issued", "start_issued", "started", "invoke_issued",
@@ -207,7 +210,7 @@ var fieldValues = map[Field]map[string]bool{
 	FieldRole:  set("host", "front", "task_service"),
 	FieldClass: classes,
 	FieldOption: set("-namespace", "-id", "-address", "-publish-binary", "-bundle", "-debug", "start", "delete", "invalid",
-		"--recover-only", "--debug", "--manager-ready-fd", "--runtime-dir", "--manager-socket", "--supervisor-cgroup-subtree",
+		"--recover-only", "--debug", "--manager-ready-fd", "--runtime-dir", "--manager-socket", "--supervisor-cgroup-subtree", "--supervisor-cgroup-fd",
 		"--gateway", "--placement", "--gateway-scope", "--dedicated", "--dedicated-host-user",
 		"--cgroup-driver", "--cgroup-root", "--policy-file", "--host-executable", "--host-user",
 		"--host-memory-max-bytes", "--worker-count", "--log", "--log-format", "--bundle-roots", "--stdio-roots", "--rootfs-roots", "--crio-exits-dir",
@@ -250,7 +253,7 @@ var (
 
 // configKey is the form of a key inside an object of the config file, named with
 // the object's: in option, and in the list of config_changed.
-const configKey = `(host|container|fetch)\.[a-z][a-z0-9_]{0,63}`
+const configKey = `(host|container|fetch|bindings|diagnostics|kubelet|request|http|manager|placement|transport)\.[a-z][a-z0-9_]{0,63}`
 
 var (
 	configKeyPattern  = regexp.MustCompile(`^` + configKey + `$`)

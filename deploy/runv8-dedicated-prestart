@@ -1,7 +1,7 @@
 #!/bin/sh
 # Prepares what the dedicated Manager checks at startup: its private runtime directory (the
 # journal inside it stays across restarts). Its cgroup subtree is prepared by
-# runv8-delegate-memory.
+# the Manager started by runv8-delegate-memory.
 set -eu
 # RUNV8_BUNDLE_ROOTS and RUNV8_STDIO_ROOTS are comma-separated lists, split at commas only. Every
 # element of both is checked before anything is made: one the Manager refuses (empty, relative,

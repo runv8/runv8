@@ -15,10 +15,9 @@ cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.(*managerControlSo
 cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.(*managerControlSocketOwner).CleanupOwned	"defer owner.mu.Unlock()"
 cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.(*managerControlSocketOwner).CleanupOwned	"defer owner.writerLock.mu.Unlock()"
 cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.(*managerControlSocketOwner).dumpRecord	"defer owner.mu.Unlock()"
-cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.chmodPinnedManagerSocket	"defer unix.Close(dirFD)"
 cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.readCurrentManagerStartTimeTicks	"defer unix.Close(rootFD)"
 cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.readCurrentManagerStartTimeTicks	"defer unix.Close(pidFD)"
-cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.readCurrentManagerStartTimeTicks	"defer file.Close()"
+cmd/runv8-manager/control_socket_owner_linux.go	runv8-manager.readManagerProcStat	"defer file.Close()"
 cmd/runv8-manager/crio_exits_linux.go	runv8-manager.openExitMarkersBelow	"defer unix.Close(fd)"
 cmd/runv8-manager/crio_exits_linux.go	runv8-manager.leaveCrioExits	"defer markers.Close()"
 cmd/runv8-manager/gateway_activation_handler_linux_amd64.go	runv8-manager.gatewayActivationHandler	"defer func() {\n\tif owned {\n\t\tfor _, fd := range fds {\n\t\t\t_ = unix.Close(fd)\n\t\t}\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
@@ -26,12 +25,21 @@ cmd/runv8-manager/gateway_activation_handler_linux_amd64.go	runv8-manager.gatewa
 cmd/runv8-manager/gateway_activation_handler_linux_amd64.go	runv8-manager.gatewayActivationHandler	"defer cancel()"
 cmd/runv8-manager/gateway_activation_handler_linux_amd64.go	runv8-manager.gatewayActivationHandler	"defer unix.Close(socketNS)"
 cmd/runv8-manager/gateway_activation_handler_linux_amd64.go	runv8-manager.gatewayActivationHandler	"defer unix.Close(podNS)"
-cmd/runv8-manager/gateway_start_linux.go	runv8-manager.startGateway	"defer unix.Close(fd)"
-cmd/runv8-manager/gateway_start_linux.go	runv8-manager.startGateway	"defer events.Close()"
+cmd/runv8-manager/install_stop_linux_amd64.go	runv8-manager.installStop	"defer unix.Close(root)"
+cmd/runv8-manager/install_stop_linux_amd64.go	runv8-manager.stopInstallUnit	"defer before.close()"	closes the pinned cgroup and parent descriptors and takes no lock
+cmd/runv8-manager/install_stop_linux_amd64.go	runv8-manager.removeInstallCgroupTree	"defer current.Close()"
+cmd/runv8-manager/install_stop_mounts_linux_amd64.go	runv8-manager.checkInstallMounts	"defer unix.Close(proc)"
+cmd/runv8-manager/install_stop_mounts_linux_amd64.go	runv8-manager.checkInstallMounts	"defer unix.Close(self)"
+cmd/runv8-manager/install_stop_mounts_linux_amd64.go	runv8-manager.checkInstallMounts	"defer unix.Close(init)"
+cmd/runv8-manager/install_stop_mounts_linux_amd64.go	runv8-manager.checkInstallMounts	"defer unix.Close(initRoot)"
+cmd/runv8-manager/install_stop_mounts_linux_amd64.go	runv8-manager.checkInstallMounts	"defer unix.Close(initHierarchy)"
+cmd/runv8-manager/install_stop_mounts_linux_amd64.go	runv8-manager.checkInstallMountView	"defer mountinfo.Close()"
 cmd/runv8-manager/log_file.go	runv8-manager.openLogFile	"defer unix.Close(dirfd)"
 cmd/runv8-manager/log_file.go	runv8-manager.checkAbsentLogPlace	"defer unix.Close(dirfd)"
 cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManager	"defer cancelLifetime()"
 cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManager	"defer cancelStartup()"
+cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManager	"defer closeStartupFile(&inheritedCgroup)"
+cmd/runv8-manager/main_linux_amd64.go	runv8-manager.runManagerSteps	"defer scope.close()"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*placementHandler).Open	"defer h.mu.Unlock()"
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*stopWaits).join	"defer s.mu.Unlock()"	stopWaits.mu is a leaf, never held while anything is waited for
 cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.(*stopWaits).leave	"defer s.mu.Unlock()"	stopWaits.mu is a leaf, never held while anything is waited for
@@ -47,7 +55,6 @@ cmd/runv8-manager/placement_server_linux_amd64.go	runv8-manager.runPlacement	"de
 cmd/runv8-manager/placement_socket_pin_linux.go	runv8-manager.storePlacementSocketPin	"defer func() {\n\tif !published {\n\t\t_ = unix.Unlinkat(owner.socketParentFD, stage, 0)\n\t}\n}()"
 cmd/runv8-manager/placement_socket_pin_linux.go	runv8-manager.placementPreviousOwnerAbsent	"defer unix.Close(root)"
 cmd/runv8-manager/placement_socket_pin_linux.go	runv8-manager.placementPreviousOwnerAbsent	"defer unix.Close(pidFD)"
-cmd/runv8-manager/placement_socket_pin_linux.go	runv8-manager.placementPreviousOwnerAbsent	"defer file.Close()"
 cmd/runv8-manager/placement_socket_pin_linux.go	runv8-manager.loadPlacementSocketPin	"defer file.Close()"
 cmd/runv8-manager/placement_sweep_linux_amd64.go	runv8-manager.(*placementHandler).deleteDead	"defer cancel()"
 cmd/runv8-manager/placement_sweep_linux_amd64.go	runv8-manager.(*placementHandler).sweepLoop	"defer timer.Stop()"
@@ -63,11 +70,20 @@ cmd/runv8-manager/readiness_linux.go	runv8-manager.(managerRunCleanup).finish	"d
 cmd/runv8-manager/runtime_writer_linux.go	runv8-manager.acquireManagerRuntimeWriterLock	"defer func() {\n\tif !locked {\n\t\t_ = unix.Close(fd)\n\t\t_ = unix.Close(runtimeDirFD)\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
 cmd/runv8-manager/runtime_writer_linux.go	runv8-manager.verifyManagerDirectoryPath	"defer unix.Close(pathFD)"
 cmd/runv8-manager/start_empty_linux.go	runv8-manager.startEmpty	"defer close(done)"
+cmd/runv8-manager/start_empty_linux.go	runv8-manager.startEmpty	"defer retryRoot.Close()"
+cmd/runv8-manager/start_empty_linux.go	runv8-manager.removeSingleAssignments	"defer directory.Close()"	closes the directory this function opened, whose File methods run synchronously in this goroutine
 cmd/runv8-manager/start_empty_linux.go	runv8-manager.removeWithinMount	"defer directory.Close()"
-cmd/runv8-manager/start_empty_linux.go	runv8-manager.ownCgroupPath	"defer file.Close()"
 cmd/runv8-manager/start_empty_linux.go	runv8-manager.eachCgroup	"defer directory.Close()"
 cmd/runv8-manager/start_empty_linux.go	runv8-manager.(*oldCgroup).in	"defer unix.Close(fd)"
-cmd/runv8-manager/start_empty_linux.go	runv8-manager.removeCgroupsBelow	"defer directory.Close()"
+cmd/runv8-manager/start_empty_linux.go	runv8-manager.(*oldCgroup).removeCgroupsBelow	"defer directory.Close()"
+cmd/runv8-manager/start_empty_linux.go	runv8-manager.(*oldCgroup).statCgroupName	"defer unix.Close(fd)"
+cmd/runv8-manager/startup_cgroup_linux.go	runv8-manager.openStartupCgroup	"defer alias.Close()"
+cmd/runv8-manager/startup_cgroup_linux.go	runv8-manager.prepareDelegatedMemory	"defer func() {\n\tif err != nil {\n\t\t_ = root.Close()\n\t}\n}()"
+cmd/runv8-manager/startup_cgroup_linux.go	runv8-manager.prepareDelegatedMemory	"defer subtreeControl.Close()"
+cmd/runv8-manager/startup_cgroup_linux.go	runv8-manager.prepareDelegatedMemory	"defer unitControl.Close()"
+cmd/runv8-manager/startup_cgroup_linux.go	runv8-manager.prepareDelegatedMemory	"defer unix.Close(unitFD)"
+cmd/runv8-manager/startup_cgroup_linux.go	runv8-manager.prepareStartupCgroup	"defer func() {\n\tif err != nil {\n\t\t_ = scope.close()\n\t}\n}()"
+cmd/runv8-manager/startup_cgroup_linux.go	runv8-manager.requireUnusedCgroup	"defer list.Close()"
 internal/bundle/gone_linux_amd64.go	bundle.gone	"defer unix.Close(rootFD)"
 internal/bundle/gone_linux_amd64.go	bundle.gone	"defer unix.Close(dirFD)"
 internal/bundle/identity_linux_amd64.go	bundle.ProbeBirthTime	"defer func() { err = errors.Join(err, unix.Close(fd)) }()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
@@ -120,7 +136,11 @@ internal/egress/dial.go	egress.(*Egress).dial	"defer ns.Close()"
 internal/egress/egress.go	egress.(*Egress).Road	"defer e.mu.Unlock()"
 internal/egress/egress.go	egress.(*road).serve	"defer e.endRoad(r)"
 internal/egress/egress.go	egress.(*road).serve	"defer r.cancel()"
-internal/egress/egress.go	egress.(*road).writeMessage	"defer func() { <-r.turn }()"
+internal/egress/egress.go	egress.(*road).writeCheckedMessage	"defer func() { <-r.turn }()"	takes back what the goroutine itself put in the channel, so it does not wait
+internal/egress/files.go	egress.(*road).file	"defer func() { <-r.reads }()"	takes back what the goroutine itself put in the channel, so it does not wait
+internal/egress/files.go	egress.openBinding	"defer unix.Close(rootFD)"	closes a descriptor the function owns
+internal/egress/files.go	egress.openBinding	"defer unix.Close(directory)"	closes a descriptor the function owns
+internal/egress/files.go	egress.openBinding	"defer source.Close()"	closes a descriptor the function owns
 internal/egress/front.go	egress.(*Egress).Front	"defer e.mu.Unlock()"
 internal/egress/front.go	egress.(*Egress).hostReady	"defer e.mu.Unlock()"
 internal/egress/front.go	egress.(*Egress).offer	"defer file.Close()"
@@ -132,6 +152,7 @@ internal/egress/names.go	egress.exchange	"defer socket.Close()"
 internal/egress/names.go	egress.exchange	"defer stop()"
 internal/egress/roots.go	egress.readRoots	"defer file.Close()"
 internal/egress/roots.go	egress.(*road).sendRoots	"defer func() { <-r.rootsTurn }()"
+internal/fsguard/socket_linux.go	fsguard.ChmodPinnedSocket	"defer unix.Close(dirFD)"
 internal/grant/grant.go	grant.New	"defer memory.Close()"
 internal/hostclient/client.go	hostclient.(*Client).releaseOutput	"defer c.mu.Unlock()"
 internal/hostclient/client.go	hostclient.(*Client).resolve	"defer c.mu.Unlock()"
@@ -159,12 +180,12 @@ internal/hostpool/directory_retirement.go	hostpool.(*Pool).cleanupHostDirectory	
 internal/hostpool/directory_retirement.go	hostpool.(*Pool).failedHostDirectoryAbsent	"defer unix.Close(runtimeFD)"
 internal/hostpool/directory_retirement.go	hostpool.(*Pool).failedHostDirectoryAbsent	"defer unix.Close(parent)"
 internal/hostpool/event_pump.go	hostpool.(*EventPumps).Start	"defer e.wg.Done()"
-internal/hostpool/event_pump.go	hostpool.(*EventPumps).Start#2	"defer e.wg.Done()"
+internal/hostpool/event_pump.go	hostpool.(*EventPumps).Start[2]	"defer e.wg.Done()"
 internal/hostpool/event_pump.go	hostpool.(*EventPumps).Start	"defer func() { cancel(); close(worker.done) }()"
 internal/hostpool/event_pump.go	hostpool.forwardLogs	"defer sweep.Stop()"
 internal/hostpool/event_pump.go	hostpool.(*EventPumps).Forget	"defer e.mu.Unlock()"
 internal/hostpool/failed_start.go	hostpool.(*Pool).retireFailedHostDirectory	"defer cancel()"
-internal/hostpool/failed_start.go	hostpool.(*Pool).retireFailedHostDirectory#2	"defer cancel()"
+internal/hostpool/failed_start.go	hostpool.(*Pool).retireFailedHostDirectory[2]	"defer cancel()"
 internal/hostpool/pool.go	hostpool.(*Pool).startGroup	"defer cancel()"
 internal/hostpool/retire.go	hostpool.(*CallGate).enter	"defer g.mu.Unlock()"
 internal/hostpool/retire.go	hostpool.(*CallGate).WaitIdle	"defer ticker.Stop()"
@@ -210,8 +231,8 @@ internal/manager/create_task.go	manager.(*createCall).reserveLocked	"defer m.unl
 internal/manager/create_task.go	manager.(*Manager).completeLateInfraStart	"defer m.mu.Unlock()"
 internal/manager/create_task.go	manager.(*createCall).awaitRecord	"defer timer.Stop()"
 internal/manager/delete_completion.go	manager.(*Manager).runSandboxDeletion	"defer m.mu.Unlock()"
-internal/manager/delete_completion.go	manager.(*Manager).runSandboxDeletion#2	"defer m.mu.Unlock()"
-internal/manager/delete_completion.go	manager.(*Manager).runSandboxDeletion#3	"defer m.mu.Unlock()"
+internal/manager/delete_completion.go	manager.(*Manager).runSandboxDeletion[2]	"defer m.mu.Unlock()"
+internal/manager/delete_completion.go	manager.(*Manager).runSandboxDeletion[3]	"defer m.mu.Unlock()"
 internal/manager/delete_dead.go	manager.(*Manager).beginDeleteDead	"defer lock.release()"	deadDeleteLock.release unlocks the Manager's lock and then the IPC server's: releases, does not wait
 internal/manager/delete_dead.go	manager.(*deleteCall).release	"defer m.mu.Unlock()"
 internal/manager/delete_dead.go	manager.(*deleteCall).await	"defer cancel()"
@@ -320,11 +341,11 @@ internal/manager/sandbox_orphan_retirement.go	manager.(*IPCServer).beginOrphanSa
 internal/manager/sandbox_retirement_forget.go	manager.(*Manager).finishSandboxRetirementWithPrune	"defer m.mu.Unlock()"
 internal/manager/sandbox_retirement_forget.go	manager.(*Manager).checkRetirementProcessConsumers	"defer m.mu.Unlock()"
 internal/manager/sandbox_retirement_worker.go	manager.(*Manager).runFinalSandboxRetirement	"defer m.mu.Unlock()"
-internal/manager/sandbox_retirement_worker.go	manager.(*Manager).runFinalSandboxRetirement#2	"defer m.mu.Unlock()"
+internal/manager/sandbox_retirement_worker.go	manager.(*Manager).runFinalSandboxRetirement[2]	"defer m.mu.Unlock()"
 internal/manager/start_task.go	manager.(*Manager).applyInitializeCall	"defer m.mu.Unlock()"
 internal/manager/task_gauges.go	manager.(*Manager).EgressTask	"defer m.mu.Unlock()"
 internal/manager/task_service_contact.go	manager.(*Manager).retainTaskServiceContactReply	"defer m.mu.Unlock()"
-internal/manager/task_service_contact.go	manager.(*Manager).retainTaskServiceContactReply#2	"defer m.mu.Unlock()"
+internal/manager/task_service_contact.go	manager.(*Manager).retainTaskServiceContactReply[2]	"defer m.mu.Unlock()"
 internal/manager/task_service_contact.go	manager.(*Manager).TaskServiceContact	"defer m.mu.Unlock()"
 internal/manager/task_service_contact.go	manager.(*Manager).taskServiceManagerDisconnected	"defer m.mu.Unlock()"
 internal/manager/task_service_contact.go	manager.(*Manager).clearTaskServiceContactsForProcess	"defer m.mu.Unlock()"
@@ -396,7 +417,6 @@ internal/placement/sandbox_assignment_linux.go	placement.StoreSandboxAssignment	
 internal/placement/sandbox_assignment_linux.go	placement.LoadSandboxAssignment	"defer unix.Close(dir)"
 internal/placement/sandbox_assignment_linux.go	placement.RemoveSandboxAssignment	"defer unix.Close(dir)"
 internal/placement/sandbox_assignment_linux.go	placement.RemoveSandboxAssignment	"defer assignmentFile.Close()"
-internal/placement/sandbox_assignment_linux.go	placement.loadSandboxAssignment	"defer func() {\n\tif f != nil {\n\t\tf.Close()\n\t}\n}()"
 internal/placement/sandbox_lock_linux.go	placement.AcquireSandboxPublicationLock	"defer unix.Close(dir)"
 internal/placement/sandbox_lock_linux.go	placement.AcquireSandboxLock	"defer unix.Close(dir)"
 internal/placement/sandbox_lock_linux.go	placement.AcquireExistingSandboxLock	"defer unix.Close(dir)"
@@ -444,6 +464,14 @@ internal/placement/sandbox_task_socket_linux.go	placement.checkTaskPublicationLo
 internal/placement/sandbox_task_socket_linux.go	placement.openPinnedTaskSocketDirectory	"defer func() {\n\tif !keep {\n\t\tunix.Close(records)\n\t\tif parent >= 0 {\n\t\t\tunix.Close(parent)\n\t\t}\n\t\tif directory >= 0 {\n\t\t\tunix.Close(directory)\n\t\t}\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
 internal/placement/sandbox_task_socket_linux.go	placement.verifyTaskSocketDirectoryPath	"defer unix.Close(root)"
 internal/placement/sandbox_task_socket_linux.go	placement.readTaskSocketPin	"defer f.Close()"
+internal/placement/switch_cleanup_linux.go	placement.(*switchCleanup).listAfterPublication	"defer listing.Close()"	closes the private directory listing after its synchronous reads have returned or unwound
+internal/placement/switch_cleanup_linux.go	placement.(*switchCleanup).removeAssignment	"defer unix.Close(lockFD)"	closes the descriptor this function owns and releases its flock
+internal/placement/switch_cleanup_linux.go	placement.(*switchCleanup).removeAssignment	"defer publication.Close()"	closes a private file used synchronously by this goroutine and releases its flock
+internal/placement/switch_cleanup_linux.go	placement.(*switchCleanup).removeAssignment[2]	"defer unix.Close(lockFD)"	closes the descriptor this function created and releases its flock
+internal/placement/switch_cleanup_linux.go	placement.(*switchCleanup).saveHandoff	"defer unix.Close(lockFD)"	closes the descriptor this function owns and releases its flock
+internal/placement/switch_cleanup_linux.go	placement.(*switchCleanup).saveHandoff	"defer publication.Close()"	closes a private file already read synchronously
+internal/placement/switch_handoff_linux.go	placement.RemoveReclaimedSandboxAssignment	"defer unix.Close(dir)"	closes the directory descriptor opened by this function
+internal/placement/switch_handoff_linux.go	placement.removeHandoffClaims	"defer listing.Close()"	closes the private directory listing after its synchronous reads have returned or unwound
 internal/placement/task_claim_linux.go	placement.recordedTaskBundles	"defer listing.Close()"
 internal/placement/task_claim_linux.go	placement.StoreTaskClaim	"defer unix.Close(dir)"
 internal/placement/task_claim_linux.go	placement.LoadTaskClaim	"defer unix.Close(dir)"
@@ -463,10 +491,11 @@ internal/podfront/http.go	podfront.inNetNS	"defer unix.Close(fd)"
 internal/podfront/http.go	podfront.BindPodHTTPIdentified	"defer func() {\n\tif fd >= 0 {\n\t\t_ = unix.Close(fd)\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
 internal/podfront/http.go	podfront.ActivatePodHTTP	"defer file.Close()"
 internal/podfront/http.go	podfront.(*httpFront).ServeHTTP	"defer cancel()"
+internal/podfront/http.go	podfront.(*httpFront).ServeHTTP	"defer release()"	returns the output reservation outside the HTTP server. The handler never holds the budget lock.
 internal/podfront/inproc.go	podfront.StartFront	"defer done()"
 internal/podfront/inproc.go	podfront.StartFront	"defer closeServing(server, served)"	the Front's body holds no lock: Close closes the server, Serve then returns and closes served, and neither takes a lock of the product
 internal/podfront/registry.go	podfront.(*Registry).listening	"defer r.mu.Unlock()"
-internal/podfront/registry.go	podfront.(*Registry).listening#2	"defer r.mu.Unlock()"
+internal/podfront/registry.go	podfront.(*Registry).listening[2]	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.(*Registry).FrontSocket	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.(*Registry).SetInvoke	"defer r.mu.Unlock()"
 internal/podfront/registry.go	podfront.(*Registry).runEnsure	"defer r.workers.Done()"
@@ -517,11 +546,15 @@ internal/supervisor/confirm_failed_retired_linux_amd64.go	supervisor.(*Superviso
 internal/supervisor/dedicated_end_linux_amd64.go	supervisor.(*Supervisor).killRecordedLeaf	"defer leaf.Close()"
 internal/supervisor/forget_failed_retired_linux_amd64.go	supervisor.(*Supervisor).ForgetFailedRetired	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/supervisor/forget_retired_linux_amd64.go	supervisor.(*Supervisor).ForgetRetired	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
-internal/supervisor/host_noswap_linux_amd64.go	supervisor.(*Supervisor).CheckHostNoSwap	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
-internal/supervisor/host_noswap_linux_amd64.go	supervisor.(*Supervisor).CheckHostNoSwap	"defer syscall.Close(pidfd)"
-internal/supervisor/host_noswap_linux_amd64.go	supervisor.(*Supervisor).CheckHostNoSwap	"defer leaf.Close()"
+internal/supervisor/host_noswap_linux_amd64.go	supervisor.(*Supervisor).observeHostNoSwap	"defer leaf.Close()"
 internal/supervisor/host_noswap_linux_amd64.go	supervisor.checkHostNoSwapFiles	"defer tasks.Close()"
 internal/supervisor/nonroot_linux_amd64.go	supervisor.prepareNonrootHost	"defer func() {\n\tfor _, fd := range fds {\n\t\tif fd >= 0 {\n\t\t\t_ = unix.Close(fd)\n\t\t}\n\t}\n}()"	the cleanup of this function: closes descriptors it owns (the close system call) and takes no lock
+internal/supervisor/observation_linux_amd64.go	supervisor.(*Supervisor).checkProcessObservation	"defer unlock()"	keylock unlock: returns the token to its channel, then updates the lock's map under the leaf Set.mu
+internal/supervisor/observation_linux_amd64.go	supervisor.(*Supervisor).checkProcessObservation	"defer unix.Close(pidfd)"
+internal/supervisor/observation_linux_amd64.go	supervisor.(*Supervisor).pinObservation	"defer unlock()"	keylock unlock: returns the token to its channel, then updates the lock's map under the leaf Set.mu
+internal/supervisor/observation_linux_amd64.go	supervisor.(*Supervisor).pinObservation	"defer s.state.mu.Unlock()"
+internal/supervisor/observation_linux_amd64.go	supervisor.(*Supervisor).finishObservation	"defer unlock()"	keylock unlock: returns the token to its channel, then updates the lock's map under the leaf Set.mu
+internal/supervisor/observation_linux_amd64.go	supervisor.(*Supervisor).finishObservation	"defer s.state.mu.Unlock()"
 internal/supervisor/pod_linux_amd64.go	supervisor.proveGroupEmpty	"defer func() {\n\tvar failure *exitProofFailure\n\tif lastPopulated && errors.As(err, &failure) && failure.reason == \"not_empty_deadline\" {\n\t\tobserve(diag.EventCgroupNotEmpty, \"\")\n\t}\n}()"	calls observe, a diagnostic emit that never waits
 internal/supervisor/pod_linux_amd64.go	supervisor.recordedPIDGone	"defer syscall.Close(fd)"
 internal/supervisor/processes_linux_amd64.go	supervisor.(*Supervisor).putRecord	"defer s.state.mu.Unlock()"
@@ -532,18 +565,18 @@ internal/supervisor/removed_cgroup_linux_amd64.go	supervisor.recordedProcessGone
 internal/supervisor/removed_cgroup_linux_amd64.go	supervisor.(*Supervisor).removeDecodedCgroup	"defer parent.Close()"
 internal/supervisor/settle_failed_spawn_linux_amd64.go	supervisor.(*Supervisor).SettleFailedSpawn	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/supervisor/settle_failed_spawn_linux_amd64.go	supervisor.(*Supervisor).SettleFailedSpawn	"defer cancel()"
-internal/supervisor/supervisor_linux_amd64.go	supervisor.newWithHandleKernel	"defer func() {\n\tif closeOnError {\n\t\t_ = rootFD.Close()\n\t}\n}()"
-internal/supervisor/supervisor_linux_amd64.go	supervisor.newWithHandleKernel	"defer func() {\n\tif closeOnError {\n\t\t_ = mountFD.Close()\n\t}\n}()"
+internal/supervisor/startup_cgroup_linux.go	supervisor.verifyStartupCgroupPath	"defer alias.Close()"
+internal/supervisor/startup_cgroup_linux.go	supervisor.verifyStartupCgroupPath	"defer currentMount.Close()"
 internal/supervisor/supervisor_linux_amd64.go	supervisor.(*Supervisor).Spawn	"defer func() {\n\tif spawnErr != nil {\n\t\tif s.state.cfg.Diag != nil {\n\t\t\ts.logSpawnFailed(identity, stage, spawnErr)\n\t\t}\n\t}\n}()"	Supervisor.logSpawnFailed builds a diagnostic record and emits it: diaglog.Writer.Emit, own mutex and a queue that drops when full
 internal/supervisor/supervisor_linux_amd64.go	supervisor.(*Supervisor).Spawn	"defer cancel()"
 internal/supervisor/supervisor_linux_amd64.go	supervisor.(*Supervisor).Spawn	"defer cgroupFD.Close()"
 internal/supervisor/supervisor_linux_amd64.go	supervisor.(*Supervisor).Spawn	"defer placeholder.Close()"
 internal/supervisor/supervisor_linux_amd64.go	supervisor.(*Supervisor).Spawn	"defer close(exitLog.ready)"
+internal/supervisor/supervisor_linux_amd64.go	supervisor.New	"defer func() {\n\tif closeOnError {\n\t\t_ = mountFD.Close()\n\t}\n}()"
+internal/supervisor/supervisor_linux_amd64.go	supervisor.New	"defer func() {\n\tif closeOnError {\n\t\t_ = rootFD.Close()\n\t}\n}()"
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).managedFor	"defer s.state.mu.Unlock()"
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).verifyCgroupMembership	"defer cgroupFD.Close()"
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).rollbackSpawn	"defer cancel()"
-internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).checkLiveIdentity	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
-internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).checkLiveIdentity	"defer syscall.Close(pidfd)"
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).Fence	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).Fence	"defer cancel()"
 internal/supervisor/supervisor_linux_runtime.go	supervisor.(*Supervisor).AcknowledgeExit	"defer unlock()"	keylock unlock: sends the token back into its one-slot channel, which has room, then takes Set.mu for a map update; Set.mu is a leaf, never held while anything is waited for
@@ -573,6 +606,7 @@ internal/supervisor/systemd_submit_linux_amd64.go	supervisor.submitDedicated	"de
 internal/supervisor/systemd_submit_linux_amd64.go	supervisor.(*dedicatedAttempt).run	"defer func() {\n\tif err != nil {\n\t\tgate.Close()\n\t}\n}()"	verifiedDedicatedGate.Close closes the gate's descriptors
 internal/supervisor/systemd_submit_linux_amd64.go	supervisor.(*dedicatedAttempt).settle	"defer cancel()"
 internal/supervisor/systemd_submit_linux_amd64.go	supervisor.waitChannelEOF	"defer stop()"
+internal/supervisor/systemd_unitprobe_linux_amd64.go	supervisor.VerifyManagerDelegation	"defer bus.Close()"	systembus.Conn.Close joins its reader after closing the socket. This caller holds no lock used by the connection.
 internal/supervisor/systemd_unitprobe_linux_amd64.go	supervisor.systemdAbsent	"defer cancel()"
 internal/supervisor/systemd_unitprobe_linux_amd64.go	supervisor.systemdAbsent	"defer bus.Close()"	systembus.Conn.Close: takes Conn.mu for a short section and releases it; stops the AfterFunc (its callback poison also takes Conn.mu, which Close no longer holds when it waits for the callback) and waits for the reader goroutine, which ends when raw.Close() closes the socket (a drain goroutine keeps it from blocking on c.msgs); none of them takes a lock the caller of Close holds
 internal/systembus/private_linux.go	systembus.dial	"defer close(c.aborted)"

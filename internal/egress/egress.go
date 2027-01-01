@@ -5,7 +5,8 @@
 // on it for a connection, which the Manager makes in the Pod's network namespace
 // and passes back; names are resolved as the Pod's /etc/hosts and
 // /etc/resolv.conf say. The TLS of an https: request is the Host's, which the
-// Manager gives the certificate authorities the node trusts (roots.go).
+// Manager gives the certificate authorities the node trusts (roots.go). The
+// Host also asks on the road for the files of a module's bindings (files.go).
 package egress
 
 import (
@@ -23,14 +24,29 @@ import (
 
 // Config is what the egress needs of the Manager.
 type Config struct {
-	// Task tells, of a task that still runs, its sandbox and bundle.
-	Task func(hostproto.TaskKey) (sandboxID, bundleDir string, ok bool)
+	// Task tells what the requests of a task's calls go through, to the Host
+	// that runs it and no other, while its module runs: host is the one whose
+	// road asks.
+	Task func(host any, key hostproto.TaskKey) (TaskInfo, bool)
+	// KubeletRoot is the directory the kubelet keeps the Pods' volumes under.
+	KubeletRoot string
+	// Bindings limits the file reads of each Host.
+	Bindings BindingLimits
 	// NetNS returns a new descriptor of a sandbox's Pod network namespace.
 	NetNS func(sandboxID string) (*os.File, error)
 	// Front returns the socket the sandbox's Front of that run listens on.
 	Front func(sandboxID, runID string) (FrontSocket, bool)
 	// Diag takes the egress's records; nil records nothing.
 	Diag *diaglog.Writer
+}
+
+// TaskInfo is what the requests of one task's calls go through.
+type TaskInfo struct {
+	SandboxID, BundleDir string
+	// PodUID and Volumes are the task's bindings, not to be changed: Volumes
+	// has, of each name, its directory under the volumes of the Pod.
+	PodUID  string
+	Volumes map[string]string
 }
 
 // Egress serves the roads of the Hosts.
@@ -55,6 +71,9 @@ type task struct {
 	cancel  context.CancelFunc
 	sandbox string
 	road    *road
+	// podUID and volumes are those of TaskInfo.
+	podUID  string
+	volumes map[string]string
 
 	namesOnce sync.Once
 	names     names
@@ -67,6 +86,9 @@ const (
 	failedConnect byte = 2
 	failedNetwork byte = 3
 	failedRequest byte = 4
+	// Of a file of a binding: there is none of that name, or it could not be read.
+	failedMissing byte = 5
+	failedRead    byte = 6
 )
 
 // failure is an error with the kind the Host is told.
@@ -92,13 +114,31 @@ const (
 	roadHeader  = 16
 	roadConnect = 'C'
 	roadCancel  = 'X'
+	roadFile    = 'F'
 	roadOpened  = 'O'
 	roadRefused = 'N'
 	// The Host reads its road: sockets may be passed on it.
 	roadReady = 'R'
 	// The certificate authorities the node trusts (roots.go).
 	roadRoots = 'A'
+
+	// A sequence and three short strings make a TaskKey.
+	roadTaskKeyBytes = 8 + 3*(2+hostproto.MaxIdentifierBytes)
+	// The Host's fetch URL parser accepts a host name of at most 253 bytes.
+	maxFetchHostBytes = 253
+	// A timeout, a port, a short host name, and a TaskKey.
+	connectRequestBytes = roadHeader + 4 + 2 + 2 + maxFetchHostBytes + roadTaskKeyBytes
+
+	// FileRequestOverhead counts the header, deadline, TaskKey and the two
+	// length prefixes of a file request, excluding its binding name and key.
+	FileRequestOverhead = roadHeader + 8 + 2 + 2 + roadTaskKeyBytes
 )
+
+// RoadRequestBytes is the largest message a Host can send on the road,
+// given the validated name and key limits of its file requests.
+func RoadRequestBytes(nameBytes, keyBytes uint32) int {
+	return max(connectRequestBytes, FileRequestOverhead+int(nameBytes)+int(keyBytes))
+}
 
 // A write of the road has no time of its own: it waits, for the writes ahead and
 // then for room, until the road is closed. A Host that reads nothing is found by
@@ -119,6 +159,9 @@ type road struct {
 
 	mu       sync.Mutex
 	connects map[uint64]context.CancelFunc
+
+	// reads holds the files of bindings under way (files.go).
+	reads chan struct{}
 
 	// rootsTurn holds the one who gives the Host the node's certificate
 	// authorities; rootsSent, its to read and write, is what the Host has.
@@ -157,7 +200,7 @@ func (e *Egress) roadLocked(host roadOpener) *road {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &road{egress: e, host: host, conn: socket, ctx: ctx, cancel: cancel, turn: make(chan struct{}, 1),
-		connects: make(map[uint64]context.CancelFunc), rootsTurn: make(chan struct{}, 1)}
+		connects: make(map[uint64]context.CancelFunc), reads: make(chan struct{}, int(e.config.Bindings.ConcurrentReads)), rootsTurn: make(chan struct{}, 1)}
 	e.roads[host] = r
 	// Before e.mu is released, so ahead of every other message of the road. The
 	// road is empty, so this write does not wait for room while e.mu is held.
@@ -171,12 +214,15 @@ func (r *road) serve() {
 	e, socket := r.egress, r.conn
 	defer e.endRoad(r)
 	defer r.cancel()
-	buffer := make([]byte, 4<<10)
+	buffer := make([]byte, e.config.Bindings.RoadRequestBytes)
 	control := make([]byte, syscall.CmsgSpace(4*4))
 	for {
-		n, oobn, _, _, err := socket.ReadMsgUnix(buffer, control)
+		n, oobn, flags, _, err := socket.ReadMsgUnix(buffer, control)
 		files := received(control[:oobn])
-		if err != nil || n < roadHeader {
+		// A message that was cut, or is not as long as its header says, ends the
+		// road: its front may still read as another message.
+		if err != nil || n < roadHeader || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 ||
+			binary.LittleEndian.Uint32(buffer[4:]) != uint32(n-roadHeader) {
 			closeAll(files)
 			return
 		}
@@ -187,6 +233,10 @@ func (r *road) serve() {
 		switch {
 		case kind == roadConnect && len(files) == 0:
 			if !r.connect(number, buffer[roadHeader:n]) {
+				return
+			}
+		case kind == roadFile && len(files) == 0:
+			if !r.file(number, buffer[roadHeader:n]) {
 				return
 			}
 		case kind == roadCancel && len(files) == 0:
@@ -239,9 +289,15 @@ func closeAll(files []*os.File) {
 // not even that is lost. An attempt that has ended, with attempt, gets no answer,
 // and that is no failure of the road.
 func (r *road) send(attempt context.Context, kind, argument byte, number uint64, passed *os.File) {
-	err := r.writeMessage(attempt, kind, argument, number, nil, passed)
+	r.sendAnswer(attempt, kind, argument, number, passed, nil)
+}
+
+// A binding read's answer uses the road as its attempt, so it can still send
+// a refusal after the read or task ends.
+func (r *road) sendAnswer(attempt context.Context, kind, argument byte, number uint64, passed *os.File, bindingCheck func() error) {
+	err := r.writeCheckedMessage(attempt, kind, argument, number, nil, passed, bindingCheck)
 	if err != nil && passed != nil {
-		err = r.writeMessage(attempt, roadRefused, failedNetwork, number, nil, nil)
+		err = r.writeCheckedMessage(attempt, roadRefused, failedNetwork, number, nil, nil, bindingCheck)
 	}
 	if err != nil {
 		r.lose(err)
@@ -270,6 +326,10 @@ func (r *road) write(kind, argument byte, number uint64, passed *os.File) error 
 // an attempt waits for its turn only while attempt lives, and is not written for
 // one that has ended, which is no error.
 func (r *road) writeMessage(attempt context.Context, kind, argument byte, number uint64, body []byte, passed *os.File) error {
+	return r.writeCheckedMessage(attempt, kind, argument, number, body, passed, nil)
+}
+
+func (r *road) writeCheckedMessage(attempt context.Context, kind, argument byte, number uint64, body []byte, passed *os.File, bindingCheck func() error) error {
 	message := make([]byte, roadHeader, roadHeader+len(body))
 	message[0], message[1] = kind, argument
 	binary.LittleEndian.PutUint32(message[4:], uint32(len(body)))
@@ -286,7 +346,7 @@ func (r *road) writeMessage(attempt context.Context, kind, argument byte, number
 		return nil
 	}
 	if passed == nil {
-		return r.put(message, nil)
+		return r.put(message, nil, bindingCheck)
 	}
 	raw, err := passed.SyscallConn()
 	if err != nil {
@@ -294,7 +354,7 @@ func (r *road) writeMessage(attempt context.Context, kind, argument byte, number
 	}
 	var sent error
 	if err := raw.Control(func(fd uintptr) {
-		sent = r.put(message, syscall.UnixRights(int(fd)))
+		sent = r.put(message, syscall.UnixRights(int(fd)), bindingCheck)
 	}); err != nil {
 		return err
 	}
@@ -303,7 +363,7 @@ func (r *road) writeMessage(attempt context.Context, kind, argument byte, number
 
 // put sends one message once there is room for it, or fails once the road is
 // closed, at either end.
-func (r *road) put(message, rights []byte) error {
+func (r *road) put(message, rights []byte, bindingCheck func() error) error {
 	raw, err := r.conn.SyscallConn()
 	if err != nil {
 		return err
@@ -311,6 +371,19 @@ func (r *road) put(message, rights []byte) error {
 	var sent error
 	if err := raw.Write(func(fd uintptr) bool {
 		for {
+			// Run after the turn and any socket wait, including after each
+			// interrupted send or a retry for a full socket. A binding
+			// answer has only a header, so a refusal can replace it here.
+			if bindingCheck != nil {
+				if r.ctx.Err() != nil {
+					sent = nil
+					return true
+				}
+				if err := bindingCheck(); err != nil {
+					message[0], message[1] = roadRefused, kindOf(err)
+					rights = nil
+				}
+			}
 			sent = syscall.Sendmsg(int(fd), message, rights, nil, syscall.MSG_DONTWAIT|syscall.MSG_NOSIGNAL)
 			if !errors.Is(sent, syscall.EINTR) {
 				return !errors.Is(sent, syscall.EAGAIN)
@@ -351,10 +424,11 @@ func (e *Egress) TaskEnded(key hostproto.TaskKey) {
 	}
 }
 
-// taskOf returns the state of the requests of a task that still runs.
+// taskOf returns the state of the requests of a task that the road's Host runs,
+// while its module runs.
 func (r *road) taskOf(key hostproto.TaskKey) (*task, error) {
 	gone := &failure{failedNetwork, errors.New("the task does not run")}
-	sandbox, bundle, ok := r.egress.config.Task(key)
+	info, ok := r.egress.config.Task(r.host, key)
 	if !ok {
 		return nil, gone
 	}
@@ -362,13 +436,14 @@ func (r *road) taskOf(key hostproto.TaskKey) (*task, error) {
 	t := r.egress.tasks[key]
 	if t == nil {
 		ctx, cancel := context.WithCancel(r.ctx)
-		t = &task{ctx: ctx, cancel: cancel, sandbox: sandbox, bundle: bundle, road: r}
+		t = &task{ctx: ctx, cancel: cancel, sandbox: info.SandboxID, bundle: info.BundleDir, road: r,
+			podUID: info.PodUID, volumes: info.Volumes}
 		r.egress.tasks[key] = t
 	}
 	r.egress.mu.Unlock()
 	// The task may have ended meanwhile: its end is told after its record says
 	// so.
-	if _, _, ok := r.egress.config.Task(key); !ok {
+	if _, ok := r.egress.config.Task(r.host, key); !ok {
 		r.egress.TaskEnded(key)
 		return nil, gone
 	}

@@ -94,6 +94,7 @@ COMPONENTS
   Rust crate zmij 1.0.23  [MIT]
   Rust crate zoneinfo64 0.3.0  [Unicode-3.0]
   Rust standard library 1.100.1  [MIT OR Apache-2.0]
+  Unicode URL data 18.0.0  [Unicode-3.0]
   V8 15.8.62.23  [BSD-3-Clause]
   V8: FP16 782eea126dc5  [MIT]
   V8: array-sort (third_party/v8/builtins) bundled with V8  [Python-2.0 (see text)]
@@ -108,12 +109,12 @@ COMPONENTS
   libc++abi 440f88852530  [Apache-2.0 WITH LLVM-exception]
   rusty_v8 (the v8 crate) 158.1.0  [MIT]
   simdutf f7356eed293f  [Apache-2.0 OR MIT]
+  sphlib 15b6b8d8f3e4  [MIT]
   workerd d414dccaea47  [Apache-2.0]
 
 CODE TAKEN INTO RUNV8'S OWN SOURCES
 
-These files of runv8-host hold code of another project, changed for runv8. The header of each
-lists the changes in full. The license texts are below.
+These files of runv8-host contain code from other projects. The license texts are below.
 
 workerd, https://github.com/cloudflare/workerd, commit d414dccaea47e4ce00b4e9019739efab0c1120f6  [Apache-2.0]
 Copyright (c) 2017-2026 Cloudflare, Inc.
@@ -129,6 +130,37 @@ Copyright (c) 2017-2026 Cloudflare, Inc.
     with the node's certificate authorities or those of webpki-roots; no platform verifier,
     client certificates, extra trust or server side; no session resumption; ring alone
     verifies signatures; HTTP/1.1 only.
+
+sphlib, https://github.com/pornin/sphlib, commit 15b6b8d8f3e4a43c58ba102d712fa6b8a3317035  [MIT]
+Copyright (c) 2007-2011  Projet RNRT SAPHIR
+Changes and upstream checksums are recorded in host/vendor/sphlib/README.md.
+
+  host/vendor/sphlib/c/sha1.c, from c/sha1.c
+    SHA-1.
+
+  host/vendor/sphlib/c/sha2.c, from c/sha2.c
+    SHA-256 and SHA-224.
+
+  host/vendor/sphlib/c/sha2big.c, from c/sha2big.c
+    SHA-384 and SHA-512.
+
+  host/vendor/sphlib/c/md_helper.c, from c/md_helper.c
+    Shared digest update and finalization code.
+
+  host/vendor/sphlib/c/sph_sha1.h, from c/sph_sha1.h
+    SHA-1 declarations.
+
+  host/vendor/sphlib/c/sph_sha2.h, from c/sph_sha2.h
+    SHA-2 declarations.
+
+  host/vendor/sphlib/c/sph_types.h, from c/sph_types.h
+    Shared types and utilities.
+
+UNICODE DATA GENERATED INTO RUNV8'S OWN SOURCES
+
+host/src/workers/web_api/url_idna_data.js contains data from the Unicode Character Database
+and the IDNA Mapping Table for Unicode Technical Standard 46. The sources, version and
+checksums are recorded in tools/unicode-idna/manifest.json. The Unicode license text is below.
 
 
 ==============================================================================
@@ -36405,6 +36437,53 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ==============================================================================
 
 Used by:
+  Unicode URL data 18.0.0 (LICENSE.txt)
+
+------------------------------------------------------------------------------
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2027 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+
+==============================================================================
+
+Used by:
   V8 15.8.62.23 (LICENSE)
 
 ------------------------------------------------------------------------------
@@ -38300,3 +38379,59 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+
+Used by:
+  sphlib 15b6b8d8f3e4 (LICENSE)
+
+------------------------------------------------------------------------------
+
+Copyright (c) 2007-2011  Projet RNRT SAPHIR
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+
+Used by:
+  sphlib 15b6b8d8f3e4 (sph_types.h)
+
+------------------------------------------------------------------------------
+
+Copyright (c) 2007-2010  Projet RNRT SAPHIR
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

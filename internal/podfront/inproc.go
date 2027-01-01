@@ -2,7 +2,6 @@ package podfront
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,12 +10,15 @@ import (
 	"sync"
 
 	"github.com/runv8/runv8/internal/bundle"
+	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/rolerun"
+	"github.com/runv8/runv8/internal/timing"
 )
 
 // DirectInvoke runs one Front request for sandboxID in the Manager's own
-// process. A non-empty code is an RPC error code with its message.
-type DirectInvoke func(ctx context.Context, sandboxID, requestID, inputJSON string) (output json.RawMessage, code, message string)
+// process. The Front owns any returned output reservation. A non-empty code
+// is an RPC error code with its message.
+type DirectInvoke func(ctx context.Context, sandboxID, requestID, inputJSON string) (output hostproto.InvokeResult, release func(), code, message string)
 
 var errInvalidFront = errors.New("invalid Front configuration")
 
@@ -41,6 +43,9 @@ type FrontConfig struct {
 	// listener and connections close. The Front returns only once the channel it
 	// returns, unless nil, is closed. It may be called before the Front is ready.
 	Ending func(rolerun.Identity) <-chan struct{}
+	// Times are those in force: how long the header of a request can take and
+	// how long its answer is waited for.
+	Times timing.Times
 }
 
 // endingListener runs the Front's end before net/http learns that the accepting has failed:
@@ -136,7 +141,8 @@ func StartFront(ctx context.Context, cfg FrontConfig) (*rolerun.Handle, error) {
 			}
 			reporting := &reportingListener{Listener: socket, runs: cfg.Runner, identity: identity, every: acceptReportInterval}
 			server, served := serveHTTPWith(&endingListener{Listener: reporting, end: end},
-				&httpFront{sandboxID: cfg.SandboxID, direct: cfg.Invoke})
+				&httpFront{sandboxID: cfg.SandboxID, direct: cfg.Invoke, answerTime: cfg.Times.HTTPAnswerTime()},
+				cfg.Times.ReadHeaderTimeout)
 			accepting, closing = served, server
 			// The run ends only after the accepting has ended.
 			defer closeServing(server, served)

@@ -25,6 +25,29 @@ const CUT: &str = "\u{2026}";
 /// A thrown value, and what V8 noted of the throw.
 pub(crate) type Caught<'s> = (v8::Local<'s, v8::Value>, Option<v8::Local<'s, v8::Message>>);
 
+struct DomExceptionKey(v8::Global<v8::Private>);
+
+/// Only the built-in Web API kit can pass a newly made Error and its private fields here.
+pub(crate) fn remember_dom_exception<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _result: v8::ReturnValue,
+) {
+    let Ok(error) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        return;
+    };
+    let key = match scope.get_slot::<DomExceptionKey>() {
+        Some(key) => v8::Local::new(scope, &key.0),
+        None => {
+            let key = v8::Private::new(scope, None);
+            let global = v8::Global::new(scope, key);
+            scope.set_slot(DomExceptionKey(global));
+            key
+        }
+    };
+    let _ = error.set_private(scope, key, args.get(1));
+}
+
 /// How far past the isolate's heap limit V8 may go while a line is written. A module of 1 MiB of
 /// line breaks takes about 8 MiB of line table, the largest there can be; the most measured for
 /// writing a line, under the conditions tried, was 8.4 MiB. The rest is margin.
@@ -247,9 +270,16 @@ fn describe<'s>(
     } else if let Ok(string) = v8::Local::<v8::String>::try_from(value) {
         push_string(scope, line, string, limit)
     } else if let Ok(object) = v8::Local::<v8::Object>::try_from(value) {
+        let (name, message) = match dom_exception_fields(scope, object) {
+            Some((name, message)) => (Some(name), Some(message)),
+            None => (
+                data_string(scope, object, "name"),
+                data_string(scope, object, "message"),
+            ),
+        };
         // The name and message of an error, as `Error.prototype.toString` joins them.
-        let name = data_string(scope, object, "name").filter(|name| name.length() > 0);
-        let message = data_string(scope, object, "message").filter(|text| text.length() > 0);
+        let name = name.filter(|name| name.length() > 0);
+        let message = message.filter(|text| text.length() > 0);
         match (name, message) {
             (Some(name), Some(message)) => {
                 push_string(scope, line, name, limit)
@@ -272,6 +302,28 @@ fn describe<'s>(
         }
         line.push_str(CUT);
     }
+}
+
+fn dom_exception_fields<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    error: v8::Local<'s, v8::Object>,
+) -> Option<(v8::Local<'s, v8::String>, v8::Local<'s, v8::String>)> {
+    let key = scope.get_slot::<DomExceptionKey>()?;
+    if error.is_proxy() || !error.is_native_error() {
+        return None;
+    }
+    let key = v8::Local::new(scope, &key.0);
+    if !error.has_private(scope, key)? {
+        return None;
+    }
+    // The kit stores a private, null-prototype record with both fields as own data properties.
+    let fields = v8::Local::<v8::Object>::try_from(error.get_private(scope, key)?).ok()?;
+    let name = v8::String::new(scope, "name")?;
+    let message = v8::String::new(scope, "message")?;
+    Some((
+        fields.get(scope, name.into())?.try_into().ok()?,
+        fields.get(scope, message.into())?.try_into().ok()?,
+    ))
 }
 
 /// Adds what of `text` fits; false if that is not all of it.

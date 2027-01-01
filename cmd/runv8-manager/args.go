@@ -17,9 +17,11 @@ import (
 	"github.com/runv8/runv8/internal/criruntime"
 	"github.com/runv8/runv8/internal/diag"
 	"github.com/runv8/runv8/internal/hostpool"
+	"github.com/runv8/runv8/internal/launchsvc"
 	"github.com/runv8/runv8/internal/manager"
 	"github.com/runv8/runv8/internal/podcgroup"
 	"github.com/runv8/runv8/internal/supervisor"
+	"github.com/runv8/runv8/internal/timing"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,11 +34,26 @@ const (
 	defaultHostOverheadBytes          = uint64(128 << 20)
 	defaultContainerHeapBytes         = uint64(64 << 20)
 	defaultRSSAdmissionThresholdBytes = uint64(5 << 30)
-	// Of fetch(): the most a response's body may have, and the most requests a
-	// call may make, as many as on Workers' Free plan.
-	defaultFetchResponseBodyBytes = uint64(8 << 20)
-	defaultFetchRequestsPerCall   = uint64(50)
-	maxPolicyBytes                = 64 << 10
+	// The limits of one Workers call.
+	defaultFetchResponseBodyBytes  = uint64(8 << 20)
+	defaultFetchRequestsPerCall    = uint64(50)
+	defaultFetchConcurrentRequests = uint64(6)
+	defaultMaxTimers               = uint64(10000)
+	// File bindings and their rejection messages.
+	defaultBindingFileBytes           = uint64(1 << 20)
+	defaultBindingNameBytes           = uint64(128)
+	defaultBindingKeyBytes            = uint64(1024)
+	defaultBindingVolumeBytes         = uint64(unix.NAME_MAX)
+	defaultBindingConcurrentReads     = uint64(4)
+	defaultBindingCopyChunkBytes      = uint64(32 << 10)
+	defaultBindingReadOverhead        = uint64(4 << 10)
+	defaultBindingReadRetries         = uint64(1)
+	defaultBindingDiagnosticNameBytes = uint64(160)
+	// Concurrent activations per Gateway listener.
+	defaultMaxActivations = 32
+	// Where the kubelet keeps the Pods' volumes (its --root-dir).
+	defaultKubeletRoot = "/var/lib/kubelet"
+	maxPolicyBytes     = 64 << 10
 )
 
 type managerOptions struct {
@@ -44,19 +61,23 @@ type managerOptions struct {
 	// dedicated (--dedicated): this Manager takes only the Pods of the
 	// dedicated handler (api.DedicatedRuntimeHandler), each on a Host of its
 	// own in its Pod's cgroup, and serves them from a runtime directory of its own.
-	dedicated        bool
-	runtimeDir       string
-	managerSocket    string
-	supervisorCgroup string
-	cgroupDriver     string
-	cgroupRoot       string
-	policyFile       string
-	hostExecutable   string
-	hostUser         *hostpool.HostUser
-	// dedicatedHostUser is the user a dedicated Host (one Pod's own) runs as
-	// (--dedicated-host-user=UID:GID); hostUser is only the shared Hosts'.
-	// Without it this Manager takes no dedicated Pod.
-	dedicatedHostUser *hostpool.HostUser
+	dedicated          bool
+	runtimeDir         string
+	managerSocket      string
+	supervisorCgroup   string
+	supervisorCgroupFD int
+	cgroupDriver       string
+	cgroupRoot         string
+	policyFile         string
+	hostExecutable     string
+	hostUser           *hostpool.HostUser
+	// dedicatedHostUser is whether this Manager takes dedicated Pods, whose
+	// Hosts run as dynamic users (--dedicated-host-user=dynamic); hostUser is
+	// only the shared Hosts'. Without the option it takes none.
+	dedicatedHostUser hostpool.DedicatedUser
+	// dedicatedHostIDs says that --dedicated-host-user gave UID:GID, which
+	// turns dedicated Pods on as dynamic does and names no user.
+	dedicatedHostIDs bool
 	// bundleRoots are trusted roots of startup bundles besides the runtime
 	// directory (--bundle-roots, comma-separated), such as CRI-O's storage.
 	bundleRoots []string
@@ -98,6 +119,26 @@ type managerOptions struct {
 	rssAdmissionThresholdBytes uint64
 	fetchResponseBodyBytes     uint64
 	fetchRequestsPerCall       uint64
+	fetchConcurrentRequests    uint64
+	maxTimers                  uint64
+	managerResponseBytes       uint64
+	maxLaunchConnections       uint64
+	maxActivations             uint64
+	kubeletRoot                string
+	times                      timing.Times
+
+	bindingFileBytes           uint64
+	bindingNameBytes           uint64
+	bindingKeyBytes            uint64
+	bindingVolumeBytes         uint64
+	bindingConcurrentReads     uint64
+	bindingCopyChunkBytes      uint64
+	bindingReadOverhead        uint64
+	bindingReadRetries         uint64
+	bindingDiagnosticNameBytes uint64
+	// The effective copy buffer and road request size are derived in settleSettings.
+	bindingEffectiveCopyChunkBytes int
+	bindingRoadRequestBytes        int
 }
 
 // errNoLongerSupported marks an option or policy value the Manager refuses
@@ -111,6 +152,11 @@ var errRuntimeDirTooLong = errors.New("too long for the task service socket of a
 
 // errReservedName marks a configured path at a name that is written over.
 var errReservedName = errors.New("a name runv8 itself uses")
+
+// errDynamicHostUser refuses a --host-user whose UID or GID systemd may also
+// give to a unit with a dynamic user: the two processes could then signal each
+// other.
+var errDynamicHostUser = errors.New("a shared Host takes an ID of its own")
 
 // errPlacementHostMemory refuses a placement Manager a --host-memory-max-bytes
 // other than the default.
@@ -144,6 +190,22 @@ func defaultManagerOptions() managerOptions {
 		rssAdmissionThresholdBytes: defaultRSSAdmissionThresholdBytes,
 		fetchResponseBodyBytes:     defaultFetchResponseBodyBytes,
 		fetchRequestsPerCall:       defaultFetchRequestsPerCall,
+		fetchConcurrentRequests:    defaultFetchConcurrentRequests,
+		maxTimers:                  defaultMaxTimers,
+		bindingFileBytes:           defaultBindingFileBytes,
+		bindingNameBytes:           defaultBindingNameBytes,
+		bindingKeyBytes:            defaultBindingKeyBytes,
+		bindingVolumeBytes:         defaultBindingVolumeBytes,
+		bindingConcurrentReads:     defaultBindingConcurrentReads,
+		bindingCopyChunkBytes:      defaultBindingCopyChunkBytes,
+		bindingReadOverhead:        defaultBindingReadOverhead,
+		bindingReadRetries:         defaultBindingReadRetries,
+		bindingDiagnosticNameBytes: defaultBindingDiagnosticNameBytes,
+		managerResponseBytes:       uint64(manager.DefaultManagerResponseBytes),
+		maxLaunchConnections:       launchsvc.DefaultMaxLaunchConnections,
+		maxActivations:             defaultMaxActivations,
+		kubeletRoot:                defaultKubeletRoot,
+		times:                      timing.Default(),
 		workerCount:                defaultWorkerCount(),
 		deadDeleteTimeout:          4 * time.Second,
 		abandonedSandboxAfter:      time.Hour,
@@ -268,6 +330,16 @@ func parseArgs(args []string) (managerOptions, error) {
 	if options.dedicated && (options.placement || options.gateway) {
 		return refusedManagerOption("--dedicated", errors.New("--dedicated cannot be used with --placement or --gateway"))
 	}
+	if value, ok := values["supervisor-cgroup-fd"]; ok {
+		fd, err := strconv.ParseUint(value, 10, 31) // Linux file descriptors are non-negative C ints.
+		if err != nil || fd <= uint64(os.Stderr.Fd()) {
+			return refusedManagerOption("--supervisor-cgroup-fd", errors.New("--supervisor-cgroup-fd must name an inherited directory descriptor beyond standard error"))
+		}
+		if options.placement || options.gateway {
+			return refusedManagerOption("--supervisor-cgroup-fd", errors.New("--supervisor-cgroup-fd is only for single and dedicated Managers"))
+		}
+		options.supervisorCgroupFD = int(fd)
+	}
 	if _, ok := values["policy-file"]; ok && options.gateway {
 		// A Gateway decides nothing: the placement Manager hands it the group of each Pod.
 		return refusedManagerOption("--policy-file", errors.New("a Gateway reads no policy"))
@@ -311,19 +383,30 @@ func parseArgs(args []string) (managerOptions, error) {
 		}
 		options.configFile = value
 	}
-	for _, user := range []struct {
-		name   string
-		target **hostpool.HostUser
-	}{{"host-user", &options.hostUser}, {"dedicated-host-user", &options.dedicatedHostUser}} {
-		value, ok := values[user.name]
-		if !ok {
-			continue
-		}
+	if value, ok := values["host-user"]; ok {
 		parsed, err := parseHostUser(value)
 		if err != nil {
-			return refusedManagerOption("--"+user.name, fmt.Errorf("--%s must be UID:GID with positive decimal IDs", user.name))
+			return refusedManagerOption("--host-user", errors.New("--host-user must be UID:GID with positive decimal IDs"))
 		}
-		*user.target = parsed
+		options.hostUser = parsed
+	}
+	if value, ok := values["dedicated-host-user"]; ok {
+		if value != "dynamic" {
+			if _, err := parseHostUser(value); err != nil {
+				return refusedManagerOption("--dedicated-host-user", errors.New("--dedicated-host-user must be dynamic, or UID:GID with positive decimal IDs"))
+			}
+			options.dedicatedHostIDs = true
+		}
+		options.dedicatedHostUser = hostpool.DedicatedDynamic
+	}
+	if user := options.hostUser; user != nil {
+		if id, value := "UID", user.UID; supervisor.IsDynamicID(value) || supervisor.IsDynamicID(user.GID) {
+			if !supervisor.IsDynamicID(value) {
+				id, value = "GID", user.GID
+			}
+			return refusedManagerOption("--host-user", fmt.Errorf("--host-user: %s %d is one of %d to %d, which systemd hands to dynamic users: %w",
+				id, value, supervisor.DynamicIDMin, supervisor.DynamicIDMax, errDynamicHostUser))
+		}
 	}
 	if value, ok := values["abandoned-sandbox-after"]; ok {
 		parsed, err := time.ParseDuration(value)
@@ -395,7 +478,7 @@ func parseArgs(args []string) (managerOptions, error) {
 	}
 	for name := range values {
 		switch name {
-		case "gateway-scope", "runtime-dir", "manager-socket", "supervisor-cgroup-subtree", "cgroup-driver", "cgroup-root", "policy-file", "host-executable", "host-user", "dedicated-host-user", "host-memory-max-bytes", "worker-count", "log", "log-format", "bundle-roots", "stdio-roots", "rootfs-roots", "crio-exits-dir", "dead-delete-timeout", "abandoned-sandbox-after", "host-startup-budget", "config-file":
+		case "gateway-scope", "runtime-dir", "manager-socket", "supervisor-cgroup-subtree", "supervisor-cgroup-fd", "cgroup-driver", "cgroup-root", "policy-file", "host-executable", "host-user", "dedicated-host-user", "host-memory-max-bytes", "worker-count", "log", "log-format", "bundle-roots", "stdio-roots", "rootfs-roots", "crio-exits-dir", "dead-delete-timeout", "abandoned-sandbox-after", "host-startup-budget", "config-file":
 		default:
 			return refusedManagerOption("--"+name, fmt.Errorf("unknown option --%s", name))
 		}

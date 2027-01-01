@@ -13,12 +13,12 @@ import (
 	"os"
 	"time"
 
-	"encoding/json"
 	"github.com/runv8/runv8/internal/api"
 	"github.com/runv8/runv8/internal/hostpool"
 	"github.com/runv8/runv8/internal/hostproto"
 	"github.com/runv8/runv8/internal/launchsvc"
 	"github.com/runv8/runv8/internal/supervisor"
+	"github.com/runv8/runv8/internal/timing"
 )
 
 // Sentinels shared with the management API live in internal/api; these are the
@@ -125,6 +125,7 @@ type CreateRequest struct {
 	BundleDigest   string            `json:"bundle_digest"`
 	CodeUTF8       string            `json:"code_utf8"`
 	Env            map[string]string `json:"env,omitempty"`
+	Bindings       *bundle.Bindings  `json:"bindings,omitempty"`
 	HeapBytes      uint64            `json:"heap_bytes"`
 	SharingGroup   string            `json:"sharing_group,omitempty"`
 	Stdout         string            `json:"stdout,omitempty"`
@@ -200,7 +201,7 @@ type SandboxResolver interface {
 	SetHandlers(failed func(context.Context, FrontIdentity) error, ending func(FrontIdentity) <-chan struct{}) error
 	// SetInvoke installs the call that answers the Fronts' requests
 	// (DirectFrontInvoke).
-	SetInvoke(func(ctx context.Context, sandboxID, requestID, inputJSON string) (output json.RawMessage, code, message string)) error
+	SetInvoke(func(ctx context.Context, sandboxID, requestID, inputJSON string) (output hostproto.InvokeResult, release func(), code, message string)) error
 	Ensure(ctx context.Context, sandboxID string, pod *podcgroup.Target) (FrontIdentity, error)
 	Resolve(ctx context.Context, sandboxID string) (FrontIdentity, error)
 	Stop(ctx context.Context, sandboxID string) error
@@ -219,7 +220,7 @@ var _ HostPool = (*hostpool.Pool)(nil)
 type ProcessSupervisor interface {
 	// RejectUnknownPopulated fails if a cgroup under the supervisor's subtree
 	// still holds a process this Manager did not start.
-	RejectUnknownPopulated() error
+	RejectUnknownPopulated(context.Context) error
 	Fence(ctx context.Context, identity supervisor.ProcessIdentity) (supervisor.Evidence, error)
 	CheckLive(ctx context.Context, identity supervisor.ProcessIdentity) error
 	// CheckHostNoSwap is local read-only admission, never exit evidence.
@@ -260,13 +261,23 @@ type Config struct {
 	HostMemoryMaxBytes uint64
 	Limits             BudgetLimits
 	// Fetch is what each Host is started with of fetch().
-	Fetch                 hostpool.FetchLimits
+	Fetch hostpool.FetchLimits
+	// BindingLimits checks declarations. HostBindings starts each Host with the
+	// limits for reading those bindings.
+	BindingLimits         bundle.BindingLimits
+	HostBindings          hostpool.BindingLimits
 	RuntimeDir            string
 	TaskServiceRuntimeDir string
 	ManagerSocket         string
 	StartupTimeout        time.Duration
 	DeadDeleteTimeout     time.Duration
 	AbandonedSandboxAfter time.Duration
+	// Times are the command's, those in force: the deadlines of a request and of
+	// the end of a container; none has a default here.
+	Times timing.Times
+	// ManagerResponseBytes limits Invoke output held for HTTP delivery in this
+	// process. Zero uses DefaultManagerResponseBytes.
+	ManagerResponseBytes int64
 	// Handlers says which runtime handlers' Pods this Manager takes at
 	// bootstrap; the zero value is the shared handler alone.
 	Handlers Handlers

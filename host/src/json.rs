@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use crate::host_runtime::room::{Hold, OutputReserve, reserve_output};
 use crate::{EngineError, wire};
 
 const MAX_DEPTH: usize = 512;
@@ -96,15 +97,125 @@ pub(crate) fn serialize_output<'s>(
     reflect_own_keys: v8::Local<'s, v8::Function>,
     deadline: Instant,
 ) -> Result<Vec<u8>, Unsent> {
+    serialize_unheld(scope, value, reflect_own_keys, deadline, false)
+}
+
+/// Serializes a private Worker packet, interpreting its string body as a USVString.
+pub(crate) fn serialize_worker_response<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    reflect_own_keys: v8::Local<'s, v8::Function>,
+    deadline: Instant,
+) -> Result<Vec<u8>, Unsent> {
+    serialize_unheld(scope, value, reflect_own_keys, deadline, true)
+}
+
+fn serialize_unheld<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    reflect_own_keys: v8::Local<'s, v8::Function>,
+    deadline: Instant,
+    normalize_body: bool,
+) -> Result<Vec<u8>, Unsent> {
     let mut writer = Writer {
         // Empty: every byte of it is asked for where the request may be refused.
         bytes: Vec::new(),
         deadline,
+        held: None,
+        no_room: false,
+        normalize_body,
     };
-    let root_key: v8::Local<'s, v8::Value> = v8::String::empty(scope).into();
-    let root = resolve(scope, value, root_key, deadline, 0, false)?;
-    write_json(scope, root, reflect_own_keys, &mut writer, None, 0)?;
+    serialize(scope, value, reflect_own_keys, &mut writer)?;
     Ok(writer.bytes)
+}
+
+pub(crate) enum HeldWriteError {
+    Unsent(Unsent),
+    NoRoom,
+}
+
+/// Writes metadata for a collected HTTP body using the body's existing hold.
+pub(crate) fn serialize_held<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    reflect_own_keys: v8::Local<'s, v8::Function>,
+    deadline: Instant,
+    held: &Hold,
+) -> Result<Vec<u8>, HeldWriteError> {
+    let mut writer = Writer {
+        bytes: Vec::new(),
+        deadline,
+        held: Some(held),
+        no_room: false,
+        normalize_body: false,
+    };
+    match serialize(scope, value, reflect_own_keys, &mut writer) {
+        Ok(()) => Ok(writer.bytes),
+        Err(_) if writer.no_room => Err(HeldWriteError::NoRoom),
+        Err(error) => Err(HeldWriteError::Unsent(error)),
+    }
+}
+
+fn serialize<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+    reflect_own_keys: v8::Local<'s, v8::Function>,
+    writer: &mut Writer<'_>,
+) -> Result<(), Unsent> {
+    let root_key: v8::Local<'s, v8::Value> = v8::String::empty(scope).into();
+    let root = resolve(scope, value, root_key, writer.deadline, 0, false)?;
+    write_json(scope, root, reflect_own_keys, writer, None, 0)
+}
+
+/// Adds a text body if it fits the old output representation. Both buffers stay charged.
+pub(crate) fn try_write_response_text(
+    metadata: &mut Vec<u8>,
+    body: &[u8],
+    held: &Hold,
+    deadline: Instant,
+) -> Result<bool, HeldWriteError> {
+    const FIELD: &[u8] = b",\"body\":\"";
+    const END: &[u8] = b"\"}";
+    if std::str::from_utf8(body).is_err() {
+        return Ok(false);
+    }
+    let failure = |error| HeldWriteError::Unsent(Unsent::Failed(error));
+    let Some(prefix) = metadata.len().checked_sub(1) else {
+        return Err(failure(EngineError::InvalidJson));
+    };
+    let mut length = prefix + FIELD.len() + body.len() + END.len();
+    let runs = || body.split_inclusive(|&byte| escapes_json_byte(byte));
+    for run in runs() {
+        check_deadline(deadline).map_err(failure)?;
+        if let Some(&last) = run.last().filter(|&&byte| escapes_json_byte(byte)) {
+            length += escaped_char(char::from(last), &mut [0; 6]).len() - 1;
+        }
+        if length > wire::MAX_JSON_BYTES {
+            return Ok(false);
+        }
+    }
+    match reserve_output(metadata, held, length) {
+        Ok(()) => {}
+        Err(OutputReserve::TooLarge) => return Ok(false),
+        Err(OutputReserve::NoRoom) => return Err(HeldWriteError::NoRoom),
+        Err(OutputReserve::Allocation) => return Err(failure(EngineError::OutOfMemory)),
+    }
+    metadata.truncate(prefix);
+    metadata.extend_from_slice(FIELD);
+    for run in runs() {
+        check_deadline(deadline).map_err(failure)?;
+        if let Some((&last, prefix)) = run
+            .split_last()
+            .filter(|(last, _)| escapes_json_byte(**last))
+        {
+            metadata.extend_from_slice(prefix);
+            metadata.extend_from_slice(escaped_char(char::from(last), &mut [0; 6]));
+        } else {
+            metadata.extend_from_slice(run);
+        }
+    }
+    metadata.extend_from_slice(END);
+    Ok(true)
 }
 
 fn validate_parsed<'s>(
@@ -254,12 +365,15 @@ fn is_length_key(scope: &v8::PinScope<'_, '_>, key: v8::Local<v8::String>) -> bo
         ]
 }
 
-struct Writer {
+struct Writer<'a> {
     bytes: Vec<u8>,
     deadline: Instant,
+    held: Option<&'a Hold>,
+    no_room: bool,
+    normalize_body: bool,
 }
 
-impl Writer {
+impl Writer<'_> {
     fn append(&mut self, value: &[u8]) -> Result<(), EngineError> {
         check_deadline(self.deadline)?;
         let new_len = self
@@ -270,9 +384,21 @@ impl Writer {
         if new_len > wire::MAX_JSON_BYTES {
             return Err(EngineError::TooLarge);
         }
-        self.bytes
-            .try_reserve(value.len())
-            .map_err(|_| EngineError::OutOfMemory)?;
+        if let Some(held) = self.held {
+            match reserve_output(&mut self.bytes, held, new_len) {
+                Ok(()) => {}
+                Err(OutputReserve::TooLarge) => return Err(EngineError::TooLarge),
+                Err(OutputReserve::NoRoom) => {
+                    self.no_room = true;
+                    return Err(EngineError::TooLarge);
+                }
+                Err(OutputReserve::Allocation) => return Err(EngineError::OutOfMemory),
+            }
+        } else {
+            self.bytes
+                .try_reserve(value.len())
+                .map_err(|_| EngineError::OutOfMemory)?;
+        }
         self.bytes.extend_from_slice(value);
         Ok(())
     }
@@ -281,6 +407,7 @@ impl Writer {
         &mut self,
         scope: &v8::PinScope<'s, '_>,
         value: v8::Local<'s, v8::String>,
+        normalize: bool,
     ) -> Result<(), EngineError> {
         check_deadline(self.deadline)?;
         let length = value.length();
@@ -334,11 +461,11 @@ impl Writer {
                         self.append_char(ch)?;
                         continue;
                     }
-                    self.append_surrogate_escape(high)?;
+                    self.append_lone_surrogate(high, normalize)?;
                 }
                 match unit {
                     0xd800..=0xdbff => pending_high_surrogate = Some(unit),
-                    0xdc00..=0xdfff => self.append_surrogate_escape(unit)?,
+                    0xdc00..=0xdfff => self.append_lone_surrogate(unit, normalize)?,
                     _ => {
                         let ch = char::from_u32(u32::from(unit)).ok_or(EngineError::InvalidJson)?;
                         self.append_char(ch)?;
@@ -348,12 +475,15 @@ impl Writer {
             offset += chunk_len;
         }
         if let Some(high) = pending_high_surrogate {
-            self.append_surrogate_escape(high)?;
+            self.append_lone_surrogate(high, normalize)?;
         }
         self.append(b"\"")
     }
 
-    fn append_surrogate_escape(&mut self, unit: u16) -> Result<(), EngineError> {
+    fn append_lone_surrogate(&mut self, unit: u16, normalize: bool) -> Result<(), EngineError> {
+        if normalize {
+            return self.append_char(char::REPLACEMENT_CHARACTER);
+        }
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let value = u32::from(unit);
         let escaped = [
@@ -368,33 +498,30 @@ impl Writer {
     }
 
     fn append_char(&mut self, ch: char) -> Result<(), EngineError> {
-        match ch {
-            '"' => self.append(b"\\\"")?,
-            '\\' => self.append(b"\\\\")?,
-            '\u{0008}' => self.append(b"\\b")?,
-            '\u{000c}' => self.append(b"\\f")?,
-            '\n' => self.append(b"\\n")?,
-            '\r' => self.append(b"\\r")?,
-            '\t' => self.append(b"\\t")?,
-            ch if ch <= '\u{001f}' => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let value = ch as u32;
-                let escaped = [
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[((value >> 4) & 0xf) as usize],
-                    HEX[(value & 0xf) as usize],
-                ];
-                self.append(&escaped)?;
-            }
-            ch => {
-                let mut encoded = [0; 4];
-                self.append(ch.encode_utf8(&mut encoded).as_bytes())?;
-            }
+        self.append(escaped_char(ch, &mut [0; 6]))
+    }
+}
+
+fn escapes_json_byte(byte: u8) -> bool {
+    byte < b' ' || byte == b'"' || byte == b'\\'
+}
+
+fn escaped_char(ch: char, buffer: &mut [u8; 6]) -> &[u8] {
+    match ch {
+        '"' => b"\\\"",
+        '\\' => b"\\\\",
+        '\u{0008}' => b"\\b",
+        '\u{000c}' => b"\\f",
+        '\n' => b"\\n",
+        '\r' => b"\\r",
+        '\t' => b"\\t",
+        ch if ch <= '\u{001f}' => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let value = ch as usize;
+            *buffer = [b'\\', b'u', b'0', b'0', HEX[value >> 4], HEX[value & 0xf]];
+            buffer
         }
-        Ok(())
+        ch => ch.encode_utf8(buffer).as_bytes(),
     }
 }
 
@@ -548,7 +675,7 @@ fn write_json<'s>(
             let text = bounded_string(scope, text, writer.deadline)?;
             return Ok(writer.append(text.as_bytes())?);
         }
-        Json::String(string) => return Ok(writer.string(scope, string)?),
+        Json::String(string) => return Ok(writer.string(scope, string, false)?),
         Json::Array(array) => (array.into(), Some(array)),
         Json::Object(object) => (object, None),
     };
@@ -667,6 +794,11 @@ fn write_object<'s>(
     let deadline = writer.deadline;
     let array_proxy = is_array_proxy(scope, object);
     let keys = own_keys(scope, reflect_own_keys, object.into(), deadline)?;
+    let body_key = if depth == 0 && writer.normalize_body {
+        Some(v8::String::new(scope, "body").ok_or(EngineError::JsException)?)
+    } else {
+        None
+    };
     let mut emitted = 0usize;
     writer.append(b"{")?;
     visit_key_indices(
@@ -721,8 +853,13 @@ fn write_object<'s>(
                 writer.append(b",")?;
             }
             emitted += 1;
-            writer.string(scope, key)?;
+            writer.string(scope, key, false)?;
             writer.append(b":")?;
+            if body_key.is_some_and(|body_key| key.string_equals(body_key))
+                && let Json::String(text) = child
+            {
+                return Ok(writer.string(scope, text, true)?);
+            }
             write_json(
                 scope,
                 child,

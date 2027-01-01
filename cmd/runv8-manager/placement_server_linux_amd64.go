@@ -523,7 +523,7 @@ func (h *placementHandler) reclaimAssignment(ctx context.Context, route placemen
 	if err := checkManagerContext(ctx); err != nil {
 		return -1, err
 	}
-	if err := placement.RemoveSandboxAssignment(h.assignmentsDir, h.runtimeDir, lockFD, route); err != nil {
+	if err := placement.RemoveReclaimedSandboxAssignment(ctx, h.assignmentsDir, h.runtimeDir, lockFD, publication, route); err != nil {
 		return -1, err
 	}
 	keep = true
@@ -682,7 +682,7 @@ func runPlacement(ctx, startup context.Context, options managerOptions, policy m
 	if exits != nil {
 		h.endedRuns = exits.EndedRuns("", func(err error, count int) { logs.writer.Emit(manager.ExitNoticeFailed(err, count)) })
 	}
-	server := launchsvc.NewServer(h, &h.mu, func() bool { return h.stopped }, listener, nil)
+	server := launchsvc.NewServer(h, &h.mu, func() bool { return h.stopped }, listener, nil, int(options.maxLaunchConnections))
 	server.AdoptSocketOwner(adapter, identity)
 	sweepCtx, stopSweep := context.WithCancel(ctx)
 	cleanup.stopServer = func() error {

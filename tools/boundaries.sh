@@ -66,6 +66,7 @@ cmd/runv8-manager -> internal/dedicatedjournal
 cmd/runv8-manager -> internal/diag
 cmd/runv8-manager -> internal/diaglog
 cmd/runv8-manager -> internal/egress
+cmd/runv8-manager -> internal/fsguard
 cmd/runv8-manager -> internal/hostpool
 cmd/runv8-manager -> internal/hostproto
 cmd/runv8-manager -> internal/keylock
@@ -78,9 +79,12 @@ cmd/runv8-manager -> internal/privatedir
 cmd/runv8-manager -> internal/rolerun
 cmd/runv8-manager -> internal/supervisor
 cmd/runv8-manager -> internal/taskservice
+cmd/runv8-manager -> internal/timing
 internal/api -> internal/bundle
 internal/bundle -> internal/criruntime
+internal/bundle -> internal/hostproto
 internal/bundle -> internal/jsontext
+internal/bundle -> internal/podcgroup
 internal/dedicatedjournal -> internal/fsguard
 internal/dedicatedjournal -> internal/hostproto
 internal/dedicatedjournal -> internal/podcgroup
@@ -99,6 +103,7 @@ internal/hostclient -> internal/diaglog
 internal/hostclient -> internal/grant
 internal/hostclient -> internal/hostproto
 internal/hostclient -> internal/logbuf
+internal/hostclient -> internal/timing
 internal/hostpool -> internal/api
 internal/hostpool -> internal/diag
 internal/hostpool -> internal/diaglog
@@ -109,6 +114,7 @@ internal/hostpool -> internal/hostproto
 internal/hostpool -> internal/logbuf
 internal/hostpool -> internal/privatedir
 internal/hostpool -> internal/supervisor
+internal/hostpool -> internal/timing
 internal/hostproto -> internal/jsontext
 internal/launchsvc -> internal/api
 internal/launchsvc -> internal/bundle
@@ -128,6 +134,7 @@ internal/manager -> internal/podcgroup
 internal/manager -> internal/privatedir
 internal/manager -> internal/rolerun
 internal/manager -> internal/supervisor
+internal/manager -> internal/timing
 internal/placement -> internal/bundle
 internal/placement -> internal/fsguard
 internal/placement -> internal/keylock
@@ -141,12 +148,14 @@ internal/podfront -> internal/keylock
 internal/podfront -> internal/podcgroup
 internal/podfront -> internal/rolerun
 internal/podfront -> internal/supervisor
+internal/podfront -> internal/timing
 internal/rolerun -> internal/diag
 internal/rolerun -> internal/diaglog
 internal/stdio -> internal/api
 internal/supervisor -> internal/dedicatedjournal
 internal/supervisor -> internal/diag
 internal/supervisor -> internal/diaglog
+internal/supervisor -> internal/fsguard
 internal/supervisor -> internal/hostproto
 internal/supervisor -> internal/keylock
 internal/supervisor -> internal/podcgroup
@@ -156,6 +165,7 @@ internal/taskservice -> internal/bundle
 internal/taskservice -> internal/criruntime
 internal/taskservice -> internal/diag
 internal/taskservice -> internal/diaglog
+internal/taskservice -> internal/fsguard
 internal/taskservice -> internal/logbuf
 internal/taskservice -> internal/placement
 internal/taskservice -> internal/privatedir

@@ -15,6 +15,7 @@
 //!   cannot: by a P-521 key, or with SHA-512 by a P-256 or P-384 key. They fail here.
 //! - `http/1.1` is the one protocol offered, and errors are `io::Error`.
 
+use std::borrow::Cow;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -66,17 +67,64 @@ pub(super) fn set_roots(pem: &[u8]) {
     *lock(&CONFIG) = config;
 }
 
+/// `pem` with a line break between a `-----END CERTIFICATE-----` that starts its line and a
+/// `-----BEGIN CERTIFICATE-----` right after it, as `cat` joins two files of which the first ends
+/// without one. `rustls` reads one marker of a line and would pass over the certificate that follows
+/// without a word. Everything else stays as it is: a marker broken out of a line that is a comment
+/// would start a certificate that never ends, and none of the bundle would be read.
+fn break_joined_markers(pem: &[u8]) -> Cow<'_, [u8]> {
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    const JOINED: &[u8] = b"-----END CERTIFICATE----------BEGIN CERTIFICATE-----";
+    let mut out = Vec::new();
+    let mut copied = 0;
+    for (at, window) in pem.windows(JOINED.len()).enumerate() {
+        if window == JOINED && (at == 0 || matches!(pem[at - 1], b'\n' | b'\r')) {
+            let begin = at + END.len();
+            out.extend_from_slice(&pem[copied..begin]);
+            out.push(b'\n');
+            copied = begin;
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(pem);
+    }
+    out.extend_from_slice(&pem[copied..]);
+    Cow::Owned(out)
+}
+
+fn node_certificates(pem: &[u8]) -> Vec<CertificateDer<'static>> {
+    let Ok(original) = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>() else {
+        return Vec::new();
+    };
+    let Cow::Owned(repaired) = break_joined_markers(pem) else {
+        return original;
+    };
+    let Ok(repaired) = CertificateDer::pem_slice_iter(&repaired).collect::<Result<Vec<_>, _>>()
+    else {
+        return original;
+    };
+
+    // Splitting the markers can also change what comes from a later PEM block.
+    // Keep the repair only if every original DER entry still appears in order.
+    let mut remaining = repaired.iter();
+    if original
+        .iter()
+        .all(|cert| remaining.any(|next| next == cert))
+    {
+        repaired
+    } else {
+        original
+    }
+}
+
 /// The certificate authorities of a bundle. Of one that is not PEM all through, or holds no
 /// certificate that can be read, there are none: `https:` connections fail until another bundle
 /// comes, and no other list stands in for it. Nothing of the text is recorded. What is said to be
 /// left out is what was PEM and could not be read as a certificate: of a bundle that is not PEM
 /// all through, nothing.
 fn node_roots(pem: &[u8]) -> RootCertStore {
-    let certificates = CertificateDer::pem_slice_iter(pem)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_default();
     let mut roots = RootCertStore::empty();
-    let (taken, left) = roots.add_parsable_certificates(certificates);
+    let (taken, left) = roots.add_parsable_certificates(node_certificates(pem));
     say(Roots::Node { taken, left });
     roots
 }

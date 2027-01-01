@@ -126,6 +126,8 @@ type Service struct {
 	// rootfsRoots are the trusted roots of rootfs sources: the runtime
 	// directory and the Manager's configured roots.
 	rootfsRoots   []string
+	kubeletRoot   string
+	bindingLimits bundle.BindingLimits
 	rootfsReader  rootfsSourceReader
 	rootfsErr     error
 	address       string
@@ -240,6 +242,8 @@ func newManagedService(cfg TaskServiceConfig, run rolerun.Identity) (*Service, e
 		gatewayLeases:       cfg.GatewayLeases,
 		stdioRoots:          trustedRoots(runtimeDir, cfg.StdioRoots),
 		rootfsRoots:         trustedRoots(runtimeDir, cfg.RootfsRoots),
+		kubeletRoot:         cfg.KubeletRoot,
+		bindingLimits:       cfg.BindingLimits,
 		ctx:                 lifetime,
 		cancel:              cancel,
 		logSink:             logSink,
@@ -378,6 +382,14 @@ func (s *Service) Create(ctx context.Context, request *task.CreateTaskRequest) (
 	if err := validateOutputPath(stderr); err != nil {
 		return nil, s.refuseCreate(request.GetID(), "invalid_argument", status.Error(codes.InvalidArgument, "invalid stderr path"))
 	}
+	// Judged here, not by the bundle's parser: Delete and State go on for a task
+	// whose bindings a Create would refuse.
+	var bindings *bundle.Bindings
+	if kind == api.TaskApp {
+		if bindings, err = loaded.Bindings(s.kubeletRoot, s.bindingLimits); err != nil {
+			return nil, s.refuseCreate(request.GetID(), "bundle_invalid", status.Error(codes.InvalidArgument, err.Error()))
+		}
+	}
 	fingerprint := createFingerprint(bundleDir, loaded, kind, stdout, stderr, false)
 	joinedFlight, transition, arrival, ends, err := s.captureCreateFlight(request.GetID(), fingerprint)
 	if err != nil {
@@ -423,7 +435,7 @@ func (s *Service) Create(ctx context.Context, request *task.CreateTaskRequest) (
 			// changes nothing about this one.
 		}
 		if entry == nil {
-			entry, err = s.createTask(ctx, request.GetID(), transition, arrival, bundleDir, bundleFD, bundleIdentity, loaded, kind, stdout, stderr, fingerprint)
+			entry, err = s.createTask(ctx, request.GetID(), transition, arrival, bundleDir, bundleFD, bundleIdentity, loaded, bindings, kind, stdout, stderr, fingerprint)
 		}
 		if err != nil {
 			return nil, serviceError(err)
@@ -1204,7 +1216,7 @@ func (s *Service) beginRetirement(ctx context.Context) error {
 
 // createTask is called with the task's transition held; arrival is the Create's
 // number on it.
-func (s *Service) createTask(ctx context.Context, taskID string, transition *taskTransition, arrival int, bundleDir string, bundleFD *os.File, bundleIdentity bundleDirectoryIdentity, loaded bundle.Bundle, kind api.TaskKind, stdout, stderr, fingerprint string) (*taskEntry, error) {
+func (s *Service) createTask(ctx context.Context, taskID string, transition *taskTransition, arrival int, bundleDir string, bundleFD *os.File, bundleIdentity bundleDirectoryIdentity, loaded bundle.Bundle, bindings *bundle.Bindings, kind api.TaskKind, stdout, stderr, fingerprint string) (*taskEntry, error) {
 	s.mu.Lock()
 	if existing := s.tasks[taskID]; existing != nil {
 		s.mu.Unlock()
@@ -1305,6 +1317,7 @@ func (s *Service) createTask(ctx context.Context, taskID string, transition *tas
 	}
 	if kind == api.TaskApp {
 		request.Env = loaded.Environment()
+		request.Bindings = bindings
 	}
 	callCtx, cancel := boundedContext(ctx, maxRPCContext)
 	var created api.Created

@@ -4,9 +4,33 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"syscall"
 
 	"github.com/runv8/runv8/internal/diag"
 )
+
+// dedicatedAccessError is a step of a dedicated Host's start that failed on one
+// of the node's files: stage and resource are the words of the spawn.failed
+// record, errno the reason the step gave. It is zero where the Manager only
+// inferred which file it was.
+type dedicatedAccessError struct {
+	stage, resource string
+	errno           syscall.Errno
+}
+
+func (e *dedicatedAccessError) Error() string {
+	if e.errno == 0 {
+		return e.stage + " " + e.resource
+	}
+	return e.stage + " " + e.resource + ": " + e.errno.Error()
+}
+
+func (e *dedicatedAccessError) Unwrap() error {
+	if e.errno == 0 {
+		return nil
+	}
+	return e.errno
+}
 
 func processRole(r *diag.Record, identity ProcessIdentity) {
 	switch identity.Role {
@@ -54,7 +78,16 @@ func (s *Supervisor) logSpawnFailed(identity ProcessIdentity, stage string, err 
 		r.Result, r.Next = diag.ResultUnknown, diag.NextUnknownOutcome
 	}
 	processSubject(&r, identity)
+	// Where a dedicated Host's user was kept out, the record names the step and
+	// what it could not reach. Records carry no paths.
+	var access *dedicatedAccessError
+	if errors.As(err, &access) {
+		stage = access.stage
+	}
 	r.Str(diag.FieldStage, stage)
+	if access != nil {
+		r.Str(diag.FieldResource, access.resource)
+	}
 	diag.Classify(err,
 		diag.Sentinel{Err: ErrInvalidConfig, Class: diag.ClassInvalidConfig},
 		diag.Sentinel{Err: ErrInvalidProcess, Class: diag.ClassInvalidConfig},

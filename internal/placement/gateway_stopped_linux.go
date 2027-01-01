@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/runv8/runv8/internal/fsguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -56,8 +57,11 @@ func ConfirmGatewayUnitStopped(observation GatewayUnitObservation) error {
 	}
 	file := os.NewFile(uintptr(fileFD), "cgroup.events")
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 4097))
-	if err != nil || len(data) > 4096 {
+	if err := fsguard.CheckKernelDataFile(fileFD, unix.CGROUP2_SUPER_MAGIC); err != nil {
+		return fmt.Errorf("invalid cgroup.events: %w", err)
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
 		return fmt.Errorf("invalid cgroup.events")
 	}
 	found := false
