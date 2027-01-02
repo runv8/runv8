@@ -1,13 +1,13 @@
 [package]
 name = "runv8-host"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 
 [workspace]
 members = ["crates/execution", "crates/runtime"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 publish = false
 

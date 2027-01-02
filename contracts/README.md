@@ -2,7 +2,7 @@
 
 [日本語](README.ja.md)
 
-This guide follows the requests and results in runv8 v0.2.1. A **sandbox** is the container runtime's
+This guide follows the requests and results in runv8 v0.2.2. A **sandbox** is the container runtime's
 record for a Pod and its network environment. A **task** is a container as seen through the runtime's
 task API. A **Host** is a Linux process that runs app tasks in V8 **isolates**, each with its own
 JavaScript execution state. A **Front** is the HTTP entry point in the Pod's network namespace.
