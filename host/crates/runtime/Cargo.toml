@@ -1,0 +1,8 @@
+[package]
+name = "runv8-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+runv8-execution = { path = "../execution" }

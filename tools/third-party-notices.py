@@ -10,8 +10,9 @@ What is generated, and what is typed here:
   - Go modules: the modules `go list -deps` finds under ./cmd for linux/amd64, with the
     license files in their module directories and below; the Go standard library from GOROOT.
   - Rust crates: the normal (not build-only, not proc-macro) dependencies of host/ from
-    `cargo metadata`, with the license files in their crate directories and below; the Rust standard
-    library and its own third-party crates from the toolchain's COPYRIGHT-library.html.
+    `cargo metadata`, including dependencies reached through runv8's own Host libraries,
+    with the license files in their crate directories and below; the Rust standard library
+    and its own third-party crates from the toolchain's COPYRIGHT-library.html.
   - Code that runv8's own sources take from another project is no module or crate: TAKEN below is
     a table written by hand, of the files that hold it and of what was changed, with the license
     texts read from the vendored sources or fetched from the pinned upstream commit.
@@ -48,6 +49,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 V8_CRATE_VERSION = "158.1.0"
 RUST_VERSION = "1.100.1"
+HOST_LIBRARY_MANIFESTS = {
+    "runv8-execution": "host/crates/execution/Cargo.toml",
+    "runv8-runtime": "host/crates/runtime/Cargo.toml",
+}
 
 GITHUB = "https://raw.githubusercontent.com/%s/%s/%s"
 GOOGLESOURCE = "https://chromium.googlesource.com/%s/+/%s/%s?format=TEXT"
@@ -133,12 +138,12 @@ TAKEN = [
     ("workerd", WORKERD_SHA, "Apache-2.0", "https://github.com/cloudflare/workerd",
      ["Copyright (c) 2017-2026 Cloudflare, Inc."],
      [gh("cloudflare/workerd", WORKERD_SHA, "LICENSE")],
-     [("host/src/net/workerd.rs", "src/rust/cxx/kj-hyper/client.rs",
+     [("host/src/adapters/network/workerd.rs", "src/rust/cxx/kj-hyper/client.rs",
        ["The transport of a connection of a pooled HTTP/1.1 client, the resending of a request and",
         "a response's reason phrase. Changed: the Host's own pool of idle connections; the kj types",
         "and the WebSocket, CONNECT, proxy and tunnel paths are left out; bodies are whole; other",
         "limits of a response head; the transport counts the memory the connection holds."]),
-      ("host/src/net/workerd_tls.rs", "src/rust/cxx/kj-hyper/tls.rs",
+      ("host/src/adapters/network/workerd_tls.rs", "src/rust/cxx/kj-hyper/tls.rs",
        ["The TLS client configuration and handshake. Changed: one configuration for the process,",
         "with the node's certificate authorities or those of webpki-roots; no platform verifier,",
         "client certificates, extra trust or server side; no session resumption; ring alone",
@@ -314,10 +319,10 @@ def rust_components():
                            "--filter-platform", "x86_64-unknown-linux-gnu"]))
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-    roots = [i for i, p in packages.items() if p["name"] == "runv8-host"]
-    if len(roots) != 1:
+    host = meta["resolve"]["root"]
+    if host is None or packages[host]["name"] != "runv8-host":
         die("host/Cargo.toml: no runv8-host package")
-    seen, todo = set(), roots[:]
+    seen, todo = set(), [host]
     while todo:
         current = todo.pop()
         if current in seen:
@@ -329,10 +334,15 @@ def rust_components():
             if any(k["kind"] is None for k in dep["dep_kinds"]):
                 todo.append(dep["pkg"])
     components, missing = [], []
-    for ident in sorted(seen - set(roots), key=lambda i: (packages[i]["name"], packages[i]["version"])):
+    root_dir = os.path.realpath(ROOT)
+    for ident in sorted(seen - {host}, key=lambda i: (packages[i]["name"], packages[i]["version"])):
         package = packages[ident]
         if any("proc-macro" in t["kind"] for t in package["targets"]):
             continue
+        manifest = HOST_LIBRARY_MANIFESTS.get(package["name"])
+        if (manifest and package["source"] is None
+                and package["manifest_path"] == os.path.join(root_dir, manifest)):
+            continue  # runv8's own libraries; their dependencies were traversed above
         if package["name"] == "v8":
             if package["version"] != V8_CRATE_VERSION:
                 die("host/Cargo.lock has v8 %s, the table here is for %s: update it" % (package["version"], V8_CRATE_VERSION))
@@ -413,9 +423,9 @@ def unicode_data_component():
 def unicode_data_section():
     return (
         "UNICODE DATA GENERATED INTO RUNV8'S OWN SOURCES\n\n"
-        "host/src/workers/web_api/url_idna_data.js contains data from the Unicode Character Database\n"
-        "and the IDNA Mapping Table for Unicode Technical Standard 46. The sources, version and\n"
-        "checksums are recorded in tools/unicode-idna/manifest.json. The Unicode license text is below."
+        "host/src/adapters/workers/url/url_idna_data.js contains data from the Unicode Character\n"
+        "Database and the IDNA Mapping Table for Unicode Technical Standard 46. The sources, version\n"
+        "and checksums are recorded in tools/unicode-idna/manifest.json. The Unicode license text is below."
     )
 
 

@@ -1,4 +1,4 @@
-//! Links `report_nothing` of `src/worker.rs` in place of the runtime function through which V8
+//! Links `report_nothing` of `src/adapters/v8/worker.rs` in place of the runtime function through which V8
 //! reports what a queued job throws past every handler. The Host does not use that report.
 
 fn main() {
@@ -8,7 +8,7 @@ fn main() {
     );
 
     let sphlib = "vendor/sphlib/c";
-    let wrapper = "src/workers/crypto_sphlib.c";
+    let wrapper = "src/adapters/workers/web_crypto/crypto_sphlib.c";
     println!("cargo::rerun-if-changed={sphlib}");
     println!("cargo::rerun-if-changed={wrapper}");
     cc::Build::new()

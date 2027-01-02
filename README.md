@@ -24,6 +24,7 @@ containers running on that Host stop together (see
 `runv8-dedicated`.
 
 The changes of each version, and the limits that are known, are in [`CHANGELOG.md`](CHANGELOG.md).
+For the runtime boundaries and where to read their code, see [Runtime contracts](contracts/README.md) or [日本語](contracts/README.ja.md).
 
 ## Quick start
 

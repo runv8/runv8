@@ -119,13 +119,13 @@ These files of runv8-host contain code from other projects. The license texts ar
 workerd, https://github.com/cloudflare/workerd, commit d414dccaea47e4ce00b4e9019739efab0c1120f6  [Apache-2.0]
 Copyright (c) 2017-2026 Cloudflare, Inc.
 
-  host/src/net/workerd.rs, from src/rust/cxx/kj-hyper/client.rs
+  host/src/adapters/network/workerd.rs, from src/rust/cxx/kj-hyper/client.rs
     The transport of a connection of a pooled HTTP/1.1 client, the resending of a request and
     a response's reason phrase. Changed: the Host's own pool of idle connections; the kj types
     and the WebSocket, CONNECT, proxy and tunnel paths are left out; bodies are whole; other
     limits of a response head; the transport counts the memory the connection holds.
 
-  host/src/net/workerd_tls.rs, from src/rust/cxx/kj-hyper/tls.rs
+  host/src/adapters/network/workerd_tls.rs, from src/rust/cxx/kj-hyper/tls.rs
     The TLS client configuration and handshake. Changed: one configuration for the process,
     with the node's certificate authorities or those of webpki-roots; no platform verifier,
     client certificates, extra trust or server side; no session resumption; ring alone
@@ -158,9 +158,9 @@ Changes and upstream checksums are recorded in host/vendor/sphlib/README.md.
 
 UNICODE DATA GENERATED INTO RUNV8'S OWN SOURCES
 
-host/src/workers/web_api/url_idna_data.js contains data from the Unicode Character Database
-and the IDNA Mapping Table for Unicode Technical Standard 46. The sources, version and
-checksums are recorded in tools/unicode-idna/manifest.json. The Unicode license text is below.
+host/src/adapters/workers/url/url_idna_data.js contains data from the Unicode Character
+Database and the IDNA Mapping Table for Unicode Technical Standard 46. The sources, version
+and checksums are recorded in tools/unicode-idna/manifest.json. The Unicode license text is below.
 
 
 ==============================================================================
