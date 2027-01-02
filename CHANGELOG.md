@@ -19,6 +19,25 @@ What a module gets from V8 and its time zone and Unicode data (`Date`, `Intl`, `
 regular expressions, for example) can change with an update of V8, in a patch release too; the
 upgrade notes of such a version say what is known to have changed.
 
+## 0.2.2 - 2027-01-02
+
+### Improved
+
+- The Manager and Host separate workload rules, placement, task lifecycle and request execution
+  from the code that talks to Linux, container runtimes and V8. The
+  [runtime contracts guide](contracts/README.md) traces Pod startup, HTTP requests, shutdown and
+  recovery across these components.
+
+### Upgrade notes
+
+- Existing configurations and applications carry over from 0.2.1. Build 0.2.2 and use its
+  installer to update all runv8 components together. If upgrading from 0.2.0, follow the 0.2.1
+  upgrade notes below for the configuration and startup changes introduced in that release.
+
+### Known limits
+
+- The known limits listed for 0.2.1 also apply to 0.2.2.
+
 ## 0.2.1 - 2027-01-01
 
 ### Added
